@@ -11,7 +11,7 @@ struct pid_namespace;
  * Task context under execution ownership. Inodes retain PID identities; names
  * inside proc remain independent of namespace attachment, overmount or MS_MOVE.
  */
-int proc_create_vfs_mount(struct vfs_mount **out);
+int proc_create_vfs_mount(struct mount **out);
 
 /** @brief Validate proc mount options without changing an instance.
  * @param options Comma-separated options, nullable for defaults.
@@ -25,7 +25,7 @@ int proc_validate_mount_options(const char *options);
  * @return Zero or negative errno with all mount and identity references balanced.
  * Task context under execution ownership; cloned attachments share the policy.
  */
-int proc_create_vfs_mount_options(const char *options,struct vfs_mount **out);
+int proc_create_vfs_mount_options(const char *options,struct mount **out);
 /** @brief Create a proc filesystem with a pinned PID view and visibility policy.
  * @param namespace Borrowed PID namespace; NULL selects the initial namespace.
  * @param options Comma-separated options, nullable for defaults.
@@ -35,5 +35,5 @@ int proc_create_vfs_mount_options(const char *options,struct vfs_mount **out);
  * Its PID view is independent of later caller namespace changes.
  */
 int proc_create_vfs_mount_in_namespace(struct pid_namespace *namespace,
-                                      const char *options,struct vfs_mount **out);
+                                      const char *options,struct mount **out);
 #endif

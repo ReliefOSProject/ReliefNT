@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 obj-$(CONFIG_SND) += snd.o
-snd-y := alsa_control.o alsa_pcm.o core.o device.o file.o mapping.o mixer.o oss.o pcm.o pcm_buffer.o pcm_format.o pcm_mapping.o pcm_transfer.o services.o work.o storage_audio.o timer.o
+snd-y := sound.o control.o alsa_pcm.o core.o device.o file.o mapping.o oss/mixer_oss.o oss.o pcm.o pcm_buffer.o pcm_format.o pcm_lib.o pcm_mapping.o pcm_transfer.o work.o timer.o
 
 snd-y += card.o
 include $(srctree)/scripts/Makefile.module

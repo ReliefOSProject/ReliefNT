@@ -1,28 +1,30 @@
+#include <linux/spinlock.h>
+#include <linux/nsproxy.h>
 #include <reliefnt/export.h>
-#include <reliefnt/apic.h>
+#include <asm/apic.h>
 #include <reliefnt/cgroup.h>
 #include <reliefnt/memcg.h>
-#include <reliefnt/user_namespace.h>
+#include <linux/user_namespace.h>
 #include "internal.h"
 
 static void sched_request_reschedule_cpu(uint32_t cpu);
 
-static bool task_frame_valid(const struct task *task, const struct trap_frame *frame);
+static bool task_frame_valid(const struct task_struct *task, const struct trap_frame *frame);
 
-struct task **tasks;
+struct task_struct **tasks;
 
 uint32_t task_count;
 
 static volatile uint32_t sched_resched_pending[SMP_MAX_CPUS];
 uint32_t task_capacity;
 
-uint32_t next_pid = 1;
+uint32_t next_pid = 2;
 uint64_t proc_created, proc_switches;
 uint32_t proc_last_pid;
 
 uint32_t current_pid[SMP_MAX_CPUS];
 
-struct task *current_task[SMP_MAX_CPUS];
+struct task_struct *current_task[SMP_MAX_CPUS];
 
 uint32_t next_session_id = 1;
 
@@ -36,11 +38,11 @@ uint64_t scheduler_loads[3];
 
 struct cpu_runtime_accounting cpu_accounting[SMP_MAX_CPUS];
 
-struct kernel_spinlock scheduler_lock = KERNEL_SPINLOCK_INIT;
+DEFINE_RAW_SPINLOCK(scheduler_lock);
 
 struct eevdf_queue fair_queues[SMP_MAX_CPUS];
 
-struct task *fair_running[SMP_MAX_CPUS];
+struct task_struct *fair_running[SMP_MAX_CPUS];
 
 uint64_t fair_started[SMP_MAX_CPUS];
 
@@ -90,7 +92,7 @@ void sched_request_reschedule_all_online(void)
 }
 
 /** @copydoc sched_request_reschedule_for_wake */
-void sched_request_reschedule_for_wake(const struct task *task)
+void sched_request_reschedule_for_wake(const struct task_struct *task)
 {
     uint32_t owner = task->running_cpu;
     uint32_t cpu = owner == SCHED_CPU_NONE ? task->last_cpu : owner;
@@ -100,7 +102,7 @@ void sched_request_reschedule_for_wake(const struct task *task)
         sched_kick_cpu(cpu, scheduler_cpu_index());
         return;
     }
-    if (task->sched_policy == SCHED_BATCH) {
+    if (task->policy == SCHED_BATCH) {
         uint32_t count = smp_cpu_count();
         uint32_t current = scheduler_cpu_index();
         for (cpu = 0; cpu < count && cpu < SMP_MAX_CPUS; ++cpu) {
@@ -165,7 +167,7 @@ uint64_t sched_all_cpu_mask(void)
     return (1ULL << count) - 1ULL;
 }
 
-bool task_cpu_allowed(const struct task *task, uint32_t cpu)
+bool task_cpu_allowed(const struct task_struct *task, uint32_t cpu)
 {
     uint64_t mask = task && task->affinity_mask ? task->affinity_mask : sched_all_cpu_mask();
     return cpu < 64u && (mask & (1ULL << cpu)) != 0;
@@ -176,7 +178,7 @@ uint32_t scheduler_current_pid(void)
     return current_pid[scheduler_cpu_index()];
 }
 
-static bool task_frame_valid(const struct task *task, const struct trap_frame *frame)
+static bool task_frame_valid(const struct task_struct *task, const struct trap_frame *frame)
 {
     return task && frame && (*sched_task_as(task)).cr3 && task->stack_low && task->stack_top &&
            frame->rip >= RELIEFNT_USER_BASE && frame->rip < RELIEFNT_USER_TOP &&
@@ -190,12 +192,12 @@ static bool task_frame_valid(const struct task *task, const struct trap_frame *f
  */
 void sched_init(void)
 {
-    kernel_spin_init(&scheduler_lock);
+    raw_spin_lock_init(&scheduler_lock);
     tasks = NULL;
     fair_candidates = NULL;
     task_count = 0;
     task_capacity = 0;
-    next_pid = 1;
+    next_pid = 2;
     proc_created = proc_switches = 0;
     proc_last_pid = 0;
     for (uint32_t i = 0; i < SMP_MAX_CPUS; ++i) {
@@ -210,6 +212,7 @@ void sched_init(void)
     scheduler_next_posix_timer_tick = 0;
     for (unsigned i = 0; i < 3; ++i) scheduler_loads[i] = 0;
     for (uint32_t i = 0; i < SMP_MAX_CPUS; ++i) {
+        init_rt_rq(i);
         fair_queues[i] = (struct eevdf_queue){0};
         fair_active_tasks[i] = 0;
         fair_running[i] = NULL;
@@ -228,11 +231,13 @@ void sched_init(void)
  */
 void sched_create_idle_task(void)
 {
-    struct task *task = alloc_task_slot();
+    struct task_struct *task = alloc_task_slot();
     if (!task) {
         return;
     }
     task_zero(task);
+    /* PID 0 owns init_nsproxy's static initial reference. */
+    task->nsproxy = &init_nsproxy;
     task->pid = 0;
     task->parent_pid = 0;
     task->process_group = 0;
@@ -254,7 +259,6 @@ void sched_create_idle_task(void)
     task->state = TASK_RUNNING;
     task->kind = TASK_KIND_KERNEL;
     task->flags = 0;
-    task->pty_id = 0;
     task_clear_identity(task);
     task_copy_cwd(task, "/");
 }
@@ -267,8 +271,8 @@ void sched_set_running(uint32_t pid)
     uint64_t flags;
     uint32_t cpu = scheduler_cpu_index();
     bool made_ready = false;
-    kernel_spin_lock_irqsave(&scheduler_lock, &flags);
-    struct task *selected = NULL;
+    raw_spin_lock_irqsave(&scheduler_lock, flags);
+    struct task_struct *selected = NULL;
     for (uint32_t i = 0; i < task_count; ++i) {
         if (tasks[i]->pid == pid) {
             selected = tasks[i];
@@ -283,7 +287,7 @@ void sched_set_running(uint32_t pid)
         !selected->frame.rip || (selected->frame.cs & 3ULL) != 3ULL ||
         (selected->frame.ss & 3ULL) != 3ULL ||
         !(selected->frame.rflags & (1ULL << 9))) {
-        kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
+        raw_spin_unlock_irqrestore(&scheduler_lock, flags);
         return;
     }
     fair_stop_cpu(cpu);
@@ -311,7 +315,7 @@ void sched_set_running(uint32_t pid)
     fair_running[cpu] = selected;
     fair_started[cpu] = fair_now();
     if (made_ready) sched_request_reschedule_all_online();
-    kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
+    raw_spin_unlock_irqrestore(&scheduler_lock, flags);
     if (cgroup2_kick) cgroup2_kick();
 }
 
@@ -319,7 +323,7 @@ void sched_set_running(uint32_t pid)
 void sched_on_tick(void)
 {
     uint64_t flags;
-    kernel_spin_lock_irqsave(&scheduler_lock, &flags);
+    raw_spin_lock_irqsave(&scheduler_lock, flags);
     /* Each CPU owns its reschedule request; another CPU's scheduler round must
      * not consume this tick's preemption decision. */
     sched_request_reschedule_cpu(scheduler_cpu_index());
@@ -336,7 +340,7 @@ void sched_on_tick(void)
     if (scheduler_ticks >= scheduler_next_wake_tick) {
         scheduler_next_wake_tick = UINT64_MAX;
         for (uint32_t i = 0; i < task_count; ++i) {
-            struct task *task = tasks[i];
+            struct task_struct *task = tasks[i];
             if (task->state != TASK_BLOCKED || task->vfork_child || !task->wake_tick)
                 continue;
             if (task->wake_tick > scheduler_ticks) {
@@ -354,7 +358,7 @@ void sched_on_tick(void)
     sched_alarm_expire();
     sched_cpu_itimers_expire();
     sched_posix_timer_expire();
-    kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
+    raw_spin_unlock_irqrestore(&scheduler_lock, flags);
 }
 
 /**
@@ -366,21 +370,22 @@ void sched_on_cpu_tick(void)
     uint32_t cpu = scheduler_cpu_index();
     uint64_t flags;
 
-    kernel_spin_lock_irqsave(&scheduler_lock, &flags);
+    raw_spin_lock_irqsave(&scheduler_lock, flags);
     sched_request_reschedule_cpu(cpu);
-    kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
+    raw_spin_unlock_irqrestore(&scheduler_lock, flags);
 }
 
 void sched_yield_current(void)
 {
     uint64_t flags;
-    kernel_spin_lock_irqsave(&scheduler_lock, &flags);
+    raw_spin_lock_irqsave(&scheduler_lock, flags);
     uint32_t cpu = scheduler_cpu_index();
     fair_account_cpu(cpu, fair_now());
-    struct task *task = sched_current_task();
-    if (task && task->fair.queued) eevdf_yield(&task->fair);
+    struct task_struct *task = sched_current_task();
+    if (task && rt_task(task)) yield_task_rt(task);
+    else if (task && task->fair.queued) eevdf_yield(&task->fair);
     sched_request_reschedule_cpu(cpu);
-    kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
+    raw_spin_unlock_irqrestore(&scheduler_lock, flags);
 }
 
 /**
@@ -416,7 +421,7 @@ int sched_get_task_affinity(uint32_t pid, uint64_t *mask)
     if (!pid) {
         pid = scheduler_current_pid();
     }
-    kernel_spin_lock_irqsave(&scheduler_lock, &flags);
+    raw_spin_lock_irqsave(&scheduler_lock, flags);
     for (uint32_t i = 0; i < task_count; ++i) {
         if (tasks[i]->pid == pid && tasks[i]->state != TASK_EXITED) {
             *mask = tasks[i]->affinity_mask ? tasks[i]->affinity_mask : sched_all_cpu_mask();
@@ -424,7 +429,7 @@ int sched_get_task_affinity(uint32_t pid, uint64_t *mask)
             break;
         }
     }
-    kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
+    raw_spin_unlock_irqrestore(&scheduler_lock, flags);
     return result;
 }
 
@@ -440,7 +445,7 @@ int sched_set_task_affinity(uint32_t pid, uint64_t mask)
         return -22;
     }
     mask &= allowed;
-    kernel_spin_lock_irqsave(&scheduler_lock, &flags);
+    raw_spin_lock_irqsave(&scheduler_lock, flags);
     for (uint32_t i = 0; i < task_count; ++i) {
         if (tasks[i]->pid == pid && tasks[i]->state != TASK_EXITED) {
             /* Retained per-CPU kernel contexts cannot migrate. As with
@@ -451,7 +456,7 @@ int sched_set_task_affinity(uint32_t pid, uint64_t mask)
             break;
         }
     }
-    kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
+    raw_spin_unlock_irqrestore(&scheduler_lock, flags);
     return result;
 }
 
@@ -461,9 +466,9 @@ int sched_set_task_affinity(uint32_t pid, uint64_t mask)
  * @par Context
  * Caller retains the execution transaction or scheduler lifetime protection through use. No task reference is acquired and the pointer must not survive scheduling or task retirement.
  */
-struct task *sched_current_task(void)
+struct task_struct *sched_current_task(void)
 {
-    struct task *task = current_task[scheduler_cpu_index()];
+    struct task_struct *task = current_task[scheduler_cpu_index()];
     /* current_task is NULL only when no user task owns this CPU (idle), where
      * the pid-0 idle task is still the historical answer for sched_find(). */
     return task ? task : sched_find(scheduler_current_pid());
@@ -478,13 +483,13 @@ bool sched_capture_current_user_frame(const struct trap_frame *frame)
 {
     uint64_t flags;
     uint32_t cpu = scheduler_cpu_index();
-    struct task *current = NULL;
+    struct task_struct *current = NULL;
 
-    kernel_spin_lock_irqsave(&scheduler_lock, &flags);
+    raw_spin_lock_irqsave(&scheduler_lock, flags);
     current = current_task[cpu];
     if (!current || current->pid != current_pid[cpu] || current->kind != TASK_KIND_USER ||
         current->state == TASK_EXITED || current->running_cpu != cpu) {
-        kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
+        raw_spin_unlock_irqrestore(&scheduler_lock, flags);
         return false;
     }
     fair_stop_cpu(cpu);
@@ -495,7 +500,7 @@ bool sched_capture_current_user_frame(const struct trap_frame *frame)
      * image-loader path; selection will retire this CPU's reservation. */
     if (!(current->flags & TASK_FLAG_PENDING_LOAD)) {
         if (!task_frame_valid(current, frame)) {
-            kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
+            raw_spin_unlock_irqrestore(&scheduler_lock, flags);
             return false;
         }
         current->frame = *frame;
@@ -506,7 +511,7 @@ bool sched_capture_current_user_frame(const struct trap_frame *frame)
     /* Saving registers does not retire CR3 or the caller's task pointer.
      * Keep ownership until selection flushes the old root or hands its
      * lifetime to another reserved task sharing that same MM. */
-    kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
+    raw_spin_unlock_irqrestore(&scheduler_lock, flags);
     return true;
 }
 
@@ -522,8 +527,8 @@ bool sched_try_resume_current_user_frame(const struct trap_frame *frame)
     uint32_t cpu = scheduler_cpu_index();
     bool resume = false;
 
-    kernel_spin_lock_irqsave(&scheduler_lock, &flags);
-    struct task *current = current_task[cpu];
+    raw_spin_lock_irqsave(&scheduler_lock, flags);
+    struct task_struct *current = current_task[cpu];
     uint64_t now = cpu_accounting_settle(cpu);
     if (current && current->pid == current_pid[cpu] &&
         current->kind == TASK_KIND_USER && current->state == TASK_RUNNING &&
@@ -541,7 +546,7 @@ bool sched_try_resume_current_user_frame(const struct trap_frame *frame)
         current->frame = *frame;
         resume = true;
     }
-    kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
+    raw_spin_unlock_irqrestore(&scheduler_lock, flags);
     return resume;
 }
 
@@ -557,7 +562,7 @@ void sched_quiesce_exited_current(void)
     uint32_t pid;
     uint64_t flags;
 
-    kernel_spin_lock_irqsave(&scheduler_lock, &flags);
+    raw_spin_lock_irqsave(&scheduler_lock, flags);
     fair_stop_cpu(cpu);
     cpu_accounting_settle(cpu);
     pid = current_pid[cpu];
@@ -575,7 +580,7 @@ void sched_quiesce_exited_current(void)
             break;
         }
     }
-    kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
+    raw_spin_unlock_irqrestore(&scheduler_lock, flags);
     if (cgroup2_kick) cgroup2_kick();
 }
 
@@ -585,13 +590,13 @@ void sched_quiesce_exited_current(void)
  * saved the live frame. scheduler_lock serializes ownership publication.
  * @return Reserved user task, or NULL after retiring into the kernel CR3.
  */
-struct task *sched_select_next_user(void)
+struct task_struct *sched_select_next_user(void)
 {
-    struct task *best = NULL;
+    struct task_struct *best = NULL;
     uint64_t flags;
-    kernel_spin_lock_irqsave(&scheduler_lock, &flags);
+    raw_spin_lock_irqsave(&scheduler_lock, flags);
     uint32_t cpu = scheduler_cpu_index();
-    struct task *old = sched_find(current_pid[cpu]);
+    struct task_struct *old = sched_find(current_pid[cpu]);
     fair_stop_cpu(cpu);
     sched_cpu_accounting_sync_locked();
     uint64_t refill = UINT64_MAX;
@@ -632,7 +637,7 @@ struct task *sched_select_next_user(void)
      * frame is still reserved. Only publish the wake after retirement. */
     if (retire && old->state == TASK_STOPPED && old->child_event == TASK_CHILD_EVENT_STOPPED)
         sched_child_wait_notify_locked(old);
-    kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
+    raw_spin_unlock_irqrestore(&scheduler_lock, flags);
     if (cgroup2_kick) cgroup2_kick();
     return best;
 }
@@ -640,7 +645,7 @@ struct task *sched_select_next_user(void)
 /**
  * @brief Retry selection without bypassing EEVDF eligibility or CPU ownership.
  */
-struct task *sched_reclaim_current_user(void)
+struct task_struct *sched_reclaim_current_user(void)
 {
     return sched_select_next_user();
 }
@@ -648,7 +653,7 @@ struct task *sched_reclaim_current_user(void)
 /**
  * @brief Return a pointer to the task's saved trap frame, or NULL for a NULL task.
  */
-struct trap_frame *sched_task_frame(struct task *task)
+struct trap_frame *sched_task_frame(struct task_struct *task)
 {
     if (!task || task->kind != TASK_KIND_USER || task->state == TASK_EXITED ||
         !task_frame_valid(task, &task->frame)) {
@@ -667,7 +672,7 @@ struct trap_frame *sched_task_frame(struct task *task)
 /**
  * @brief Return the task's address-space CR3, or 0 for a NULL task.
  */
-uint64_t sched_task_cr3(struct task *task)
+uint64_t sched_task_cr3(struct task_struct *task)
 {
     return task ? (*sched_task_as(task)).cr3 : 0;
 }
@@ -680,17 +685,44 @@ int64_t sched_process_identity(uint32_t pid, bool session)
     if (!pid) pid = sched_current_pid();
     uint64_t flags;
     int64_t result = -LINUX_ESRCH;
-    kernel_spin_lock_irqsave(&scheduler_lock, &flags);
-    const struct task *task = sched_find(pid);
+    raw_spin_lock_irqsave(&scheduler_lock, flags);
+    const struct task_struct *task = sched_find(pid);
     /* A zombie still owns its identity. Reaped slots stay in the task table
      * until recycled, but must no longer be visible through a Linux PID. */
     if (task && task->kind == TASK_KIND_USER &&
         (task->state != TASK_EXITED || (task->flags & TASK_FLAG_WAITABLE_CHILD))) {
         result = session ? task->process_session : task->process_group;
     }
-    kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
+    raw_spin_unlock_irqrestore(&scheduler_lock, flags);
     return result;
 }
+
+int task_prio(const struct task_struct *p)
+{
+    return p->prio - MAX_RT_PRIO;
+}
+
+static void set_user_nice_locked(struct task_struct *task, int nice)
+{
+    task->static_prio = NICE_TO_PRIO(nice);
+    task->normal_prio = rt_policy(task->policy) ?
+        MAX_RT_PRIO - 1 - (int)task->rt_priority : task->static_prio;
+    rt_mutex_adjust_pi_locked(task);
+    if (task->fair.initialized && !rt_task(task)) fair_reweight_task(task);
+}
+
+void set_user_nice(struct task_struct *task, long nice)
+{
+    if (nice < MIN_NICE || nice > MAX_NICE) return;
+    unsigned long flags;
+    raw_spin_lock_irqsave(&scheduler_lock, flags);
+    if (task_nice(task) != nice) {
+        if (task->running_cpu < SMP_MAX_CPUS) fair_account_cpu(task->running_cpu, fair_now());
+        set_user_nice_locked(task, nice);
+    }
+    raw_spin_unlock_irqrestore(&scheduler_lock, flags);
+}
+EXPORT_SYMBOL(set_user_nice);
 
 /**
  * @brief Read or set a user task's nice-style priority, clamping new values to [-20, 19].
@@ -702,50 +734,48 @@ int sched_task_priority(uint32_t pid, int priority, int set)
         return sched_task_priority_set(pid, priority, NULL, &applied) ? -1 : applied;
     }
     uint64_t flags;
-    kernel_spin_lock_irqsave(&scheduler_lock, &flags);
-    struct task *task = sched_find(pid);
+    raw_spin_lock_irqsave(&scheduler_lock, flags);
+    struct task_struct *task = sched_find(pid);
     if (!task || task->pid == 0 || task->kind != TASK_KIND_USER ||
         task->state == TASK_EXITED) {
-        kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
+        raw_spin_unlock_irqrestore(&scheduler_lock, flags);
         return -1;
     }
-    int result = task->priority;
-    kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
+    int result = task_nice(task);
+    raw_spin_unlock_irqrestore(&scheduler_lock, flags);
     return result;
 }
 
 /** @copydoc sched_task_priority_set */
-int sched_task_priority_set(uint32_t pid, int priority, const struct task *caller,
+int sched_task_priority_set(uint32_t pid, int priority, const struct task_struct *caller,
                             int *applied_priority)
 {
     uint64_t flags;
-    kernel_spin_lock_irqsave(&scheduler_lock, &flags);
-    struct task *task = sched_find(pid);
+    raw_spin_lock_irqsave(&scheduler_lock, flags);
+    struct task_struct *task = sched_find(pid);
     if (!task || task->pid == 0 || task->kind != TASK_KIND_USER ||
         (task->state == TASK_EXITED && !(task->flags & TASK_FLAG_WAITABLE_CHILD))) {
-        kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
+        raw_spin_unlock_irqrestore(&scheduler_lock, flags);
         return -LINUX_ESRCH;
     }
-    if (priority < -20) priority = -20;
-    if (priority > 19) priority = 19;
-    if (caller && priority < task->priority &&
+    if (priority < MIN_NICE) priority = MIN_NICE;
+    if (priority > MAX_NICE) priority = MAX_NICE;
+    if (caller && priority < task_nice(task) &&
         (uint64_t)(20 - priority) > sched_task_limits(task)->nice.rlim_cur &&
         !task_ns_capable(caller, NULL, CAP_SYS_NICE)) {
-        kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
+        raw_spin_unlock_irqrestore(&scheduler_lock, flags);
         return -LINUX_EACCES;
     }
     if (caller && (task->cap_permitted & ~caller->cap_permitted) &&
         !task_ns_capable(caller, task->user_ns, CAP_SYS_NICE)) {
-        kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
+        raw_spin_unlock_irqrestore(&scheduler_lock, flags);
         return -LINUX_EPERM;
     }
     for (uint32_t cpu = 0; cpu < SMP_MAX_CPUS; ++cpu)
         fair_account_cpu(cpu, fair_now());
-    task->priority = priority;
-    if (task->fair.initialized)
-        fair_reweight_task(task);
+    set_user_nice_locked(task, priority);
     if (applied_priority) *applied_priority = priority;
-    kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
+    raw_spin_unlock_irqrestore(&scheduler_lock, flags);
     return 0;
 }
 
@@ -753,113 +783,124 @@ int sched_task_priority_set(uint32_t pid, int priority, const struct task *calle
  * @param task Borrowed candidate under scheduler_lock, nullable.
  * @return True when Linux scheduling syscalls can still find the thread.
  */
-static bool sched_policy_target(const struct task *task)
+static bool sched_policy_target(const struct task_struct *task)
 {
     return task && task->pid && task->kind == TASK_KIND_USER &&
         (task->state != TASK_EXITED || (task->flags & TASK_FLAG_WAITABLE_CHILD));
 }
 
 /** @copydoc sched_task_policy_get */
-int sched_task_policy_get(const struct task *task, struct sched_attr *attr)
+int sched_task_policy_get(const struct task_struct *task, struct sched_attr *attr)
 {
     uint64_t flags;
-    kernel_spin_lock_irqsave(&scheduler_lock, &flags);
+    raw_spin_lock_irqsave(&scheduler_lock, flags);
     if (!sched_policy_target(task)) {
-        kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
+        raw_spin_unlock_irqrestore(&scheduler_lock, flags);
         return -LINUX_ESRCH;
     }
     *attr = (struct sched_attr){
         .size = sizeof(*attr),
-        .sched_policy = task->sched_policy,
+        .sched_policy = task->policy,
         .sched_flags = task->sched_reset_on_fork ? SCHED_FLAG_RESET_ON_FORK : 0,
-        .sched_nice = task->priority,
-        .sched_runtime = task->fair.slice_ns ? task->fair.slice_ns : EEVDF_SLICE_US * 1000,
+        .sched_nice = rt_policy(task->policy) ? 0 : task_nice(task),
+        .sched_priority = task->rt_priority,
+        .sched_runtime = rt_policy(task->policy) ? 0 :
+                         task->fair.slice_ns ? task->fair.slice_ns : EEVDF_SLICE_US * 1000,
     };
-    kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
+    raw_spin_unlock_irqrestore(&scheduler_lock, flags);
     return 0;
 }
 
 /** @copydoc sched_task_rr_interval_get */
-int sched_task_rr_interval_get(const struct task *task, struct linux_timespec *interval)
+int sched_task_rr_interval_get(const struct task_struct *task, struct linux_timespec *interval)
 {
     uint64_t flags;
-    kernel_spin_lock_irqsave(&scheduler_lock, &flags);
+    raw_spin_lock_irqsave(&scheduler_lock, flags);
     if (!sched_policy_target(task)) {
-        kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
+        raw_spin_unlock_irqrestore(&scheduler_lock, flags);
         return -LINUX_ESRCH;
     }
     uint64_t ns = 0;
-    if (task->fair.node && task->fair.node->queue && task->fair.node->queue->load) {
+    if (task->policy == SCHED_RR) {
+        ns = sched_rr_timeslice * (1000000000ULL / HZ);
+    } else if (!rt_policy(task->policy) && task->fair.node &&
+               task->fair.node->queue && task->fair.node->queue->load) {
         ns = task->fair.slice_ns ? task->fair.slice_ns : EEVDF_SLICE_US * 1000;
         uint64_t tick_ns = 1000000000ULL / RELIEFNT_TICK_HZ;
         ns = ns / tick_ns * tick_ns;
     }
     *interval = (struct linux_timespec){.tv_sec = ns / 1000000000ULL,
         .tv_nsec = ns % 1000000000ULL};
-    kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
+    raw_spin_unlock_irqrestore(&scheduler_lock, flags);
     return 0;
 }
 
 /** @copydoc sched_task_policy_set */
-int sched_task_policy_set(struct task *task, const struct task *caller,
+int sched_task_policy_set(struct task_struct *task, const struct task_struct *caller,
                           const struct sched_attr *attr, bool legacy)
 {
     uint64_t flags;
-    kernel_spin_lock_irqsave(&scheduler_lock, &flags);
+    raw_spin_lock_irqsave(&scheduler_lock, flags);
     int error = -LINUX_ESRCH;
-    if (!sched_policy_target(task)) goto out;
+    if (!sched_policy_target(task) &&
+        (caller || !task || task->kind != TASK_KIND_KERNEL || task->state == TASK_EXITED)) goto out;
 
     bool keep_policy = attr->sched_flags & SCHED_FLAG_KEEP_POLICY;
     bool keep_params = attr->sched_flags & SCHED_FLAG_KEEP_PARAMS;
-    uint32_t policy = keep_policy ? task->sched_policy : attr->sched_policy;
+    uint32_t policy = keep_policy ? task->policy : attr->sched_policy;
     bool reset = keep_policy ? task->sched_reset_on_fork :
         (attr->sched_flags & SCHED_FLAG_RESET_ON_FORK) != 0;
-    int nice = legacy || keep_params ? task->priority : attr->sched_nice;
-    if (nice < -20) nice = -20;
-    if (nice > 19) nice = 19;
+    int nice = legacy || keep_params || rt_policy(policy) || policy == SCHED_IDLE ?
+               task_nice(task) : attr->sched_nice;
+    if (nice < MIN_NICE) nice = MIN_NICE;
+    if (nice > MAX_NICE) nice = MAX_NICE;
+    unsigned int priority = keep_params ? task->rt_priority : attr->sched_priority;
     error = -LINUX_EINVAL;
-    if ((policy != SCHED_OTHER && policy != SCHED_BATCH) ||
-        attr->sched_priority || (attr->sched_flags & ~SCHED_FLAG_ALL))
+    if (keep_params) policy = task->policy;
+    if ((policy != SCHED_NORMAL && policy != SCHED_BATCH && policy != SCHED_IDLE && !rt_policy(policy)) ||
+        priority >= MAX_RT_PRIO || (!!priority != rt_policy(policy)) ||
+        (attr->sched_flags & ~SCHED_FLAG_ALL))
         goto out;
     error = -LINUX_EPERM;
-    if (!task_ns_capable(caller, NULL, CAP_SYS_NICE) &&
-        ((caller->euid != task->uid && caller->euid != task->euid) ||
-         (nice < task->priority && (uint64_t)(20 - nice) > sched_task_limits(task)->nice.rlim_cur) ||
-         (task->sched_reset_on_fork && !reset)))
-        goto out;
-    if (!((caller->user_ns == task->user_ns) &&
-          !(task->cap_permitted & ~caller->cap_permitted)) &&
+    if (caller && !task_ns_capable(caller, NULL, CAP_SYS_NICE)) {
+        struct task_rlimit_state *limits = sched_task_limits(task);
+        if ((caller->euid != task->uid && caller->euid != task->euid) ||
+            (task->sched_reset_on_fork && !reset)) goto out;
+        if ((nice < task_nice(task) || (task->policy == SCHED_IDLE && policy != SCHED_IDLE)) &&
+            (uint64_t)nice_to_rlimit(nice) > limits->nice.rlim_cur) goto out;
+        if (rt_policy(policy) &&
+            ((!limits->rtprio.rlim_cur && policy != task->policy) ||
+             (priority > task->rt_priority && priority > limits->rtprio.rlim_cur))) goto out;
+    }
+    if (caller && !(caller->user_ns == task->user_ns && !(task->cap_permitted & ~caller->cap_permitted)) &&
         !task_ns_capable(caller, task->user_ns, CAP_SYS_NICE))
         goto out;
     error = -LINUX_EOPNOTSUPP;
     if (attr->sched_flags & SCHED_FLAG_UTIL_CLAMP) goto out;
 
-    if (keep_params) policy = task->sched_policy;
-    uint64_t slice = legacy || keep_params ? task->fair.slice_ns : attr->sched_runtime;
+    uint64_t slice = legacy || keep_params || rt_policy(policy) ? task->fair.slice_ns : attr->sched_runtime;
     if (slice && slice < 100000) slice = 100000;
     if (slice > 100000000) slice = 100000000;
-    bool reschedule = nice != task->priority || policy != task->sched_policy ||
-        slice != task->fair.slice_ns;
-    if (nice != task->priority || slice != task->fair.slice_ns) {
+    if (nice != task_nice(task) || policy != task->policy || slice != task->fair.slice_ns ||
+        priority != task->rt_priority) {
         uint64_t now = fair_now();
         for (uint32_t cpu = 0; cpu < SMP_MAX_CPUS; ++cpu) fair_account_cpu(cpu, now);
         bool slice_changed = slice != task->fair.slice_ns;
+        if (policy != task->policy) task->rt.time_slice = sched_rr_timeslice;
+        task->policy = policy;
+        task->rt_priority = priority;
         task->fair.slice_ns = (uint32_t)slice;
-        task->priority = nice;
-        if (task->fair.initialized) {
-            fair_reweight_task(task);
-            if (slice_changed && task->fair.queued) {
-                task->fair.deadline = task->fair.vruntime + eevdf_slice(&task->fair);
-                eevdf_refresh(&task->fair);
-            }
+        set_user_nice_locked(task, nice);
+        if (slice_changed && task->fair.queued) {
+            task->fair.deadline = task->fair.vruntime + eevdf_slice(&task->fair);
+            eevdf_refresh(&task->fair);
         }
+        sched_request_reschedule_all_online();
     }
-    task->sched_policy = policy;
     task->sched_reset_on_fork = reset;
-    if (reschedule) sched_request_reschedule_all_online();
     error = 0;
 out:
-    kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
+    raw_spin_unlock_irqrestore(&scheduler_lock, flags);
     return error;
 }
 

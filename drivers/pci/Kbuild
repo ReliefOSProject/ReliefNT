@@ -1,3 +1,4 @@
 # SPDX-License-Identifier: Apache-2.0
-obj-y := access.o pci-driver.o irq.o
+obj-y := access.o ecam.o bus.o host-bridge.o probe.o search.o remove.o pci-driver.o pci-sysfs.o irq.o pci.o setup-res.o devres.o msi/
+obj-$(CONFIG_ACPI) += pci-acpi.o
 include $(srctree)/scripts/Makefile.module

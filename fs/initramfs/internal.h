@@ -19,8 +19,8 @@ struct unpack_time {
 };
 struct unpack_context {
     struct tmpfs_super *fs;
-    struct vfs_namespace ns;
-    struct vfs_path root;
+    struct mnt_namespace ns;
+    struct path root;
     struct unpack_link *links;
     struct unpack_time *times;
     struct storage_node member;

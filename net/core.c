@@ -16,7 +16,6 @@ uint16_t net_ipv4_id = 1;
 
 
 struct net_socket *net_sockets;
-static bool net_registration_pending;
 
 /**
  * Net log config.
@@ -45,10 +44,9 @@ static void net_log_config(const char *prefix)
  */
 void net_init(void)
 {
-    e1000_init();
     net_ipv6_init();
     net_set_static_fallback();
-    if (!e1000_is_ready()) {
+    if (!netdev_is_ready(netdev_next(0))) {
         console_info("[reliefnt] net unavailable: no active Ethernet link\n");
         return;
     }
@@ -80,17 +78,14 @@ void net_driver_detached(void)
 /** @brief Publish network configuration for a newly admitted hardware device.
  * @param ifindex Stable index owned by the device registry. Allocation failure
  * leaves the device unconfigured and is reported in the kernel log. */
-void net_device_attached(uint32_t ifindex)
+int net_device_attached(uint32_t ifindex)
 {
     int result = net_interface_register(ifindex);
-    if (result < 0) {
-        net_registration_pending = true;
-        console_error("[reliefnt] network interface %u registration failed: %d\n", ifindex, result);
-        return;
-    }
+    if (result) return result;
     net_ipv6_link_changed_on(NULL, ifindex, net_interface_is_up(NULL, ifindex));
     netlink_ipv6_changed(NULL);
     net_interface_uevent(NULL, ifindex, "add", NULL);
+    return 0;
 }
 
 /** @brief Retire initial-network sockets and discovery state of a removed device.
@@ -111,28 +106,4 @@ void net_device_detached(uint32_t ifindex)
     net_interface_uevent(NULL, ifindex, "remove", NULL);
     net_interface_remove(ifindex);
     netlink_ipv6_changed(NULL);
-}
-
-/** @brief Report whether a failed device-state allocation needs another pass.
- * @return True while the bounded maintenance pump must retry registration. */
-bool net_device_registration_pending(void)
-{
-    return net_registration_pending;
-}
-/** @brief Retry one missing device's network state after transient allocation failure.
- * Failed retries remain silent. Success enables discovery, and a subsequent
- * scan clears the retry hint after every published NIC has network state. */
-void net_device_retry_registration(void)
-{
-    if (!net_registration_pending) return;
-    for (uint32_t index = netdev_next(0); index; index = netdev_next(index)) {
-        if (net_interface_get(NULL, index)) continue;
-        if (!net_interface_register(index)) {
-            net_ipv6_link_changed_on(NULL, index, net_interface_is_up(NULL, index));
-            netlink_ipv6_changed(NULL);
-            net_interface_uevent(NULL, index, "add", NULL);
-        }
-        return;
-    }
-    net_registration_pending = false;
 }

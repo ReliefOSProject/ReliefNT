@@ -1,8 +1,15 @@
 /* SPDX-License-Identifier: Apache-2.0 */
-#ifndef RELIEFNT_LINUX_SCHED_H
-#define RELIEFNT_LINUX_SCHED_H
+#ifndef _LINUX_SCHED_H
+#define _LINUX_SCHED_H
 #include <uapi/linux/sched.h>
+#include <uapi/linux/sched/types.h>
+#include <linux/sched/prio.h>
 #include <reliefnt/sched.h>
+#include <linux/spinlock.h>
+
+static inline void task_lock(struct task_struct *task) { spin_lock(&task->alloc_lock); }
+static inline void task_unlock(struct task_struct *task) { spin_unlock(&task->alloc_lock); }
+
 #define MAX_SCHEDULE_TIMEOUT __LONG_MAX__
 #define TASK_INTERRUPTIBLE   0x00000001
 #define TASK_UNINTERRUPTIBLE 0x00000002
@@ -10,9 +17,27 @@
 #define TASK_KILLABLE        (TASK_UNINTERRUPTIBLE | TASK_WAKEKILL)
 #define TASK_NORMAL          (TASK_INTERRUPTIBLE | TASK_UNINTERRUPTIBLE)
 
-/* Drivers and the native scheduler operate on the very same task record.
- * Keep the kernel-only tag spelling local to the Linux interface. */
-#define task_struct task
+/** Sleep in a schedulable context. Return remaining ticks or zero on expiration. */
+long schedule_timeout_uninterruptible(long timeout);
+long schedule_timeout_interruptible(long timeout);
+long schedule_timeout_killable(long timeout);
+long schedule_timeout_idle(long timeout);
+
+#define TASK_COMM_LEN 16
+extern struct task_struct init_task;
+static inline int task_nice(const struct task_struct *p) { return PRIO_TO_NICE(p->static_prio); }
+int task_prio(const struct task_struct *p);
+void set_user_nice(struct task_struct *p, long nice);
+struct sched_param { int sched_priority; };
+int sched_setscheduler(struct task_struct *p, int policy, const struct sched_param *param);
+int sched_setscheduler_nocheck(struct task_struct *p, int policy, const struct sched_param *param);
+int sched_setattr(struct task_struct *p, const struct sched_attr *attr);
+int sched_setattr_nocheck(struct task_struct *p, const struct sched_attr *attr);
+void sched_set_fifo(struct task_struct *p);
+void sched_set_fifo_low(struct task_struct *p);
+void sched_set_normal(struct task_struct *p, int nice);
+void rt_mutex_setprio(struct task_struct *p, struct task_struct *pi_task);
+int wake_up_process(struct task_struct *task);
 static inline int task_pid_nr(const struct task_struct *task)
 {
     return task ? (int)task->pid : 0;

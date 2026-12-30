@@ -1,8 +1,9 @@
 /* SPDX-License-Identifier: Apache-2.0 */
+#include <linux/mm_types.h>
+#include <linux/slab.h>
 #include <linux/mount.h>
 #include <linux/poll.h>
 #include <reliefnt/heap.h>
-#include <reliefnt/pty.h>
 #include <reliefnt/pseudo_fs.h>
 #include <reliefnt/permissions.h>
 #include <reliefnt/inventory.h>
@@ -11,7 +12,7 @@
 #include "internal.h"
 #include <linux/errno.h>
 
-/** @brief Retain only the actual module instance represented by this key.
+/** @brief Pin the original kernfs node or module instance for this inode.
  * @param name Borrowed intrinsic generated sysfs pathname.
  * @param out Receives an owned non-code identity, NULL for static inventory.
  * @param magic Required output, always false; sysfs links are ordinary links.
@@ -21,7 +22,10 @@
  */
 static int sysfs_key_identity(const char *name,void **out,bool *magic)
 {
-    *out=NULL;*magic=false;
+    *out = NULL;
+    *magic = false;
+    struct kernfs_node *kn = sysfs_find_node(name);
+    if (kn) { *out = kn; return 0; }
     if(__builtin_strncmp(name,"/sys/module/",12))return 0;
     const char *part=name+12;size_t length=0;
     while(part[length] && part[length]!='/')++length;
@@ -31,7 +35,12 @@ static int sysfs_key_identity(const char *name,void **out,bool *magic)
     char module_name[MODULE_NAME_LEN];__builtin_memcpy(module_name,part,length);module_name[length]=0;
     if(module_parameter_builtin_exists(module_name))return 0;
 #ifdef CONFIG_MODULES
-    *out=module_identity_get(module_name);return *out ? 0 : -ENOENT;
+    /* Module tokens and kernfs nodes are both aligned. Keep module tokens
+     * distinct without losing the pointer identity used by the VFS cache. */
+    void *token = module_identity_get(module_name);
+    if (!token) return -ENOENT;
+    *out = (void *)((uintptr_t)token | 1ul);
+    return 0;
 #else
     return -ENOENT;
 #endif
@@ -43,10 +52,11 @@ static int sysfs_key_identity(const char *name,void **out,bool *magic)
 static bool sysfs_key_alive(void *identity)
 {
 #ifdef CONFIG_MODULES
-    return module_identity_alive(identity);
-#else
-    return !identity;
+    if ((uintptr_t)identity & 1ul)
+        return module_identity_alive((void *)((uintptr_t)identity & ~1ul));
 #endif
+    struct kernfs_node *kn = identity;
+    return !kn || !(READ_ONCE(kn->flags) & KERNFS_REMOVING);
 }
 /** @brief Release a generated sysfs inode's non-code lifetime token.
  * @param identity Owned module-instance token, nullable; consumed once.
@@ -55,88 +65,104 @@ static bool sysfs_key_alive(void *identity)
 static void sysfs_key_put(void *identity)
 {
 #ifdef CONFIG_MODULES
-    module_identity_put(identity);
-#else
-    (void)identity;
+    if ((uintptr_t)identity & 1ul) {
+        module_identity_put((void *)((uintptr_t)identity & ~1ul));
+        return;
+    }
 #endif
+    kernfs_put(identity);
 }
 
-struct sysfs_foreground_view {
-    uint64_t generation;
-    uint32_t length;
-    char value[sizeof("tty4294967295\n") - 1];
-};
-
-/** @brief Allocate a per-description notification cursor for tty0/active.
- * @param name Intrinsic sysfs key. @param flags Already authorized open flags.
- * @param state Receives the owned cursor or NULL for ordinary sysfs files.
- * @return Zero or negative ENOMEM without publishing a partial cursor.
- */
-static int sysfs_foreground_open(const char *name, uint32_t flags, void **state)
+static int sysfs_open(const char *name, uint32_t flags, void **state)
 {
     (void)flags;
     *state = NULL;
-    if (__builtin_strcmp(name, SYSFS_TTY0_ACTIVE)) return 0;
-    struct sysfs_foreground_view *view = kernel_malloc(sizeof(*view));
-    if (!view) return -ENOMEM;
-    *view = (struct sysfs_foreground_view){0};
-    *state = view;
+    struct kernfs_node *kn = sysfs_find_node(name);
+    if (!kn) return 0;
+    if (kernfs_type(kn) != KERNFS_FILE) { kernfs_put(kn); return 0; }
+    struct kernfs_open_file *of = kzalloc(sizeof(*of), GFP_KERNEL);
+    if (!of) { kernfs_put(kn); return -ENOMEM; }
+    of->kn = kn;
+    *state = of;
     return 0;
 }
 
-/** @brief Render and acknowledge the current foreground VT on a fresh read.
- * @param state Borrowed cursor, serialized by the kernel execution transaction.
- * @param offset Byte position. @param buffer Destination for up to capacity bytes.
- * @param capacity Available bytes. @param read Receives the number copied.
- * @return Zero or a negative sysfs error; zero-length reads do not acknowledge.
- * Nonzero continuation offsets read the existing snapshot if it has been filled.
- */
-static int sysfs_foreground_read(void *state, uint64_t offset, void *buffer,
-                                 uint32_t capacity, uint32_t *read)
+int sysfs_node_read(struct kernfs_open_file *of, uint64_t offset, void *buffer,
+                    uint32_t capacity, uint32_t *read)
 {
-    struct sysfs_foreground_view *view = state;
+    struct kernfs_node *kn = of->kn;
     *read = 0;
-    if (!capacity) return 0;
-    if (!offset || !view->length) {
-        int rc = sysfs_read(SYSFS_TTY0_ACTIVE, 0, view->value, sizeof(view->value), &view->length);
-        if (rc) return rc;
-        view->generation = pty_vt_foreground_generation();
-    }
-    if (offset < view->length) {
-        uint32_t count = view->length - (uint32_t)offset;
-        if (count > capacity) count = capacity;
-        __builtin_memcpy(buffer, view->value + offset, count);
-        *read = count;
-    }
+    if (kernfs_type(kn) != KERNFS_FILE) return kernfs_type(kn) == KERNFS_DIR ? -EISDIR : -EINVAL;
+    if (!kernfs_get_active(kn)) return -ENODEV;
+    ssize_t n = kn->attr.ops->read(of, buffer, capacity, offset);
+    kernfs_put_active(kn);
+    if (n < 0) return n;
+    if ((size_t)n > capacity) return -EIO;
+    *read = n;
     return 0;
 }
 
-/** @brief Report normal file readiness and unacknowledged foreground changes.
- * @param state Borrowed per-description cursor. @param events Requested bits.
- * @param consume Delivery hint; only a fresh read acknowledges this attribute.
- * @param generation Optional output for the live change generation.
- * @param ready Receives readiness, including unconditional POLLERR on change.
- * @return True when the retained sysfs cursor handled the readiness query.
- */
-static bool sysfs_foreground_poll(void *state, short events, bool consume,
-                                 uint64_t *generation, short *ready)
+int sysfs_node_write(struct kernfs_open_file *of, uint64_t offset, const void *buffer,
+                     uint32_t length, uint32_t *written)
+{
+    *written = 0;
+    struct kernfs_node *kn = of->kn;
+    if (kernfs_type(kn) != KERNFS_FILE) return -EINVAL;
+    if (!length) return 0;
+    if (length > PAGE_SIZE) length = PAGE_SIZE;
+    char *buf = kmalloc(length + 1, GFP_KERNEL);
+    if (!buf) return -ENOMEM;
+    __builtin_memcpy(buf, buffer, length);
+    buf[length] = 0;
+    ssize_t n = -ENODEV;
+    if (kernfs_get_active(kn)) {
+        n = kn->attr.ops->write(of, buf, length, offset);
+        kernfs_put_active(kn);
+    }
+    kfree(buf);
+    if (n < 0) return n;
+    if ((size_t)n > length) return -EIO;
+    *written = n;
+    return 0;
+}
+
+static int sysfs_read_open(void *state, uint64_t offset, void *buffer,
+                           uint32_t capacity, uint32_t *read)
+{
+    return sysfs_node_read(state, offset, buffer, capacity, read);
+}
+
+static int sysfs_write_open(void *state, uint64_t offset, const void *buffer,
+                            uint32_t length, uint32_t *written)
+{
+    return sysfs_node_write(state, offset, buffer, length, written);
+}
+
+static bool sysfs_owns_write_open(void *state)
+{
+    return state != NULL;
+}
+
+static bool sysfs_poll_open(void *state, short events, bool consume,
+                            uint64_t *generation, short *ready)
 {
     (void)consume;
-    const struct sysfs_foreground_view *view = state;
-    uint64_t current = pty_vt_foreground_generation();
-    if (generation) *generation = current;
+    struct kernfs_open_file *of = state;
+    int event = atomic_read(&of->kn->attr.event);
+    if (generation) *generation = (unsigned int)event;
     *ready = events & (POLLIN | POLLOUT | POLLRDNORM | POLLWRNORM);
-    if (!view->length || view->generation != current)
+    if (of->event != event || (READ_ONCE(of->kn->flags) & KERNFS_REMOVING))
         *ready |= POLLERR | (events & POLLPRI);
     return true;
 }
 
-/** @brief Release the final reference's foreground notification cursor.
- * @param state Owned capture, consumed once.
- */
-static void sysfs_foreground_close(void *state)
+static void sysfs_close(void *state)
 {
-    kernel_free(state);
+    struct kernfs_open_file *of = state;
+    if (!of) return;
+    if (of->kn->attr.ops->release) of->kn->attr.ops->release(of);
+    kernfs_put(of->kn);
+    kfree(of);
 }
 
 /** @brief Retain the network captured by this generated filesystem instance.
@@ -145,7 +171,7 @@ static void sysfs_foreground_close(void *state)
 static void sysfs_instance_get(void *instance)
 {
     struct sysfs_instance *view=instance;
-    net_namespace_get(view->net_ns);
+    get_net(view->net_ns);
 }
 
 /** @brief Release the network after the final generated inode is destroyed.
@@ -154,7 +180,7 @@ static void sysfs_instance_get(void *instance)
 static void sysfs_instance_put(void *instance)
 {
     struct sysfs_instance *view=instance;
-    net_namespace_put(view->net_ns);
+    put_net(view->net_ns);
 }
 
 /** @brief Reject retained network keys after their original interface disappears.
@@ -172,26 +198,26 @@ static int sysfs_key_authorize(void *instance,const char *name,void *identity)
 }
 
 /** @copydoc sysfs_create_vfs_mount_in_net */
-int sysfs_create_vfs_mount_in_net(struct net_namespace *ns,struct vfs_mount **out)
+int sysfs_create_vfs_mount_in_net(struct net *ns,struct mount **out)
 {
     static const struct vfs_pseudo_provider provider={.root="/sys",.filesystem="sysfs",
         .lookup_instance=sysfs_lookup_instance,.read_instance=sysfs_read_instance,
         .write_instance=sysfs_write_instance,.truncate=sysfs_parameter_truncate,
         .readdir_instance=sysfs_readdir_instance,.readlink_instance=sysfs_readlink_instance,
-        .permissions=sysfs_parameter_permissions,.immediate_write=sysfs_uevent_key,
+        .permissions=sysfs_parameter_permissions,.immediate_write=sysfs_immediate_write,
         .get_instance=sysfs_instance_get,.put_instance=sysfs_instance_put,
         .authorize=sysfs_key_authorize,
         .get_identity=sysfs_key_identity,.identity_alive=sysfs_key_alive,.put_identity=sysfs_key_put,
-        .open=sysfs_foreground_open,.read_open=sysfs_foreground_read,
-        .poll_open=sysfs_foreground_poll,.close=sysfs_foreground_close
+        .open=sysfs_open,.read_open=sysfs_read_open,.write_open=sysfs_write_open,
+        .owns_write_open=sysfs_owns_write_open,.poll_open=sysfs_poll_open,.close=sysfs_close
     };
     const struct sysfs_instance view={.net_ns=ns};
     return vfs_pseudo_mount_new_with_state(&provider,&view,sizeof(view),out);
 }
 
 /** @copydoc sysfs_create_vfs_mount */
-int sysfs_create_vfs_mount(struct vfs_mount **out)
+int sysfs_create_vfs_mount(struct mount **out)
 {
-    const struct task *task=sched_current_task();
-    return sysfs_create_vfs_mount_in_net(task ? task->net_ns : NULL,out);
+    const struct task_struct *task=sched_current_task();
+    return sysfs_create_vfs_mount_in_net(task && task->nsproxy ? task->nsproxy->net_ns : NULL,out);
 }

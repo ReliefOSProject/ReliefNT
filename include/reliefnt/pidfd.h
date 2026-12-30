@@ -4,7 +4,7 @@
 
 #include <reliefnt/types.h>
 
-struct task;
+struct task_struct;
 struct task_file;
 struct pid;
 
@@ -14,7 +14,7 @@ struct pid;
  * @param flags Validated Linux PIDFD_NONBLOCK/PIDFD_THREAD flags.
  * @return New descriptor or negative Linux errno. The caller keeps its pin.
  */
-int task_pidfd_install(struct task *caller, struct pid *identity,
+int task_pidfd_install(struct task_struct *caller, struct pid *identity,
                        uint32_t flags);
 
 /** @brief Open a close-on-exec descriptor retaining one stable PID object.
@@ -22,7 +22,7 @@ int task_pidfd_install(struct task *caller, struct pid *identity,
  * @param pid Positive process or thread ID. @param flags Linux pidfd_open flags.
  * @return New file descriptor or negative Linux errno.
  */
-int64_t syscall_pidfd_open(struct task *caller, int32_t pid, uint32_t flags);
+int64_t syscall_pidfd_open(struct task_struct *caller, int32_t pid, uint32_t flags);
 /** @brief Recheck authorization and signal the identity pinned by an OFD.
  * @param caller Calling task under execution ownership. @param fd Its pidfd.
  * @param sig Linux signal number or zero for an existence/permission check.
@@ -30,7 +30,7 @@ int64_t syscall_pidfd_open(struct task *caller, int32_t pid, uint32_t flags);
  * @return Zero, negative Linux errno, or a private pre-enqueue retry result.
  * Sender UIDs are translated into the receiver's user namespace before enqueue.
  */
-int64_t syscall_pidfd_send_signal(struct task *caller, int fd, int sig,
+int64_t syscall_pidfd_send_signal(struct task_struct *caller, int fd, int sig,
                                  uint64_t pointer, uint32_t flags);
 /** @brief Observe or consume a child wait event using a pinned PID identity.
  * @param caller Calling task under execution ownership. @param fd Its pidfd.
@@ -41,7 +41,7 @@ int64_t syscall_pidfd_send_signal(struct task *caller, int fd, int sig,
  * Actual events map the child UID into the caller's namespace with overflow 65534.
  * A no-event result preserves the zeroed UID field.
  */
-int64_t syscall_pidfd_waitid(struct task *caller, int fd, uint64_t infop, uint64_t usage,
+int64_t syscall_pidfd_waitid(struct task_struct *caller, int fd, uint64_t infop, uint64_t usage,
                              uint32_t options);
 
 /** @brief Report exit/reap readiness without consuming the child event.

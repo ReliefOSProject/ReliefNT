@@ -1,5 +1,5 @@
 /* Page-owned, zero-on-allocation small-object heap. */
-#include <reliefnt/lock.h>
+#include <linux/spinlock.h>
 #include <reliefnt/mm.h>
 #include <reliefnt/memcg.h>
 #include <reliefnt/heap.h>
@@ -27,7 +27,7 @@ _Static_assert(SLAB_DATA_OFFSET < SLAB_PAGE_SIZE, "slab metadata must fit in one
 _Static_assert((SLAB_PAGE_SIZE - SLAB_DATA_OFFSET) / 16u <= SLAB_BITMAP_WORDS * 64u,
                "slab bitmap must represent every slot");
 static const uint16_t slab_sizes[SLAB_CLASS_COUNT] = {16, 32, 64, 128, 256, 512, 1024, 2048};
-static struct kernel_spinlock slab_lock = KERNEL_SPINLOCK_INIT;
+static DEFINE_RAW_SPINLOCK(slab_lock);
 static struct heap_tree_node *slab_pages;
 static struct slab_page *partial[SLAB_CLASS_COUNT];
 
@@ -113,10 +113,10 @@ void *slab_alloc_zero(size_t size, bool accounted)
     if (accounted && cgroup2_memory_charge_slab &&
         !cgroup2_memory_charge_slab(slab_sizes[c], &charge)) return NULL;
 
-    kernel_spin_lock_irqsave(&slab_lock, &flags);
+    raw_spin_lock_irqsave(&slab_lock, flags);
     page = partial[c];
     if (page) result = reserve_slot(page, charge != 0);
-    kernel_spin_unlock_irqrestore(&slab_lock, flags);
+    raw_spin_unlock_irqrestore(&slab_lock, flags);
     if (result) goto clear;
 
     phys = mm_alloc_pages(1);
@@ -140,7 +140,7 @@ void *slab_alloc_zero(size_t size, bool accounted)
     }
 
     /* A competing allocator may have published a usable slab while PMM ran. */
-    kernel_spin_lock_irqsave(&slab_lock, &flags);
+    raw_spin_lock_irqsave(&slab_lock, flags);
     page = partial[c];
     if (!page && fresh) {
         page = fresh;
@@ -149,7 +149,7 @@ void *slab_alloc_zero(size_t size, bool accounted)
         partial_add(page);
     }
     if (page) result = reserve_slot(page, charge != 0);
-    kernel_spin_unlock_irqrestore(&slab_lock, flags);
+    raw_spin_unlock_irqrestore(&slab_lock, flags);
     if (fresh) mm_free_pages(phys, 1);
     if (!result) {
         if (charge) cgroup2_memory_uncharge_slab(charge, slab_sizes[c]);
@@ -172,10 +172,10 @@ bool slab_free(void *memory)
     uintptr_t base = address & ~(uintptr_t)(SLAB_PAGE_SIZE - 1u);
     uint64_t flags, phys = 0;
     uintptr_t charge = 0;
-    kernel_spin_lock_irqsave(&slab_lock, &flags);
+    raw_spin_lock_irqsave(&slab_lock, flags);
     struct slab_page *page = (struct slab_page *)heap_tree_find(slab_pages, base);
     if (!page) {
-        kernel_spin_unlock_irqrestore(&slab_lock, flags);
+        raw_spin_unlock_irqrestore(&slab_lock, flags);
         return false;
     }
     size_t offset = (size_t)(address - base);
@@ -201,7 +201,7 @@ bool slab_free(void *memory)
             }
         }
     }
-    kernel_spin_unlock_irqrestore(&slab_lock, flags);
+    raw_spin_unlock_irqrestore(&slab_lock, flags);
     if (charge) cgroup2_memory_uncharge_slab(charge, unit);
     if (phys) mm_free_pages(phys, 1);
     return true;

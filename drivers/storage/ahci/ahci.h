@@ -1,8 +1,8 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #ifndef RELIEFNT_AHCI_PRIVATE_H
 #define RELIEFNT_AHCI_PRIVATE_H
-#include <reliefnt/dma.h>
-#include <reliefnt/lock.h>
+#include <linux/spinlock.h>
+#include <linux/dma-mapping.h>
 #include "hardware.h"
 
 /** @brief Flush an AHCI port synchronously through its owned nondata command slot.
@@ -28,17 +28,17 @@ int ahci_read_atapi_blocks_retry(struct ahci_hba_port *port, uint64_t lba, uint3
 int ahci_read_lba_retry(struct ahci_hba_port *port, uint64_t lba, uint32_t sector_count, void *buffer);
 /** @brief STOP, allocate/reset per-port backing and publish physical addresses.
  * @param port Stable mapped port, transport lock held or BSP boot-only.
- * @param mask Inclusive controller DMA limit, UINT32_MAX unless CAP.S64A set.
+ * @param dev DMA owner with the controller address mask installed.
  * @return Zero or native errno; failed STOP retains/quarantines all old pages.
  */
-int ahci_setup_port(struct ahci_hba_port *port, uint64_t mask);
+int ahci_setup_port(struct ahci_hba_port *port, struct device *dev);
 /** @brief Enable FIS reception and classify an attached ATA/ATAPI device before ST.
  * @param port Stable mapped port with no registered I/O, controller owned by the driver.
- * @param mask Inclusive controller DMA limit.
+ * @param dev DMA owner with the controller address mask installed.
  * @param optical Receives whether the ready device is ATAPI on success.
  * @return Zero or probe/STOP error. On failure backing is released only after STOP.
  */
-int ahci_probe_port(struct ahci_hba_port *port, uint64_t mask, bool *optical);
+int ahci_probe_port(struct ahci_hba_port *port, struct device *dev, bool *optical);
 /** @brief STOP and release driver ports after external users/admission drain.
  * @return Zero or -EIO, retaining failed ports for retry; transport lock required.
  */
@@ -73,10 +73,13 @@ void ahci_pending_clear(void);
 struct ahci_port_dma {
     struct ahci_port_dma *next;
     struct ahci_hba_port *port;
-    struct dma_buffer descriptors, data;
-    uint64_t mask;
+    struct device *dev;
+    void *descriptors, *data;
+    dma_addr_t descriptors_dma, data_dma;
+    size_t transfer_bytes;
+    enum dma_data_direction direction;
     bool quarantined;
-    struct kernel_spinlock irq_lock;
+    raw_spinlock_t irq_lock;
     uint32_t irq_status;
     bool irq_enabled;
 };
@@ -124,12 +127,12 @@ struct ahci_port_dma *ahci_dma_find(struct ahci_hba_port *port);
 struct ahci_port_dma *ahci_dma_first(void);
 /** @brief Claim per-port backing before publishing descriptor addresses to DMA.
  * @param port Stable stopped port; identity only, not dereferenced here.
- * @param mask Inclusive controller DMA mask, unchanged for an existing context.
+ * @param dev DMA owner with the controller address mask installed.
  * @param out Required borrowed result, NULL on failure; caller serializes.
- * @return Zero, -EINVAL, -EBUSY for a changed mask, or allocation error. All
+ * @return Zero, -EINVAL, -EBUSY for a changed owner, or allocation error. All
  *         partial allocations rolled back; existing port backing is preserved.
  */
-int ahci_dma_create(struct ahci_hba_port *port, uint64_t mask,
+int ahci_dma_create(struct ahci_hba_port *port, struct device *dev,
                     struct ahci_port_dma **out);
 /** @brief Return slot-zero command header within owned CPU descriptor pages.
  * @param dma Stable allocated per-port context under transport exclusion.
@@ -147,6 +150,8 @@ struct ahci_cmd_table *ahci_dma_table(struct ahci_port_dma *dma);
  * @return Zero, -EINVAL, or -EBUSY; no buffer state changes on failed STOP.
  */
 int ahci_dma_reset(struct ahci_port_dma *dma, bool stopped);
+/** Retire a completed transfer, copying a read only to a live caller. */
+int ahci_dma_complete(struct ahci_port_dma *dma, void *destination);
 /** @brief Stage real transfer and program full-width PRDT physical addresses.
  * @param dma Stable per-port context under transport exclusion, idle engine.
  * @param bytes Nonzero transfer bytes, at most AHCI_DMA_DATA_BYTES.

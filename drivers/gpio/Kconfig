@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: Apache-2.0
+config GPIOLIB
+    bool "GPIO support"
+    default y
+    help
+      Register GPIO controllers and let drivers obtain GPIO descriptors
+      and interrupts from firmware.
+
+config GPIOLIB_IRQCHIP
+    bool
+    depends on GPIOLIB
+
+config GPIO_CDEV
+    bool "Character device (/dev/gpiochipN) support"
+    depends on GPIOLIB
+    default y
+    help
+      Provide the GPIO character device ABI for line requests, value
+      operations, line information and interrupt events.
+
+config GPIO_CDEV_V1
+    bool "Support GPIO ABI Version 1"
+    depends on GPIO_CDEV
+    default y

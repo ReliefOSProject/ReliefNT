@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: Apache-2.0
+config DRM_BOCHS
+    tristate "Bochs dispi VGA (QEMU stdvga)"
+    depends on DRM && PCI
+    select DRM_VRAM_HELPER
+    default y
+    help
+      Enable native modesetting, VRAM-backed GEM buffers and fbdev
+      emulation for the Bochs, QEMU and Simics PCI VGA adapters.
+      Select M to build the bochs module.

@@ -10,10 +10,9 @@
 /** @brief Open on a stable OFD before a driver can retain the file address.
  * @param device stat-encoded device number. @param task Opening task.
  * @param slot Unpublished descriptor. Caller discards the descriptor on failure.
- * @return Zero or negative errno. The table keeps its own reference across
- * promotion. No character registry lock spans allocation or a callback.
+ * @return Zero or negative errno. The table retains its reference during open. No character registry lock spans allocation or a callback.
  */
-static inline int character_file_open_fd(uint64_t device, struct task *task, struct task_file *slot)
+static inline int character_file_open_fd(uint64_t device, struct task_struct *task, struct task_file *slot)
 {
     struct task_file *file = task_file_get(slot);
     if (!file)

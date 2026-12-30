@@ -3,6 +3,7 @@
 #define RELIEFNT_MODULE_H
 
 #include <reliefnt/types.h>
+#include <linux/init.h>
 
 #define MODULE_NAME_LEN 56u
 #define RELIEFNT_MODULE_ABI_VERSION 1u
@@ -51,7 +52,7 @@
 
 struct module_runtime;
 struct task_file;
-struct task;
+struct task_struct;
 
 enum module_state { MODULE_COMING, MODULE_LIVE, MODULE_GOING };
 struct module_status {
@@ -83,35 +84,6 @@ struct modversion_info {
     char name[MODULE_NAME_LEN];
 };
 
-struct module_initcall {
-    const char *name;
-    int (*init)(void);
-    void (*exit)(void);
-};
-
-/** @brief Run builtin subsystems then ordinary devices once, retaining the first failure.
- * @return First negative initializer result or zero; repeated calls are idempotent.
- * Boot CPU only before userspace/AP execution, no concurrent calls. The caller
- * supplies the execution context; no module-table lock spans an initializer.
- */
-int module_run_builtin_initcalls(void);
-/** @brief Register linked builtin filesystems before any root filesystem probe.
- * @return First negative initializer result or zero, retained on later calls.
- * Boot CPU only after heap/IRQ setup, before storage root construction and
- * userspace/AP execution. Only fs_initcall records run; ordinary device
- * initializers retain their later phase. No module lock spans callbacks.
- */
-int module_run_fs_initcalls(void);
-/** @brief Discover/register builtin block devices before any root-volume probe.
- * @return First initializer error or zero, retained on repeated calls.
- * Boot CPU after memory, IRQ and driver manager setup, with one execution
- * transaction. Only block records run; ordinary input/network/sound stays later.
- * No module/registry lock spans native init or its explicitly suspended I/O.
- */
-int module_run_block_initcalls(void);
-
-/* Linked subsystem initcalls run before ordinary device records; an external
- * subsystem remains a normal module with one init entry and explicit deps. */
 #ifdef MODULE
 extern struct module __this_module;
 #define THIS_MODULE (&__this_module)
@@ -119,32 +91,10 @@ extern struct module __this_module;
     extern __typeof__(function) init_module __attribute__((alias(#function)))
 #define module_exit(function) \
     extern __typeof__(function) cleanup_module __attribute__((alias(#function)))
-#define fs_initcall(function) MODULE_INFO(reliefnt_phase,"filesystem"); module_init(function)
-#define block_initcall(function) MODULE_INFO(reliefnt_phase,"block"); module_init(function)
-#define subsys_initcall(function) module_init(function)
 #else
 #define THIS_MODULE ((struct module *)0)
-#define module_init(function) \
-    static const struct module_initcall __RN_JOIN(__initcall_, function) \
-    __attribute__((used, section(".reliefnt.initcall"), aligned(8))) = \
-        { KBUILD_MODNAME, function, (void (*)(void))0 }
-#define module_exit(function) \
-    static void (*const __RN_JOIN(__exitcall_, function))(void) \
-    __attribute__((used, section(".reliefnt.exitcall"), aligned(8))) = function
-#define subsys_initcall(function) \
-    static const struct module_initcall __RN_JOIN(__subsys_initcall_, function) \
-    __attribute__((used, section(".reliefnt.subsys_initcall"), aligned(8))) = \
-        { KBUILD_MODNAME, function, (void (*)(void))0 }
-#define fs_initcall(function) \
-    MODULE_INFO(reliefnt_phase,"filesystem"); \
-    static const struct module_initcall __RN_JOIN(__fs_initcall_, function) \
-    __attribute__((used, section(".reliefnt.fs_initcall"), aligned(8))) = \
-        { KBUILD_MODNAME, function, (void (*)(void))0 }
-#define block_initcall(function) \
-    MODULE_INFO(reliefnt_phase,"block"); \
-    static const struct module_initcall __RN_JOIN(__block_initcall_, function) \
-    __attribute__((used, section(".reliefnt.block_initcall"), aligned(8))) = \
-        { KBUILD_MODNAME, function, (void (*)(void))0 }
+#define module_init(fn) __initcall(fn)
+#define module_exit(fn) __exitcall(fn)
 #endif
 
 /**
@@ -181,9 +131,9 @@ int module_file_validate(const struct task_file *file,unsigned int flags);
  * syscall replacement and exit; releases its inode pin after allowing writes.
  */
 #ifdef CONFIG_MODULES
-void module_file_cancel(struct task *task);
+void module_file_cancel(struct task_struct *task);
 #else
-static inline void module_file_cancel(struct task *task){(void)task;}
+static inline void module_file_cancel(struct task_struct *task){(void)task;}
 #endif
 
 
@@ -203,8 +153,10 @@ int module_unload(const char *name, unsigned int flags);
  */
 #ifdef CONFIG_MODULES
 bool try_module_get(struct module *owner);
+void __module_get(struct module *owner);
 #else
 static inline bool try_module_get(struct module *owner) { return owner==NULL; }
+static inline void __module_get(struct module *owner) { (void)owner; }
 #endif
 
 /**

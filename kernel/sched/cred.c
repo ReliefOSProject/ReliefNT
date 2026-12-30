@@ -18,7 +18,7 @@ const struct cred *get_cred(const struct cred *cred)
     struct cred *copy = kmemdup(cred, sizeof(*copy), GFP_KERNEL_ACCOUNT);
     if (!copy) return NULL;
     refcount_set(&copy->usage, 1);
-    copy->user_ns = user_namespace_get(cred->user_ns);
+    copy->user_ns = get_user_ns(cred->user_ns);
     copy->group_info = get_group_info(cred->group_info);
     return copy;
 }
@@ -35,7 +35,7 @@ void put_cred(const struct cred *cred)
 {
     if (!cred || !refcount_dec_and_test(&((struct cred *)cred)->usage)) return;
     put_group_info(cred->group_info);
-    user_namespace_put(cred->user_ns);
+    put_user_ns(cred->user_ns);
     kfree(cred);
 }
 EXPORT_SYMBOL(put_cred);
@@ -43,7 +43,7 @@ EXPORT_SYMBOL(put_cred);
 /** @brief Prepare an unpublished copy, including independent references to shared objects. */
 struct cred *prepare_creds(void)
 {
-    struct task *task = sched_current_task();
+    struct task_struct *task = sched_current_task();
     /* The live prefix always has usage zero, so get_cred creates a private copy. */
     return task ? (struct cred *)get_cred(__task_cred(task)) : NULL;
 }
@@ -58,15 +58,15 @@ EXPORT_SYMBOL(abort_creds);
 /** @brief Consume a prepared credential. Any old file snapshots retain their own pins. */
 int commit_creds(struct cred *new_cred)
 {
-    struct task *task = sched_current_task();
+    struct task_struct *task = sched_current_task();
     if (!task || !new_cred || !refcount_read(&new_cred->usage)) return -EINVAL;
     struct group_info *old_groups = task->groups;
     struct user_namespace *old_ns = task->user_ns;
     get_group_info(new_cred->group_info);
-    user_namespace_get(new_cred->user_ns);
+    get_user_ns(new_cred->user_ns);
     task_credentials_publish(task, new_cred);
     put_group_info(old_groups);
-    user_namespace_put(old_ns);
+    put_user_ns(old_ns);
     put_cred(new_cred);
     return 0;
 }
@@ -133,7 +133,7 @@ EXPORT_SYMBOL(in_egroup_p);
 
 bool ns_capable(struct user_namespace *ns, int cap)
 {
-    struct task *task = sched_current_task();
+    struct task_struct *task = sched_current_task();
     return task && cred_capable(__task_cred(task), ns, cap);
 }
 EXPORT_SYMBOL(ns_capable);

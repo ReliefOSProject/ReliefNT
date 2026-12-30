@@ -3,7 +3,7 @@
 #define RELIEFNT_LINUX_CRED_H
 #include <linux/cred_types.h>
 #include <linux/sched.h>
-#include <reliefnt/user_namespace.h>
+#include <linux/user_namespace.h>
 
 /* Borrowed credentials are valid inside the current execution transaction.
  * Use get_cred() before retaining them beyond it, including across a sleep. */

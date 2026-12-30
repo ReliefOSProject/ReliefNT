@@ -1,60 +1,37 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #ifndef RELIEFNT_SYSFS_INTERNAL_H
 #define RELIEFNT_SYSFS_INTERNAL_H
+#include <linux/kernfs.h>
+#include <linux/kobject.h>
 #include <reliefnt/moduleparam.h>
 #include <reliefnt/permissions.h>
 #include <reliefnt/storage.h>
-#include <reliefnt/net_namespace.h>
+#include <net/net_namespace.h>
 #include <reliefnt/text_stream.h>
 
-enum attribute {
+extern struct kernfs_node *sysfs_root_kn;
+struct kernfs_node *sysfs_find_node(const char *path);
+int sysfs_add_file_mode_ns(struct kernfs_node *dir, const struct attribute *attr,
+                           bool binary, umode_t mode, const void *ns);
+
+enum sysfs_kind {
     A_DIR,
     A_LINK,
-    A_ACPI_TABLE,
     A_DMI,
     A_CPUSET,
     A_CPU_ONLINE,
-    A_TTY_ACTIVE,
     A_PACKAGE,
     A_CORE,
     A_SIBLINGS,
     A_PACKAGE_LIST,
-    A_PCI_VENDOR,
-    A_PCI_DEVICE,
-    A_PCI_CLASS,
-    A_PCI_REV,
-    A_PCI_SUBVENDOR,
-    A_PCI_SUBDEVICE,
-    A_PCI_ALIAS,
-    A_PCI_CONFIG,
-    A_FB_NAME,
-    A_FB_SIZE,
-    A_FB_BPP,
-    A_FB_STRIDE,
-    A_FB_MODES,
-    A_FB_DEV,
-    A_FB_UEVENT,
-    A_DRM_MODES,
-    A_DRM_EDID,
-    A_CONNECTED,
-    A_ENABLED,
-    A_PCI_UEVENT,
-    A_BLOCK_NUMBER,
-    A_BLOCK_TEXT,
-    A_DRM_DEV,
-    A_DRM_UEVENT,
-    A_DRM_RENDER_DEV,
-    A_DRM_RENDER_UEVENT,
-    A_INPUT,
-    A_MODULE_TEXT,
-    A_MODULE_NUMBER,
+    A_TEXT,
+    A_NUMBER,
     A_MODULE_PARAMETER,
-    A_POWER_SUPPLY,
     A_ERROR
 };
 struct sys_node {
     const char *path;
-    enum attribute attr;
+    enum sysfs_kind attr;
     uint32_t index;
     const char *target;
     const char *parameter;
@@ -62,18 +39,16 @@ struct sys_node {
 };
 typedef int (*sys_visit)(const struct sys_node *, void *);
 
-#ifdef CONFIG_ACPI_LAPTOP_POWER
-struct text_stream;
-int sysfs_power_supplies(sys_visit visit, void *context);
-void sysfs_power_supply_value(const struct sys_node *node, struct text_stream *stream);
-#endif
+int sysfs_node_read(struct kernfs_open_file *of, uint64_t offset, void *buffer,
+                    uint32_t capacity, uint32_t *read);
+int sysfs_node_write(struct kernfs_open_file *of, uint64_t offset, const void *buffer,
+                     uint32_t length, uint32_t *written);
+bool sysfs_immediate_write(const char *path);
 
 struct sysfs_instance {
-    struct net_namespace *net_ns;
+    struct net *net_ns;
 };
 
-#define SYSFS_TTY0_ACTIVE "/sys/devices/virtual/tty/tty0/active"
-#define SYSFS_ACPI_TABLES "/sys/firmware/acpi/tables"
 
 /** @brief Decode an intrinsic sysfs module parameter key.
  * @param path Borrowed provider-internal path, never a global routing input.
@@ -141,23 +116,7 @@ int sysfs_readlink_instance(void *instance,const char *path,char *buffer,uint32_
  * @param ns Borrowed retained scope. @param visit Synchronous node consumer.
  * @param context Consumer data. @return Visitor result under execution ownership.
  */
-int sysfs_network_walk(struct net_namespace *ns,sys_visit visit,void *context);
-/** @brief Identify the input inventory's intrinsic mount-relative keys.
- * @param path Provider key beginning with /sys.
- * @return True for input class, virtual input and evdev device-number paths.
- */
-bool sysfs_input_key(const char *path);
-/** @brief Visit the normalized input devices and their event interfaces.
- * @param visit Synchronous node consumer; path and target are borrowed.
- * @param context Visitor data.
- * @return First nonzero visitor result, or zero after enumeration.
- */
-int sysfs_input_walk(sys_visit visit, void *context);
-/** @brief Stream a Linux input attribute derived from the evdev endpoint.
- * @param node Resolved input file with a stable endpoint kind and attribute.
- * @param stream Caller-owned byte range.
- */
-void sysfs_input_value(const struct sys_node *node, struct text_stream *stream);
+int sysfs_network_walk(struct net *ns,sys_visit visit,void *context);
 /** @brief Identify intrinsic paths belonging to network class/device inventory.
  * @param path Borrowed intrinsic path. @return True for a network key.
  */

@@ -1,8 +1,8 @@
 /* ReliefOS kernel heap: zeroed slab slots and contiguous page-backed runs. */
+#include <linux/spinlock.h>
 #include <reliefnt/export.h>
 #include <reliefnt/heap.h>
 #include <reliefnt/console.h>
-#include <reliefnt/lock.h>
 #include <reliefnt/mm.h>
 #include <reliefnt/memcg.h>
 #include "heap_internal.h"
@@ -19,7 +19,7 @@ struct kernel_heap_header {
     uint64_t padding;
 };
 _Static_assert(sizeof(struct kernel_heap_header) % 16u == 0, "large heap payload must be aligned");
-static struct kernel_spinlock large_lock = KERNEL_SPINLOCK_INIT;
+static DEFINE_RAW_SPINLOCK(large_lock);
 static struct heap_tree_node *large_allocations;
 
 /** @brief Report initialization of the zero-preserving kernel heap.
@@ -58,9 +58,9 @@ static void *heap_alloc(size_t size, bool accounted)
     header->tree.height = 1;
     header->phys = phys;
     header->pages = (uint32_t)page_count;
-    kernel_spin_lock_irqsave(&large_lock, &flags);
+    raw_spin_lock_irqsave(&large_lock, flags);
     large_allocations = heap_tree_insert(large_allocations, &header->tree);
-    kernel_spin_unlock_irqrestore(&large_lock, flags);
+    raw_spin_unlock_irqrestore(&large_lock, flags);
     return header + 1;
 }
 
@@ -85,14 +85,14 @@ void kernel_free(void *memory)
     uintptr_t address = (uintptr_t)memory;
     if (!memory || slab_free(memory) || address < sizeof(struct kernel_heap_header)) return;
     uintptr_t key = address - sizeof(struct kernel_heap_header);
-    kernel_spin_lock_irqsave(&large_lock, &flags);
+    raw_spin_lock_irqsave(&large_lock, flags);
     struct kernel_heap_header *header = (struct kernel_heap_header *)heap_tree_find(large_allocations, key);
     if (header) {
         large_allocations = heap_tree_remove(large_allocations, key);
         phys = header->phys;
         pages = header->pages;
     }
-    kernel_spin_unlock_irqrestore(&large_lock, flags);
+    raw_spin_unlock_irqrestore(&large_lock, flags);
     if (phys) mm_free_pages(phys, pages);
 }
 

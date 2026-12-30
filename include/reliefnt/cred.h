@@ -7,7 +7,7 @@
  * The caller supplies references for any replaced namespace or group list and
  * releases the old ones afterwards. Scalar-only edits reuse the live pins.
  */
-static inline void task_credentials_publish(struct task *task, const struct cred *next)
+static inline void task_credentials_publish(struct task_struct *task, const struct cred *next)
 {
     uint32_t uid = __kuid_val(next->uid);
     if (task->uid != uid)

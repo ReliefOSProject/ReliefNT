@@ -2,7 +2,7 @@
 #include "../internal.h"
 #include <reliefnt/posix_acl.h>
 #include <reliefnt/swap.h>
-#include <reliefnt/user_namespace.h>
+#include <linux/user_namespace.h>
 #include <linux/capability.h>
 #include <linux/mount.h>
 
@@ -16,7 +16,7 @@
  * @param privileged True when the caller has effective CAP_SYS_ADMIN.
  * @return Zero on success, or negative errno or internal retry.
  */
-static int xattr_get_permission(struct task *task,const struct vfs_path *path,
+static int xattr_get_permission(struct task_struct *task,const struct path *path,
                                 const char *name,bool privileged)
 {
     if (!__builtin_strncmp(name,"trusted.",8)) return privileged ? 0 : -LINUX_ENODATA;
@@ -38,7 +38,7 @@ static int xattr_get_permission(struct task *task,const struct vfs_path *path,
  * @param task Caller with stable credentials. @param path Actual inode.
  * @param name Qualified attribute name. @param privileged CAP_SYS_ADMIN.
  * @return Zero or negative permission, type, namespace or provider errno. */
-static int xattr_fuse_write_permission(struct task *task,const struct vfs_path *path,
+static int xattr_fuse_write_permission(struct task_struct *task,const struct path *path,
                                        const char *name,bool privileged)
 {
     const struct storage_node *node=vfs_path_node(path);
@@ -63,7 +63,7 @@ static int xattr_fuse_write_permission(struct task *task,const struct vfs_path *
  * @param length Exact xattr length. @param import True for syscall input.
  * @return Zero or EINVAL for malformed data or an unmapped input qualifier.
  */
-static int xattr_map_acl(struct task *task,void *bytes,uint32_t length,bool import)
+static int xattr_map_acl(struct task_struct *task,void *bytes,uint32_t length,bool import)
 {
     struct posix_acl_xattr *acl=bytes;
     if(length<sizeof(*acl) || (length-sizeof(*acl))%sizeof(acl->entries[0]) ||
@@ -88,7 +88,7 @@ static int xattr_map_acl(struct task *task,void *bytes,uint32_t length,bool impo
  * @param path Actual retained inode. @param clear_setgid Receives setgid policy.
  * @return Zero on authorization, or negative metadata/permission errno.
  */
-static int xattr_acl_permission(struct task *task,const struct vfs_path *path,bool *clear_setgid)
+static int xattr_acl_permission(struct task_struct *task,const struct path *path,bool *clear_setgid)
 {
     struct reliefos_permissions metadata;
     int rc=vfs_path_permissions(path,&metadata,false);
@@ -105,22 +105,17 @@ static int xattr_acl_permission(struct task *task,const struct vfs_path *path,bo
  * @param path Required output for a borrowed path valid within the descriptor scope.
  * @return Zero, EBADF for invalid or O_PATH descriptors, or EOPNOTSUPP without a VFS path.
  */
-static int xattr_fd_path(struct task *task,int fd,const struct vfs_path **path)
+static int xattr_fd_path(struct task_struct *task,int fd,const struct path **path)
 {
     struct task_file *file=task_file_for_io(task,fd);
     if (file) {
         if (file->flags&TASK_FILE_FLAG_PATH) return -RELIEFOS_EBADF;
-        if (vfs_path_node(&file->path_ref)) {
-            *path=&file->path_ref;
+        if (vfs_path_node(&file->filp.f_path)) {
+            *path=&file->filp.f_path;
             return 0;
         }
     }
-    struct task_pty_fd *pty=task_pty_for_io(task,fd);
-    if (pty && pty->description && vfs_path_node(&pty->description->path_ref)) {
-        *path=&pty->description->path_ref;
-        return 0;
-    }
-    if (!file && !pty && task_fd_descriptor_flags(task,fd)<0) return -RELIEFOS_EBADF;
+    if (!file) return -RELIEFOS_EBADF;
     return -RELIEFOS_EOPNOTSUPP;
 }
 
@@ -137,7 +132,7 @@ static int xattr_fd_path(struct task *task,int fd,const struct vfs_path **path)
  * An internal retry may be requested by path resolution or demand paging.
  * Trusted attributes require CAP_SYS_ADMIN in the initial user namespace.
  */
-int64_t syscall_xattr(struct vfs_namespace *ns,struct task *task,uint64_t number,
+int64_t syscall_xattr(struct mnt_namespace *ns,struct task_struct *task,uint64_t number,
                       uint64_t a0,uint64_t a1,uint64_t a2,uint64_t a3,uint64_t a4)
 {
     if (!task) return -RELIEFOS_ESRCH;
@@ -151,7 +146,7 @@ int64_t syscall_xattr(struct vfs_namespace *ns,struct task *task,uint64_t number
     if (set && ((uint32_t)a4&~3u)) return -RELIEFOS_EINVAL;
     if (set && a3>XATTR_BUFFER_MAX) return -RELIEFOS_E2BIG;
 
-    const struct vfs_path *path=NULL;
+    const struct path *path=NULL;
     struct task_user_text name={0};
     struct vfs_lookup_result found={0};
     int rc=0;

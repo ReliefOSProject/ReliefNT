@@ -32,8 +32,7 @@ struct drm_property_blob {
     struct drm_device *dev;
     size_t length;
     void *data;
-    struct drm_file *owner;
-    struct drm_property_blob *next;
+    struct list_head head, head_file;
 };
 
 #define obj_to_property(obj) container_of(obj, struct drm_property, base)

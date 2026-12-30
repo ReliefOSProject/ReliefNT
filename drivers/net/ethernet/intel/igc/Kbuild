@@ -1,0 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+obj-$(CONFIG_IGC) += igc.o
+igc-y := main.o hardware.o rings.o interrupt.o io.o
+
+include $(srctree)/scripts/Makefile.module

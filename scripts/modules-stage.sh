@@ -22,15 +22,16 @@ if [ -z "$extmod" ]; then
     cp "$out/include/config/module.abi" "$work/lib/modules/$release/module.abi"
     # Keep binary attribution within the versioned, checksummed kernel payload.
     mkdir -p "$work/lib/modules/$release/LICENSES/realtek"
-    cp "$src/LICENSE" "$src/NOTICE" "$work/lib/modules/$release/LICENSES/"
+    sh "$src/scripts/install-licenses.sh" "$src" "$work/lib/modules/$release/LICENSES" kernel
     cp "$src/LICENSES/realtek/OpenBSD-ISC.txt" \
        "$src/LICENSES/realtek/OpenBSD-BSD-4-Clause.txt" \
        "$src/LICENSES/realtek/Realtek-firmware.txt" \
+       "$src/LICENSES/realtek/Realtek-r8169-firmware.txt" \
        "$work/lib/modules/$release/LICENSES/realtek/"
-    if grep -Eq '^CONFIG_IWL9000=[ym]$' "$out/.config"; then
-        mkdir -p "$work/lib/modules/$release/LICENSES/iwl9000"
-        cp "$src/drivers/net/iwl9000/LICENSE.iwm" "$src/drivers/net/iwl9000/LICENSE.bearssl" \
-            "$work/lib/modules/$release/LICENSES/iwl9000/"
+    if grep -Eq '^CONFIG_IWLWIFI=[ym]$' "$out/.config"; then
+        mkdir -p "$work/lib/modules/$release/LICENSES/iwlwifi"
+        cp "$src/drivers/net/wireless/intel/iwlwifi/LICENSE.iwm" "$src/drivers/net/wireless/intel/iwlwifi/LICENSE.bearssl" \
+            "$work/lib/modules/$release/LICENSES/iwlwifi/"
     fi
     if grep -qx 'CONFIG_FW_LOADER=y' "$out/.config"; then
         mkdir -p "$work/lib/modules/$release/LICENSES/firmware-loader"

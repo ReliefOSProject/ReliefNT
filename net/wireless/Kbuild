@@ -1,4 +1,4 @@
 # SPDX-License-Identifier: Apache-2.0
-obj-y := station.o
+obj-y := core.o util.o scan.o sme.o mlme.o nl80211.o nl80211_key.o nl80211_auth.o
 
 include $(srctree)/scripts/Makefile.module

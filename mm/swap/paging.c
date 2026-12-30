@@ -1,7 +1,8 @@
 /* SPDX-License-Identifier: Apache-2.0 */
+#include <reliefnt/lock.h>
 #include "../user/memory_internal.h"
 #include <reliefnt/swap.h>
-#include <reliefnt/futex.h>
+#include <linux/futex.h>
 #include <reliefnt/swap_internal.h>
 #include <reliefnt/shmem_page.h>
 #include <reliefnt/export.h>
@@ -11,11 +12,11 @@
  * @param as Root protected by the execution writer. @return Borrowed task or NULL.
  * No task or movable address-space pointer survives this transaction.
  */
-static struct task *swap_find_owner(const struct address_space *as)
+static struct task_struct *swap_find_owner(const struct mm_struct *as)
 {
     if (!as || !as->cr3) return NULL;
     for (uint32_t i = 0;; ++i) {
-        struct task *task = sched_task_at(i);
+        struct task_struct *task = sched_task_at(i);
         if (!task) break;
         if (task->kind == TASK_KIND_USER && task->state != TASK_EXITED &&
             sched_task_as(task)->cr3 == as->cr3) return task;
@@ -28,7 +29,7 @@ static struct task *swap_find_owner(const struct address_space *as)
  * @return True only for a private, unlocked mapping whose provenance can be
  * checked further by the physical/cache ownership checks at the call site.
  */
-static bool swap_private_candidate(struct task *task, uint64_t page)
+static bool swap_private_candidate(struct task_struct *task, uint64_t page)
 {
     struct task_vma *vma = task_vma_containing(task, page, page + PAGE_SIZE);
     if (vma) {
@@ -49,7 +50,7 @@ static bool swap_private_candidate(struct task *task, uint64_t page)
  * @param task Live task under the writer. @param page Aligned user page.
  * @param error x86 fault flags. @return True when current policy allows access.
  */
-static bool swap_fault_allowed(struct task *task, uint64_t page, uint64_t error)
+static bool swap_fault_allowed(struct task_struct *task, uint64_t page, uint64_t error)
 {
     if (error & 8ULL) return false;
     struct task_vma *vma = task_vma_containing(task, page, page + PAGE_SIZE);
@@ -71,13 +72,13 @@ static bool swap_fault_allowed(struct task *task, uint64_t page, uint64_t error)
  * negative errno. The caller proves no other spin/reader/loader/usercopy lock;
  * no transaction release or deferred I/O occurs during this one-page transfer.
  */
-int swap_try_evict(struct address_space *as, uint64_t va)
+int swap_try_evict(struct mm_struct *as, uint64_t va)
 {
     if (!kernel_execution_is_outermost()) return -EDEADLK;
     uint64_t page = va & ~(PAGE_SIZE - 1ULL);
     if (!as || page < RELIEFNT_USER_BASE || page >= RELIEFNT_USER_TOP ||
         mm_context_lock_intent_intersects(as, page, page + PAGE_SIZE)) return 0;
-    struct task *task = swap_find_owner(as);
+    struct task_struct *task = swap_find_owner(as);
     if (!task || !swap_private_candidate(task, page)) return 0;
     enum paging_user_entry_kind kind = paging_user_entry_kind(as, page);
     if (kind != PAGING_USER_ENTRY_RESIDENT && kind != PAGING_USER_ENTRY_PROTNONE) return 0;
@@ -119,11 +120,11 @@ int swap_try_evict(struct address_space *as, uint64_t va)
  * @param error x86 fault flags. @return One on success, zero for a non-swap
  * leaf, or terminal negative errno; read failure preserves the slot and bytes.
  */
-int swap_resolve_fault(struct task *task, uint64_t address, uint64_t error)
+int swap_resolve_fault(struct task_struct *task, uint64_t address, uint64_t error)
 {
     if (!task || task->kind != TASK_KIND_USER) return 0;
     uint64_t page = address & ~(PAGE_SIZE - 1ULL);
-    struct address_space *as = sched_task_as(task);
+    struct mm_struct *as = sched_task_as(task);
     enum paging_user_entry_kind kind = paging_user_entry_kind(as, page);
     if (kind != PAGING_USER_ENTRY_SWAP)
         return kind == PAGING_USER_ENTRY_EMPTY && swap_shmem_fault ?
@@ -153,12 +154,12 @@ int swap_resolve_fault(struct task *task, uint64_t address, uint64_t error)
  * @param address User address. @return One on transfer, zero for a non-swap
  * leaf, or negative errno. Failed reads leave the marker and durable slot intact.
  */
-int swap_restore_leaf(struct task *task, uint64_t address)
+int swap_restore_leaf(struct task_struct *task, uint64_t address)
 {
     if (!task || task->kind != TASK_KIND_USER) return 0;
     if (!kernel_execution_is_outermost()) return -EDEADLK;
     uint64_t page = address & ~(PAGE_SIZE - 1ULL);
-    struct address_space *as = sched_task_as(task);
+    struct mm_struct *as = sched_task_as(task);
     if (paging_user_entry_kind(as, page) != PAGING_USER_ENTRY_SWAP) return 0;
     uint64_t token = mm_swap_record_lookup(as, page);
     if (!token) return -EIO;
@@ -183,7 +184,7 @@ int swap_restore_leaf(struct task *task, uint64_t address)
  * @return Zero, SWAP_STORAGE_CONTENDED before submission, or a terminal errno.
  * No lazy/COW population or suspension occurs.
  */
-int swap_prepare_user_range(struct task *task, uint64_t address, uint64_t length,
+int swap_prepare_user_range(struct task_struct *task, uint64_t address, uint64_t length,
                             bool write_access)
 {
     if (!length) return 0;
@@ -213,7 +214,7 @@ EXPORT_SYMBOL(swap_prepare_user_range);
  * most 32 KiB. @param write_access Select an output. @return Zero, prerequisite
  * contention, or terminal errno; cleanup admission is released before return.
  */
-int swap_prepare_user_cleanup(struct task *task, uint64_t address, uint64_t length,
+int swap_prepare_user_cleanup(struct task_struct *task, uint64_t address, uint64_t length,
                               bool write_access)
 {
     int ret = swap_storage_cleanup_enter();

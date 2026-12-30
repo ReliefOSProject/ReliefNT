@@ -28,7 +28,7 @@ struct module_user_operand {
  * slot or NULL. @param out Receives its private allocated operand.
  * @return Zero or errno; an armed scope owns the allocation until cancellation.
  */
-static int module_operand_acquire(struct task *task,uint32_t kind,uint64_t address,
+static int module_operand_acquire(struct task_struct *task,uint32_t kind,uint64_t address,
                                   uint64_t extent,size_t capacity,
                                   struct task_lookup_path **slot,
                                   struct module_user_operand **out)
@@ -63,7 +63,7 @@ static void module_operand_discard(struct task_lookup_path *slot,struct module_u
  * @return Zero, ordinary errno, or prerequisite-contention marker. No ELF
  * parser or initializer runs until the complete immutable snapshot exists.
  */
-static int module_copy_image(struct task *task,uint64_t address,size_t length,
+static int module_copy_image(struct task_struct *task,uint64_t address,size_t length,
                              const void **image,void **allocation)
 {
     *image=NULL;*allocation=NULL;
@@ -94,7 +94,7 @@ static int module_copy_image(struct task *task,uint64_t address,size_t length,
  * @return Zero, errno, or prerequisite contention. A scoped prefix is kept
  * through waits and is never recaptured from mutable userspace on retry.
  */
-static int module_copy_string(struct task *task,uint64_t address,bool name,
+static int module_copy_string(struct task_struct *task,uint64_t address,bool name,
                               char **out,void **allocation)
 {
     *out=NULL;*allocation=NULL;if(!address)return -EFAULT;
@@ -146,7 +146,7 @@ static int module_copy_string(struct task *task,uint64_t address,bool name,
  * @param out Required owned string result; remains NULL on error.
  * @return Zero or negative errno; reads never cross an unchecked user page boundary.
  */
-static int module_copy_arguments(struct task *task,uint64_t address,char **out,void **allocation)
+static int module_copy_arguments(struct task_struct *task,uint64_t address,char **out,void **allocation)
 {
     *out=NULL;*allocation=NULL;
     if(!address) return -EFAULT;
@@ -195,7 +195,7 @@ int syscall_module_file_prepare(uint64_t fd,uint64_t flags)
 #ifndef CONFIG_MODULES
     (void)fd;(void)flags;return -ENOSYS;
 #else
-    struct task *task=sched_current_task();
+    struct task_struct *task=sched_current_task();
     if(!task || !(task_initial_capabilities(task)&(1ULL<<CAP_SYS_MODULE))) return -EPERM;
     return module_file_validate(task_file_for_io(task,(int32_t)fd),(unsigned int)flags);
 #endif
@@ -219,7 +219,7 @@ int64_t syscall_modules(uint64_t number,uint64_t a0,uint64_t a1,uint64_t a2)
 #ifndef CONFIG_MODULE_UNLOAD
     if(number==LINUX_SYS_DELETE_MODULE) return -ENOSYS;
 #endif
-    struct task *task=sched_current_task();
+    struct task_struct *task=sched_current_task();
     if(!task || !(task_initial_capabilities(task)&(1ULL<<CAP_SYS_MODULE))) return -EPERM;
     if(number==LINUX_SYS_DELETE_MODULE) {
 #ifdef CONFIG_SWAP

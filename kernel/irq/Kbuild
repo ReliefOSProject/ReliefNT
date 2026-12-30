@@ -1,0 +1,3 @@
+# SPDX-License-Identifier: Apache-2.0
+obj-y := irqdesc.o dummychip.o proc.o chip.o manage.o affinity.o irqdomain.o msi.o devres.o
+include $(srctree)/scripts/Makefile.module

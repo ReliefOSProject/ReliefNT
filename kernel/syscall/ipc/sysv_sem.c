@@ -1,7 +1,7 @@
 /* Linux v6.12 ipc/sem.c semantics, serialized by the kernel execution lock. */
 #include <reliefnt/syscall_internal.h>
 #include <reliefnt/syscall.h>
-#include <reliefnt/futex.h>
+#include <linux/futex.h>
 #include <reliefnt/heap.h>
 #include <reliefnt/time.h>
 #include <reliefnt/usercopy.h>
@@ -44,9 +44,9 @@ struct sysv_sem_array {
 };
 static struct sysv_sem_state initial_semaphores;
 
-static struct sysv_sem_state *sem_state(const struct task *task)
+static struct sysv_sem_state *sem_state(const struct task_struct *task)
 {
-    return task->ipc_ns ? task->ipc_ns->semaphores : &initial_semaphores;
+    return task->nsproxy->ipc_ns ? task->nsproxy->ipc_ns->semaphores : &initial_semaphores;
 }
 
 /** @brief Read realtime seconds for ctime/otime. */
@@ -100,7 +100,7 @@ static int sem_copy_in(void *destination, uint64_t pointer, uint64_t length)
  * @return Zero, EFAULT, or the private prerequisite-wait marker. No array
  * state is changed; GETALL can retry before copying any result bytes.
  */
-static int sem_prepare_output(struct task *task, uint64_t pointer, uint64_t length)
+static int sem_prepare_output(struct task_struct *task, uint64_t pointer, uint64_t length)
 {
     if (!length) return 0;
     if (pointer < RELIEFNT_USER_BASE || pointer >= RELIEFNT_USER_TOP ||
@@ -119,7 +119,7 @@ static int sem_prepare_output(struct task *task, uint64_t pointer, uint64_t leng
 /** @brief Apply ipcperms using effective UID, fsgid and supplementary groups.
  * The override is checked in the IPC namespace's owning user namespace.
  */
-static bool sem_permitted(const struct task *task, const struct sysv_sem_array *a, uint32_t flags)
+static bool sem_permitted(const struct task_struct *task, const struct sysv_sem_array *a, uint32_t flags)
 {
     const struct linux_ipc64_perm *p = &a->stat.sem_perm;
     uint32_t mode = p->mode, requested = (flags | (flags >> 3) | (flags >> 6)) & 7;
@@ -129,7 +129,7 @@ static bool sem_permitted(const struct task *task, const struct sysv_sem_array *
     if (task->euid == p->uid || task->euid == p->cuid) mode >>= 6;
     else if (group) mode >>= 3;
     return !(requested & ~mode) ||
-        task_ns_capable(task, ipc_namespace_owner(task->ipc_ns), CAP_IPC_OWNER);
+        task_ns_capable(task, ipc_namespace_owner(task->nsproxy->ipc_ns), CAP_IPC_OWNER);
 }
 
 /** @brief Look up a native ID, optionally ignoring its generation for SEM_STAT. */
@@ -312,7 +312,7 @@ static void sem_update(struct sysv_sem_array *a, struct linux_sembuf *ops, uint3
 }
 
 /** @brief Cancel the parked call while preserving persistent SEM_UNDO state across exec. */
-void task_sysv_sem_cancel(struct task *task)
+void task_sysv_sem_cancel(struct task_struct *task)
 {
     if (!task) return;
     struct task_sysv_sem_state *w = &task->sysv_sem;
@@ -323,7 +323,7 @@ void task_sysv_sem_cancel(struct task *task)
 }
 
 /** @brief Allocate an undo owner before ID/permission checks, as find_alloc_undo does. */
-static int sem_undo_owner(struct task *task)
+static int sem_undo_owner(struct task_struct *task)
 {
     if (task->sysv_undo) return 0;
     struct sysv_sem_undo_list *list = kernel_malloc(sizeof(*list));
@@ -334,7 +334,7 @@ static int sem_undo_owner(struct task *task)
 }
 
 /** @brief Locate or allocate per-array adjustments, keeping recently used arrays first. */
-static struct sysv_sem_undo *sem_get_undo(struct task *task, int32_t id, int *error)
+static struct sysv_sem_undo *sem_get_undo(struct task_struct *task, int32_t id, int *error)
 {
     *error = sem_undo_owner(task);
     if (*error) return NULL;
@@ -371,7 +371,7 @@ static void sem_remove_undo(struct sysv_sem_undo *u)
 }
 
 /** @brief Implement copy_semundo, including lazy allocation before sharing an empty list. */
-int task_sysv_sem_clone(struct task *parent, struct task *child, uint64_t flags)
+int task_sysv_sem_clone(struct task_struct *parent, struct task_struct *child, uint64_t flags)
 {
     child->sysv_undo = NULL;
     if (!(flags & CLONE_SYSVSEM)) return 0;
@@ -383,7 +383,7 @@ int task_sysv_sem_clone(struct task *parent, struct task *child, uint64_t flags)
 }
 
 /** @brief Apply final-owner adjustments, clamped to [0,SEMVMX], then wake eligible calls. */
-void task_sysv_sem_exit(struct task *task)
+void task_sysv_sem_exit(struct task_struct *task)
 {
     if (!task) return;
     task_sysv_sem_cancel(task);
@@ -407,7 +407,7 @@ void task_sysv_sem_exit(struct task *task)
 }
 
 /** @brief Create a zero-valued semaphore array or find an existing key. */
-static int64_t sem_get(struct task *task, int32_t key, int32_t nsems, uint32_t flags)
+static int64_t sem_get(struct task_struct *task, int32_t key, int32_t nsems, uint32_t flags)
 {
     struct sysv_sem_state *state = sem_state(task);
     if (nsems < 0 || nsems > LINUX_SEMMSL) return -LINUX_EINVAL;
@@ -461,14 +461,14 @@ static int64_t sem_park(struct task_sysv_sem_state *w)
 }
 
 /** @brief Preserve semop's completed result or timed-out EAGAIN before delivery of a handler. */
-bool task_sysv_sem_ready(const struct task *task)
+bool task_sysv_sem_ready(const struct task_struct *task)
 {
     const struct task_sysv_sem_state *w = &task->sysv_sem;
     return w->array && (w->completed || (w->timed && sem_monotonic() >= w->deadline));
 }
 
 /** @brief Preserve Linux's nonrestartable semop result across a default group stop. */
-void task_sysv_sem_stop(struct task *task)
+void task_sysv_sem_stop(struct task_struct *task)
 {
     struct task_sysv_sem_state *w = &task->sysv_sem;
     if (!w->array || w->completed) return;
@@ -478,7 +478,7 @@ void task_sysv_sem_stop(struct task *task)
 }
 
 /** @brief Import native operations, execute atomically, and retain the full vector if blocked. */
-static int64_t sem_operate(struct task *task, uint32_t number, int32_t id,
+static int64_t sem_operate(struct task_struct *task, uint32_t number, int32_t id,
                             uint64_t pointer, uint32_t count, uint64_t timeout)
 {
     struct task_sysv_sem_state *w = &task->sysv_sem;
@@ -582,7 +582,7 @@ static int sem_wait_count(struct sysv_sem_wait_list *list, uint32_t index, bool 
 }
 
 /** @brief Read/set semaphore arrays, preserving atomic input validation and undo resets. */
-static int sem_all(struct task *task, struct sysv_sem_array *a, uint64_t pointer, bool setting)
+static int sem_all(struct task_struct *task, struct sysv_sem_array *a, uint64_t pointer, bool setting)
 {
     uint16_t fast[SEM_FAST_IO], *values = fast;
     uint32_t n = a->stat.sem_nsems;
@@ -620,7 +620,7 @@ out:
  * @param cmd Native command. @param arg Native value or user structure address.
  * @return Native result, negative errno, or the swapped-page retry marker.
  */
-static int64_t sem_control(struct task *task, int32_t id, int32_t index, int32_t cmd, uint64_t arg)
+static int64_t sem_control(struct task_struct *task, int32_t id, int32_t index, int32_t cmd, uint64_t arg)
 {
     struct sysv_sem_state *state = sem_state(task);
     if (id < 0) return -LINUX_EINVAL;
@@ -656,7 +656,7 @@ static int64_t sem_control(struct task *task, int32_t id, int32_t index, int32_t
     struct linux_ipc64_perm *p = &a->stat.sem_perm;
     if (owner) {
         if (task->euid != p->uid && task->euid != p->cuid &&
-            !task_ns_capable(task, ipc_namespace_owner(task->ipc_ns), CAP_SYS_ADMIN))
+            !task_ns_capable(task, ipc_namespace_owner(task->nsproxy->ipc_ns), CAP_SYS_ADMIN))
             return -LINUX_EPERM;
         if (cmd == LINUX_IPC_RMID) { sem_remove(state, a); return 0; }
         int error = sysv_permissions_update(task, &input.sem_perm, p);
@@ -707,7 +707,7 @@ static int64_t sem_control(struct task *task, int32_t id, int32_t index, int32_t
  */
 int64_t syscall_sysv_sem(uint64_t number, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3)
 {
-    struct task *task = sched_current_task();
+    struct task_struct *task = sched_current_task();
     if (!task) return -LINUX_ESRCH;
     if (task->sysv_sem.ops && task->sysv_sem.number != number) task_sysv_sem_cancel(task);
     switch (number) {

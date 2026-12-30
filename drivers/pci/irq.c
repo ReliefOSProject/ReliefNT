@@ -1,196 +1,104 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include <linux/pci.h>
-#include <reliefnt/pci_irq.h>
+#include <linux/slab.h>
+#include <linux/sprintf.h>
 
-/* The platform never routes a retired vector to another function. Pinning the
- * action separately lets a driver free and re-request it without releasing MSI. */
-struct pci_irq_action {
-    struct pci_dev *pdev;
-    struct module *owner;
-    irq_handler_t handler;
-    const char *name;
-    void *cookie;
-    unsigned int irq, active;
-    bool draining, retiring;
-};
+static DEFINE_RAW_SPINLOCK(pci_intx_lock);
 
-static DEFINE_SPINLOCK(irq_lock);
-static struct pci_irq_action actions[PLATFORM_PCI_IRQ_COUNT];
-
-static struct pci_irq_action *find_action(unsigned int irq)
+/** @brief Change only the command register interrupt disable bit. */
+void pci_intx(struct pci_dev *dev, int enable)
 {
-    unsigned int slot = platform_pci_irq_slot(irq);
-    if (!irq || slot >= PLATFORM_PCI_IRQ_COUNT || actions[slot].irq != irq)
-        return NULL;
-    return &actions[slot];
-}
-
-/** @brief Admit one hard IRQ without holding a core lock across driver code.
- * @param context Bound function retained until the platform has drained the vector.
- */
-static void dispatch(void *context)
-{
-    struct pci_dev *dev = context;
     unsigned long flags;
-    spin_lock_irqsave(&irq_lock, flags);
-    struct pci_irq_action *action = find_action(dev->irq);
-    if (!action || action->pdev != dev || !action->handler || action->retiring) {
-        spin_unlock_irqrestore(&irq_lock, flags);
-        return;
+    u16 cmd;
+    raw_spin_lock_irqsave(&pci_intx_lock, flags);
+    if (!pci_read_config_word(dev, PCI_COMMAND, &cmd) && cmd != UINT16_MAX) {
+        u16 new = enable ? cmd & ~PCI_COMMAND_INTX_DISABLE : cmd | PCI_COMMAND_INTX_DISABLE;
+        if (cmd != new) pci_write_config_word(dev, PCI_COMMAND, new);
     }
-    irq_handler_t handler = action->handler;
-    void *cookie = action->cookie;
-    struct module *owner = action->owner;
-    ++action->active;
-    spin_unlock_irqrestore(&irq_lock, flags);
+    raw_spin_unlock_irqrestore(&pci_intx_lock, flags);
+}
+EXPORT_SYMBOL_GPL(pci_intx);
 
-    if (module_execution_get(owner)) {
-        handler(action->irq, cookie);
-        module_execution_put(owner);
+static bool pci_check_and_set_intx_mask(struct pci_dev *dev, bool mask)
+{
+    unsigned long flags;
+    u32 status;
+    bool changed = false;
+    raw_spin_lock_irqsave(&pci_intx_lock, flags);
+    if (!pci_read_config_dword(dev, PCI_COMMAND, &status) && status != UINT32_MAX &&
+        !!(status & (PCI_STATUS_INTERRUPT << 16)) == mask) {
+        u16 cmd = status;
+        u16 new = mask ? cmd | PCI_COMMAND_INTX_DISABLE : cmd & ~PCI_COMMAND_INTX_DISABLE;
+        changed = cmd == new || !pci_write_config_word(dev, PCI_COMMAND, new);
     }
-    spin_lock_irqsave(&irq_lock, flags);
-    --action->active;
-    spin_unlock_irqrestore(&irq_lock, flags);
+    raw_spin_unlock_irqrestore(&pci_intx_lock, flags);
+    return changed;
 }
 
-/** @brief Allocate a single message vector on an exclusively owned, masked function.
- * @return Number of vectors or negative errno. No routing exists for legacy INTx.
- */
-int pci_alloc_irq_vectors(struct pci_dev *dev, unsigned int min_vecs, unsigned int max_vecs,
-                          unsigned int flags)
+bool pci_check_and_mask_intx(struct pci_dev *dev)
 {
-    if (!dev || !dev->bus || !min_vecs || max_vecs < min_vecs)
-        return -EINVAL;
-    if (dev->msi_enabled || dev->msix_enabled)
-        return -EBUSY;
-    if (min_vecs > 1)
-        return -ENOSPC;
-    if (flags & ~PCI_IRQ_ALL_TYPES)
-        return -EOPNOTSUPP;
-    struct reliefos_driver_pci_device id = {
-        .bus = dev->bus->number, .slot = PCI_SLOT(dev->devfn), .function = PCI_FUNC(dev->devfn),
-        .vendor_id = dev->vendor, .device_id = dev->device,
-    };
-    uint32_t irq;
-    int ret = -EOPNOTSUPP;
-    if (flags & PCI_IRQ_MSIX)
-        ret = platform_pci_request_msix(&id, dispatch, dev, &irq);
-    bool msix = !ret;
-    if (ret && (flags & PCI_IRQ_MSI))
-        ret = platform_pci_request_msi(&id, dispatch, dev, &irq);
-    if (ret)
-        return ret;
-    unsigned long state;
-    spin_lock_irqsave(&irq_lock, state);
-    actions[platform_pci_irq_slot(irq)] = (struct pci_irq_action){
-        .pdev = dev, .irq = irq, .owner = dev->driver ? dev->driver->driver.owner : NULL,
-    };
-    dev->irq = irq;
-    dev->msix_enabled = msix;
-    dev->msi_enabled = !msix;
-    spin_unlock_irqrestore(&irq_lock, state);
-    return 1;
+    return pci_check_and_set_intx_mask(dev, true);
 }
-EXPORT_SYMBOL(pci_alloc_irq_vectors);
+EXPORT_SYMBOL_GPL(pci_check_and_mask_intx);
 
-/** @brief Translate a zero-based device vector index into a logical IRQ. */
-int pci_irq_vector(struct pci_dev *dev, unsigned int nr)
+bool pci_check_and_unmask_intx(struct pci_dev *dev)
 {
-    return dev && !nr && dev->irq ? (int)dev->irq : -EINVAL;
+    return pci_check_and_set_intx_mask(dev, false);
 }
-EXPORT_SYMBOL(pci_irq_vector);
+EXPORT_SYMBOL_GPL(pci_check_and_unmask_intx);
 
-/** @brief Publish one hard handler. Task context, no IRQ threads or shared lines.
- * @return Zero or negative errno. Name and cookie remain borrowed through free_irq.
- */
-int request_threaded_irq(unsigned int irq, irq_handler_t handler, irq_handler_t thread_fn,
-                         unsigned long flags, const char *name, void *dev)
+/** @brief Register a PCI vector by table index and retain its name until pci_free_irq(). */
+int pci_request_irq(struct pci_dev *dev, unsigned int nr, irq_handler_t handler,
+                    irq_handler_t thread_fn, void *dev_id, const char *fmt, ...)
 {
-    if ((!handler && !thread_fn) || ((flags & IRQF_SHARED) && !dev))
-        return -EINVAL;
-    if (thread_fn || (flags & ~(IRQF_NOBALANCING | IRQF_NO_THREAD | IRQF_COND_ONESHOT)))
-        return -EOPNOTSUPP;
-    unsigned long state;
-    spin_lock_irqsave(&irq_lock, state);
-    struct pci_irq_action *action = find_action(irq);
-    int ret = 0;
-    if (!action || action->retiring)
-        ret = -EINVAL;
-    else if (action->handler || action->draining)
-        ret = -EBUSY;
-    else {
-        action->cookie = dev;
-        action->name = name;
-        action->handler = handler;
+    int irq = pci_irq_vector(dev, nr);
+    if (irq < 0) return irq;
+    va_list ap;
+    va_start(ap, fmt);
+    char *name = kvasprintf(GFP_KERNEL, fmt, ap);
+    va_end(ap);
+    if (!name) return -ENOMEM;
+    unsigned long flags = IRQF_SHARED | (handler ? 0 : IRQF_ONESHOT);
+    int rc = request_threaded_irq(irq, handler, thread_fn, flags, name, dev_id);
+    if (rc) kfree(name);
+    return rc;
+}
+EXPORT_SYMBOL(pci_request_irq);
+
+void pci_free_irq(struct pci_dev *dev, unsigned int nr, void *dev_id)
+{
+    int irq = pci_irq_vector(dev, nr);
+    if (irq >= 0) kfree(free_irq(irq, dev_id));
+}
+EXPORT_SYMBOL(pci_free_irq);
+
+/** @brief Rotate an INTx pin across one PCI bridge, accounting for ARI. */
+u8 pci_swizzle_interrupt_pin(const struct pci_dev *dev, u8 pin)
+{
+    unsigned int slot = pci_ari_enabled(dev->bus) ? 0 : PCI_SLOT(dev->devfn);
+    return 1 + ((slot + pin - 1) & 3);
+}
+
+/** @brief Return the root slot and update the caller's interrupt pin. */
+u8 pci_common_swizzle(struct pci_dev *dev, u8 *pin)
+{
+    while (!pci_is_root_bus(dev->bus)) {
+        *pin = pci_swizzle_interrupt_pin(dev, *pin);
+        dev = pci_upstream_bridge(dev);
     }
-    spin_unlock_irqrestore(&irq_lock, state);
-    return ret;
+    return PCI_SLOT(dev->devfn);
 }
-EXPORT_SYMBOL(request_threaded_irq);
+EXPORT_SYMBOL_GPL(pci_common_swizzle);
 
-/** @brief Wait for admitted callbacks. Caller must not hold a handler dependency. */
-void synchronize_irq(unsigned int irq)
+/** @brief Resolve the pin and device visible to the host bridge. */
+int pci_get_interrupt_pin(struct pci_dev *dev, struct pci_dev **bridge)
 {
-    for (;;) {
-        unsigned long state;
-        spin_lock_irqsave(&irq_lock, state);
-        struct pci_irq_action *action = find_action(irq);
-        bool busy = action && action->active;
-        spin_unlock_irqrestore(&irq_lock, state);
-        if (!busy)
-            return;
-        __asm__ volatile("pause" ::: "memory");
+    u8 pin = dev->pin;
+    if (!pin) return -1;
+    while (!pci_is_root_bus(dev->bus)) {
+        pin = pci_swizzle_interrupt_pin(dev, pin);
+        dev = pci_upstream_bridge(dev);
     }
+    *bridge = dev;
+    return pin;
 }
-EXPORT_SYMBOL(synchronize_irq);
-
-/** @brief Detach the matching action after the device has masked its source.
- * @return Borrowed IRQ name after all handlers finish, or NULL for no match.
- */
-const void *free_irq(unsigned int irq, void *dev_id)
-{
-    unsigned long state;
-    spin_lock_irqsave(&irq_lock, state);
-    struct pci_irq_action *action = find_action(irq);
-    if (!action || !action->handler || action->cookie != dev_id || action->retiring) {
-        spin_unlock_irqrestore(&irq_lock, state);
-        return NULL;
-    }
-    const char *name = action->name;
-    action->handler = NULL;
-    action->draining = true;
-    spin_unlock_irqrestore(&irq_lock, state);
-    synchronize_irq(irq);
-    spin_lock_irqsave(&irq_lock, state);
-    action->cookie = NULL;
-    action->name = NULL;
-    action->draining = false;
-    spin_unlock_irqrestore(&irq_lock, state);
-    return name;
-}
-EXPORT_SYMBOL(free_irq);
-
-/** @brief Disable messages and drain dispatch before discarding the PCI binding.
- * Task context, serialized by the owning driver against requests and teardown.
- */
-void pci_free_irq_vectors(struct pci_dev *dev)
-{
-    if (!dev)
-        return;
-    unsigned long state;
-    spin_lock_irqsave(&irq_lock, state);
-    struct pci_irq_action *action = find_action(dev->irq);
-    if (!action || action->pdev != dev || action->retiring) {
-        spin_unlock_irqrestore(&irq_lock, state);
-        return;
-    }
-    action->retiring = true;
-    spin_unlock_irqrestore(&irq_lock, state);
-    platform_pci_release_irq(action->irq);
-    spin_lock_irqsave(&irq_lock, state);
-    *action = (struct pci_irq_action){0};
-    dev->irq = 0;
-    dev->msi_enabled = dev->msix_enabled = false;
-    spin_unlock_irqrestore(&irq_lock, state);
-}
-EXPORT_SYMBOL(pci_free_irq_vectors);

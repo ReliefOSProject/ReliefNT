@@ -1,0 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
+obj-y := dir.o file.o
+
+include $(srctree)/scripts/Makefile.module

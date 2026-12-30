@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include "internal.h"
+#include <linux/sched/signal.h>
 #include <linux/pid.h>
 #include <reliefnt/export.h>
 
@@ -27,7 +28,7 @@ struct pid *sched_task_identity_prepare(void)
  * nullable. A valid pair transfers ownership to task under serialization and
  * invalidates any in-progress OOM holder scan without acquiring another lock.
  */
-void sched_task_identity_bind(struct task *task, struct pid *identity)
+void sched_task_identity_bind(struct task_struct *task, struct pid *identity)
 {
     if (!task || !identity) return;
     identity->numbers[0] = (struct upid){ .nr = (int)task->pid };
@@ -37,7 +38,7 @@ void sched_task_identity_bind(struct task *task, struct pid *identity)
         identity->numbers[i + 1] = (struct upid){ .nr = (int)number->tid, .ns = number->namespace };
     }
     if (identity->level)
-        pid_namespace_get(ns_of_pid(identity));
+        get_pid_ns(ns_of_pid(identity));
     identity->task = task;
     task->identity_token = identity;
     if (sched_oom_membership_changed) sched_oom_membership_changed();
@@ -55,7 +56,7 @@ int sched_task_identity_retain(struct pid *identity)
  * @param task Execution-owned task. @param out Empty required identity output.
  * @return Zero with one owned reference or -EINVAL/-ESRCH/-EOVERFLOW.
  */
-int sched_task_identity_get_existing(struct task *task, struct pid **out)
+int sched_task_identity_get_existing(struct task_struct *task, struct pid **out)
 {
     if(!out)return -EINVAL;
     *out=NULL;
@@ -99,7 +100,7 @@ void sched_task_pidfd_put(struct pid *identity)
  * @return True when at least one pidfd OFD retains its identity.
  * Does not acquire locks or references; descriptor aliases share one watch.
  */
-bool sched_task_pidfd_watched(const struct task *task)
+bool sched_task_pidfd_watched(const struct task_struct *task)
 {
     return task && task->identity_token && task->identity_token->pidfd_files;
 }
@@ -110,7 +111,7 @@ bool sched_task_pidfd_watched(const struct task *task)
  * @return Zero or negative EINVAL/ESRCH/ENOMEM. Lazy allocation runs without
  * scheduler_lock, and publishes only a completely initialized identity.
  */
-int sched_task_identity_get(struct task *task,struct pid **out)
+int sched_task_identity_get(struct task_struct *task,struct pid **out)
 {
     if(!out)return -EINVAL;
     *out=NULL;
@@ -129,7 +130,7 @@ int sched_task_identity_get(struct task *task,struct pid **out)
  * @param identity Borrowed retained identity, nullable.
  * @return Borrowed task or NULL after identity invalidation; no new references.
  */
-struct task *sched_task_identity_task(const struct pid *identity)
+struct task_struct *sched_task_identity_task(const struct pid *identity)
 {return identity ? identity->task : NULL;}
 
 /** @brief Drop one owned identity reference, freeing only the final owner.
@@ -149,7 +150,7 @@ void put_pid(struct pid *pid)
     if (!pid || !refcount_dec_and_test(&pid->count))
         return;
     if (pid->level)
-        pid_namespace_put(ns_of_pid(pid));
+        put_pid_ns(ns_of_pid(pid));
     kernel_free(pid);
 }
 EXPORT_SYMBOL(put_pid);
@@ -159,7 +160,7 @@ EXPORT_SYMBOL(put_pid);
  * Clears ownership and the target before releasing the task's reference; also
  * invalidates an OOM holder scan. No I/O or additional lock is taken.
  */
-void sched_task_identity_detach(struct task *task)
+void sched_task_identity_detach(struct task_struct *task)
 {
     if(!task || !task->identity_token)return;
     struct pid *identity=task->identity_token;task->identity_token=NULL;
@@ -173,7 +174,7 @@ void sched_task_identity_detach(struct task *task)
  * No references are created/dropped; existing holders follow their same PID.
  * Invalidates an in-progress OOM holder scan without acquiring another lock.
  */
-void sched_task_identity_swap(struct task *left,struct task *right)
+void sched_task_identity_swap(struct task_struct *left,struct task_struct *right)
 {
     struct pid *old=left->identity_token;
     left->identity_token=right->identity_token;right->identity_token=old;
@@ -185,7 +186,7 @@ void sched_task_identity_swap(struct task *left,struct task *right)
 /** @brief Borrow the leader's stable PID while task publication is serialized.
  * @param task Live task, nullable. @return Group PID or NULL for an absent leader.
  */
-struct pid *task_tgid(const struct task *task)
+struct pid *task_tgid(const struct task_struct *task)
 {
     if (!task)
         return NULL;
@@ -195,26 +196,38 @@ struct pid *task_tgid(const struct task *task)
 EXPORT_SYMBOL(task_tgid);
 
 /** @brief Pin a task or thread-group identity under execution ownership.
- * @param task Borrowed live task. @param type PID or TGID.
+ * @param task Borrowed live task. @param type PID, TGID, PGID or SID.
  * @return One reference for put_pid, or NULL for absent or unsupported scopes.
  */
-struct pid *get_task_pid(struct task *task, enum pid_type type)
+struct pid *get_task_pid(struct task_struct *task, enum pid_type type)
 {
     if (type == PIDTYPE_PID)
         return get_pid(task_pid(task));
+    if (type == PIDTYPE_PGID)
+        return get_pid(task_pgrp(task));
+    if (type == PIDTYPE_SID)
+        return get_pid(task_session(task));
     return type == PIDTYPE_TGID ? get_pid(task_tgid(task)) : NULL;
 }
 EXPORT_SYMBOL(get_task_pid);
 
 /** @brief Resolve a stable identity without following reuse of its numeric ID.
- * @param pid Borrowed identity. @param type PID or TGID. @return Borrowed task
+ * @param pid Borrowed identity. @param type PID, TGID, PGID or SID. @return Borrowed task
  * while execution ownership is held, NULL after detach or for other scopes.
  */
-struct task *pid_task(struct pid *pid, enum pid_type type)
+struct task_struct *pid_task(struct pid *pid, enum pid_type type)
 {
-    struct task *task = sched_task_identity_task(pid);
+    struct task_struct *task = sched_task_identity_task(pid);
     if (type == PIDTYPE_PID)
         return task;
+    if (pid && (type == PIDTYPE_PGID || type == PIDTYPE_SID)) {
+        for (unsigned int i = 0; i < task_count; i++) {
+            struct task_struct *member = tasks[i];
+            if (member && member->signal && member->signal->pids[type] == pid)
+                return member;
+        }
+        return NULL;
+    }
     return type == PIDTYPE_TGID && task && task->pid == sched_task_tgid(task) ? task : NULL;
 }
 EXPORT_SYMBOL(pid_task);
@@ -225,7 +238,16 @@ EXPORT_SYMBOL(pid_task);
  */
 struct pid *find_pid_ns(int nr, struct pid_namespace *ns)
 {
-    return nr > 0 ? task_pid(pid_namespace_find_task(ns, (uint32_t)nr, true)) : NULL;
+    if (nr <= 0) return NULL;
+    struct pid *pid = task_pid(pid_namespace_find_task(ns, (uint32_t)nr, true));
+    if (pid) return pid;
+    /* A process group or session keeps its PID alive after its leader exits. */
+    for (unsigned int i = 0; i < task_count; ++i) {
+        struct task_struct *member = tasks[i];
+        if (pid_nr_ns(task_pgrp(member), ns) == nr) return task_pgrp(member);
+        if (pid_nr_ns(task_session(member), ns) == nr) return task_session(member);
+    }
+    return NULL;
 }
 EXPORT_SYMBOL(find_pid_ns);
 

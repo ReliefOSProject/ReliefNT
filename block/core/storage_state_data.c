@@ -91,7 +91,7 @@ uint32_t g_install_disk_capacity=STORAGE_INSTALL_DISK_INITIAL_CAPACITY;
 uint32_t g_install_disk_count;
 uint8_t g_devfs_enabled = 1;
 
-struct kernel_spinlock storage_transport_lock = KERNEL_SPINLOCK_INIT;
+DEFINE_MUTEX(storage_transport_lock);
 
 uint8_t storage_scratch[STORAGE_SCRATCH_SECTORS * SECTOR_SIZE]
     __attribute__((aligned(4096)));

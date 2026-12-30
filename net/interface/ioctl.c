@@ -3,9 +3,9 @@
 #include <reliefnt/socket_usercopy.h>
 #include <linux/ipv6_route.h>
 #include <linux/rtnetlink.h>
-#include <reliefnt/net_namespace.h>
+#include <net/net_namespace.h>
 #include <reliefnt/netlink.h>
-#include <reliefnt/user_namespace.h>
+#include <linux/user_namespace.h>
 #include <reliefnt/version.h>
 #include <linux/ethtool.h>
 
@@ -15,7 +15,7 @@
  * @param address User pointer to the native ifconf record.
  * @return Zero, negative errno or a user-memory prerequisite wait marker.
  */
-static int interface_conf(struct net_namespace *ns, struct task *task, uint64_t address)
+static int interface_conf(struct net *ns, struct task_struct *task, uint64_t address)
 {
     struct ifconf conf;
     int rc = socket_user_import(task, address, &conf, sizeof(conf));
@@ -64,7 +64,7 @@ static int interface_conf(struct net_namespace *ns, struct task *task, uint64_t 
  * @param gateway Host-order gateway address.
  * @return Matching interface index, or zero when no connected NIC matches.
  */
-static uint32_t interface_for_gateway(struct net_namespace *ns, uint32_t gateway)
+static uint32_t interface_for_gateway(struct net *ns, uint32_t gateway)
 {
     uint32_t selected = 0, best_mask = 0;
     for (uint32_t index = net_interface_next(ns, NET_IF_LOOPBACK); index;
@@ -88,7 +88,7 @@ static uint32_t interface_for_gateway(struct net_namespace *ns, uint32_t gateway
  * @return Zero, negative errno or a user-memory prerequisite wait marker.
  * Success publishes changes to this network's route subscribers.
  */
-static int interface_route(struct net_namespace *ns, struct task *task, uint32_t request, uint64_t address)
+static int interface_route(struct net *ns, struct task_struct *task, uint32_t request, uint64_t address)
 {
     struct rtentry input;
     int rc = socket_user_import(task, address, &input, sizeof(input));
@@ -147,7 +147,7 @@ static int interface_route(struct net_namespace *ns, struct task *task, uint32_t
 }
 
 /** @copydoc net_interface_configure_ipv4 */
-int net_interface_configure_ipv4(struct net_namespace *ns, uint32_t index, uint32_t address,
+int net_interface_configure_ipv4(struct net *ns, uint32_t index, uint32_t address,
                                  uint32_t mask, uint32_t broadcast)
 {
     const struct net_ipv4_address_state policy = {
@@ -158,7 +158,7 @@ int net_interface_configure_ipv4(struct net_namespace *ns, uint32_t index, uint3
 }
 
 /** @copydoc net_interface_set_ipv4 */
-int net_interface_set_ipv4(struct net_namespace *ns, uint32_t index, uint32_t address,
+int net_interface_set_ipv4(struct net *ns, uint32_t index, uint32_t address,
                            uint32_t mask, uint32_t broadcast,
                            const struct net_ipv4_address_state *policy)
 {
@@ -179,7 +179,7 @@ int net_interface_set_ipv4(struct net_namespace *ns, uint32_t index, uint32_t ad
 }
 
 /** @copydoc net_interface_ipv4_poll */
-void net_interface_ipv4_poll(struct net_namespace *ns)
+void net_interface_ipv4_poll(struct net *ns)
 {
     uint64_t now = time_uptime_ms();
     for (uint32_t index = net_interface_next(ns, 0); index;
@@ -203,7 +203,7 @@ void net_interface_ipv4_poll(struct net_namespace *ns)
  * @param address User pointer from ifr_data. No provider pin spans a page-in.
  * @return Zero, negative errno or the socket copy prerequisite wait marker.
  */
-static int interface_ethtool(struct net_namespace *ns, struct task *task,
+static int interface_ethtool(struct net *ns, struct task_struct *task,
                              struct net_interface *iface, uint64_t address)
 {
     uint32_t cmd;
@@ -256,12 +256,12 @@ static int interface_ethtool(struct net_namespace *ns, struct task *task,
 }
 
 /** @copydoc net_interface_ioctl */
-int net_interface_ioctl(struct net_namespace *ns, uint32_t request, uint64_t address)
+int net_interface_ioctl(struct net *ns, uint32_t request, uint64_t address)
 {
     bool change = request == SIOCSIFFLAGS || request == SIOCSIFNAME || request == SIOCSIFADDR ||
         request == SIOCSIFNETMASK || request == SIOCSIFBRDADDR ||
         request == SIOCSIFMTU || request == SIOCADDRT || request == SIOCDELRT;
-    struct task *task = sched_current_task();
+    struct task_struct *task = sched_current_task();
     if (change && !task_ns_capable(task, ns ? ns->user_ns : NULL, CAP_NET_ADMIN))
         return -LINUX_EPERM;
     if (request == SIOCADDRT || request == SIOCDELRT)
@@ -363,7 +363,7 @@ int net_interface_ioctl(struct net_namespace *ns, uint32_t request, uint64_t add
 /** @copydoc net_interface_ready */
 bool net_interface_ready(void)
 {
-    struct net_namespace *ns = NULL;
+    struct net *ns = NULL;
     uint32_t index = net_interface_next(ns, NET_IF_LOOPBACK);
     return index && net_interface_is_ready(ns, index);
 }
@@ -371,14 +371,14 @@ bool net_interface_ready(void)
 /** @copydoc net_interface_present */
 bool net_interface_present(void)
 {
-    struct net_namespace *ns = NULL;
+    struct net *ns = NULL;
     return net_interface_next(ns, NET_IF_LOOPBACK) != 0;
 }
 
 /** @copydoc net_interface_admin_up */
 bool net_interface_admin_up(void)
 {
-    struct net_namespace *ns = NULL;
+    struct net *ns = NULL;
     uint32_t index = net_interface_next(ns, NET_IF_LOOPBACK);
     return index && net_interface_is_up(ns, index);
 }

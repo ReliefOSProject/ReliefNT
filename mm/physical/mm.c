@@ -1,8 +1,8 @@
 /* IRQ-safe physical allocation over bootstrap-reserved sparse RAM metadata. */
+#include <linux/spinlock.h>
 #include "metadata_internal.h"
 #include <reliefnt/console.h>
 #include <reliefnt/export.h>
-#include <reliefnt/lock.h>
 #include <reliefnt/memcg.h>
 #include <reliefnt/mm.h>
 #include <reliefnt/panic.h>
@@ -29,7 +29,7 @@ static uint64_t free_page_count, total_kib, emergency_reserve_pages;
 static uint64_t proc_allocated, proc_freed, proc_faults;
 static uint64_t lazy_free_pages;
 static bool runtime_ready;
-static struct kernel_spinlock mm_lock = KERNEL_SPINLOCK_INIT;
+static DEFINE_RAW_SPINLOCK(mm_lock);
 
 #ifdef RELIEFNT_PMM_PROBE
 /** @brief Observe a locked scan step in host tests, without reentering the allocator. */
@@ -117,7 +117,7 @@ int mm_runtime_init(const struct mm_topology *topology)
     struct mm_metadata prepared;
     int rc = mm_metadata_prepare(topology, &prepared);
     if (rc) return rc;
-    kernel_spin_init(&mm_lock);
+    raw_spin_lock_init(&mm_lock);
     proc_allocated = proc_freed = proc_faults = 0;
     memory = prepared;
     free_page_count = prepared.free_pages;
@@ -173,9 +173,9 @@ uint64_t mm_emergency_reserve_pages(void) { return emergency_reserve_pages; }
 uint64_t mm_free_memory_kib(void)
 {
     uint64_t flags;
-    kernel_spin_lock_irqsave(&mm_lock, &flags);
+    raw_spin_lock_irqsave(&mm_lock, flags);
     uint64_t result = free_page_count * (MM_PHYS_PAGE_SIZE / 1024);
-    kernel_spin_unlock_irqrestore(&mm_lock, flags);
+    raw_spin_unlock_irqrestore(&mm_lock, flags);
     return result;
 }
 
@@ -354,12 +354,12 @@ static uint64_t mm_allocate_pages_below(uint32_t page_count, uint64_t mask, bool
     if (!page_count || mask < bytes - 1 || mask < MM_PHYS_PAGE_SIZE - 1) return 0;
     uint64_t maximum = (mask - (MM_PHYS_PAGE_SIZE - 1)) / MM_PHYS_PAGE_SIZE;
     uint64_t flags, result;
-    kernel_spin_lock_irqsave(&mm_lock, &flags);
+    raw_spin_lock_irqsave(&mm_lock, flags);
     struct mm_hint hint = maximum >= MM_DMA32_PFN ? combined_hint() : low_hint;
     result = runtime_ready && free_page_count >= page_count &&
              (emergency || free_page_count - page_count >= emergency_reserve_pages) ?
              scan(hint, 1, maximum, page_count, alignment) : 0;
-    kernel_spin_unlock_irqrestore(&mm_lock, flags);
+    raw_spin_unlock_irqrestore(&mm_lock, flags);
     if (result) clear_pages(result, page_count);
     return result;
 }
@@ -394,14 +394,14 @@ static uint64_t mm_claim_pages(uint32_t page_count, bool emergency)
 {
     if (!page_count) return 0;
     uint64_t flags, result = 0;
-    kernel_spin_lock_irqsave(&mm_lock, &flags);
+    raw_spin_lock_irqsave(&mm_lock, flags);
     if (runtime_ready && free_page_count >= page_count &&
         (emergency || free_page_count - page_count >= emergency_reserve_pages)) {
         /* One descending pass prefers high memory and also permits a run
          * crossing the DMA32 boundary when no higher interval fits. */
         result = scan(combined_hint(), 1, UINT64_MAX, page_count, 1);
     }
-    kernel_spin_unlock_irqrestore(&mm_lock, flags);
+    raw_spin_unlock_irqrestore(&mm_lock, flags);
     return result;
 }
 
@@ -433,13 +433,13 @@ static uint64_t claim_charged_pages(uint32_t pages, uintptr_t charge)
     }
     if (charge) {
         uint64_t flags, first = physical / MM_PHYS_PAGE_SIZE;
-        kernel_spin_lock_irqsave(&mm_lock, &flags);
+        raw_spin_lock_irqsave(&mm_lock, flags);
         struct mm_page_section *section = mm_metadata_find(&memory, first);
         for (uint64_t pfn = first; pfn < first + pages; ++pfn) {
             if (pfn == section->first_pfn + section->pages) section = section->next;
             section->charges[pfn - section->first_pfn] = charge;
         }
-        kernel_spin_unlock_irqrestore(&mm_lock, flags);
+        raw_spin_unlock_irqrestore(&mm_lock, flags);
     }
     return physical;
 }
@@ -451,7 +451,7 @@ static uint64_t allocate_charged_pages(uint32_t pages, uintptr_t charge)
     return physical;
 }
 
-uint64_t mm_alloc_charged_pages(struct task *task, uint32_t pages, enum memcg_kind kind)
+uint64_t mm_alloc_charged_pages(struct task_struct *task, uint32_t pages, enum memcg_kind kind)
 {
     uintptr_t charge = 0;
     if (!pages || (cgroup2_memory_charge && !cgroup2_memory_charge(task, pages, kind, &charge)))
@@ -475,7 +475,7 @@ uint64_t mm_alloc_file_page_copy(const void *data, uint32_t length)
     return physical;
 }
 
-uint64_t mm_alloc_swapin_page(struct task *task, uintptr_t old, bool force)
+uint64_t mm_alloc_swapin_page(struct task_struct *task, uintptr_t old, bool force)
 {
     uintptr_t charge = 0;
     if (cgroup2_memory_recharge && !cgroup2_memory_recharge(task, old, force, &charge)) return 0;
@@ -485,10 +485,10 @@ uint64_t mm_alloc_swapin_page(struct task *task, uintptr_t old, bool force)
 uintptr_t mm_page_charge(uint64_t physical)
 {
     uint64_t flags, pfn = physical / MM_PHYS_PAGE_SIZE;
-    kernel_spin_lock_irqsave(&mm_lock, &flags);
+    raw_spin_lock_irqsave(&mm_lock, flags);
     const struct mm_page_section *section = runtime_ready ? mm_metadata_find(&memory, pfn) : NULL;
     uintptr_t charge = section ? section->charges[pfn - section->first_pfn] : 0;
-    kernel_spin_unlock_irqrestore(&mm_lock, flags);
+    raw_spin_unlock_irqrestore(&mm_lock, flags);
     return charge;
 }
 
@@ -540,10 +540,10 @@ uint32_t mm_page_refcount(uint64_t phys)
 {
     if (!phys || (phys & (MM_PHYS_PAGE_SIZE - 1))) return 0;
     uint64_t flags;
-    kernel_spin_lock_irqsave(&mm_lock, &flags);
+    raw_spin_lock_irqsave(&mm_lock, flags);
     struct mm_page_section *s = runtime_ready ? mm_metadata_find(&memory, phys / MM_PHYS_PAGE_SIZE) : NULL;
     uint32_t refs = s ? s->refs[phys / MM_PHYS_PAGE_SIZE - s->first_pfn] : 0;
-    kernel_spin_unlock_irqrestore(&mm_lock, flags);
+    raw_spin_unlock_irqrestore(&mm_lock, flags);
     return refs;
 }
 
@@ -559,7 +559,7 @@ static bool lazy_free_exclusive(uint64_t phys, enum lazy_free_operation operatio
     if (!phys || (phys & (MM_PHYS_PAGE_SIZE - 1))) return false;
     uint64_t flags, pfn = phys / MM_PHYS_PAGE_SIZE;
     bool changed = false;
-    kernel_spin_lock_irqsave(&mm_lock, &flags);
+    raw_spin_lock_irqsave(&mm_lock, flags);
     struct mm_page_section *section = runtime_ready ? mm_metadata_find(&memory, pfn) : NULL;
     if (section) {
         uint64_t offset = pfn - section->first_pfn;
@@ -580,7 +580,7 @@ static bool lazy_free_exclusive(uint64_t phys, enum lazy_free_operation operatio
             }
         }
     }
-    kernel_spin_unlock_irqrestore(&mm_lock, flags);
+    raw_spin_unlock_irqrestore(&mm_lock, flags);
     return changed;
 }
 
@@ -632,7 +632,7 @@ void mm_free_pages(uint64_t phys, uint32_t page_count)
     uint64_t bytes = (uint64_t)page_count * MM_PHYS_PAGE_SIZE;
     if (!phys || !page_count || (phys & (MM_PHYS_PAGE_SIZE - 1)) || bytes > UINT64_MAX - phys) return;
     uint64_t flags, first = phys / MM_PHYS_PAGE_SIZE;
-    kernel_spin_lock_irqsave(&mm_lock, &flags);
+    raw_spin_lock_irqsave(&mm_lock, flags);
     struct mm_page_section *s = runtime_ready ? mm_metadata_find(&memory, first) : NULL;
     struct mm_page_section *start = s;
     for (uint64_t pfn = first; s && pfn < first + page_count; ++pfn) {
@@ -646,7 +646,7 @@ void mm_free_pages(uint64_t phys, uint32_t page_count)
             (void)release_page_locked(s, pfn);
         }
     }
-    kernel_spin_unlock_irqrestore(&mm_lock, flags);
+    raw_spin_unlock_irqrestore(&mm_lock, flags);
 }
 
 /** @brief Release one physical page reference. @param phys Owned aligned page address. */
@@ -661,11 +661,11 @@ bool mm_free_page_reclaimed(uint64_t phys)
     if (!phys || (phys & (MM_PHYS_PAGE_SIZE - 1)) ||
         phys > UINT64_MAX - MM_PHYS_PAGE_SIZE) return false;
     uint64_t flags, pfn = phys / MM_PHYS_PAGE_SIZE;
-    kernel_spin_lock_irqsave(&mm_lock, &flags);
+    raw_spin_lock_irqsave(&mm_lock, flags);
     struct mm_page_section *s = runtime_ready ? mm_metadata_find(&memory, pfn) : NULL;
     bool freed = s && test_bit(s->usable, pfn - s->first_pfn) &&
                  release_page_locked(s, pfn);
-    kernel_spin_unlock_irqrestore(&mm_lock, flags);
+    raw_spin_unlock_irqrestore(&mm_lock, flags);
     return freed;
 }
 
@@ -678,13 +678,13 @@ void mm_retain_page(uint64_t phys)
 {
     if (!phys || (phys & (MM_PHYS_PAGE_SIZE - 1))) return;
     uint64_t flags;
-    kernel_spin_lock_irqsave(&mm_lock, &flags);
+    raw_spin_lock_irqsave(&mm_lock, flags);
     struct mm_page_section *s = runtime_ready ? mm_metadata_find(&memory, phys / MM_PHYS_PAGE_SIZE) : NULL;
     if (s) {
         uint32_t *refs = &s->refs[phys / MM_PHYS_PAGE_SIZE - s->first_pfn];
         if (*refs && *refs != MM_REF_PINNED) ++*refs;
     }
-    kernel_spin_unlock_irqrestore(&mm_lock, flags);
+    raw_spin_unlock_irqrestore(&mm_lock, flags);
 }
 
 EXPORT_SYMBOL(mm_alloc_pages);
@@ -700,10 +700,10 @@ EXPORT_SYMBOL(mm_free_memory_kib);
 void mm_proc_snapshot(struct mm_proc_stats *out)
 {
     uint64_t flags;
-    kernel_spin_lock_irqsave(&mm_lock, &flags);
+    raw_spin_lock_irqsave(&mm_lock, flags);
     *out = (struct mm_proc_stats){proc_allocated, proc_freed,
                                   __atomic_load_n(&proc_faults, __ATOMIC_RELAXED)};
-    kernel_spin_unlock_irqrestore(&mm_lock, flags);
+    raw_spin_unlock_irqrestore(&mm_lock, flags);
 }
 /** @brief Count a user fault without acquiring execution or allocator locks. */
 void mm_proc_fault(void)

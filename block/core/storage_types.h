@@ -6,9 +6,10 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <reliefnt/lock.h>
+#include <linux/mutex.h>
 #include <reliefnt/storage.h>
 #include <reliefnt/tmpfs.h>
-#include <reliefnt/fs_type.h>
+#include <linux/fs.h>
 #include <reliefnt/blkdev.h>
 #include <reliefnt/fat_options.h>
 
@@ -62,9 +63,7 @@ enum storage_transport {
     STORAGE_TRANSPORT_IDE_PIO = BLOCK_TRANSPORT_IDE_PIO,
     STORAGE_TRANSPORT_NVME = BLOCK_TRANSPORT_NVME,
     STORAGE_TRANSPORT_MEMORY = BLOCK_TRANSPORT_MEMORY,
-    STORAGE_TRANSPORT_MAPPER = BLOCK_TRANSPORT_MAPPER,
     STORAGE_TRANSPORT_USB = BLOCK_TRANSPORT_USB,
-    STORAGE_TRANSPORT_VIRTIO = BLOCK_TRANSPORT_VIRTIO,
 };
 
 enum storage_filesystem_kind {
@@ -95,8 +94,9 @@ struct storage_volume {
      * device write epochs without a lossy hash or arithmetic cancellation. */
     uint64_t lookup_generation,lookup_metadata_generation,lookup_device_generation;
     const struct storage_filesystem_ops *fs_ops;
-    struct fs_type_ref fs_type;
-    struct block_device_ref device_ref; /* Owned until final native/cache retirement. */
+    struct file_system_type *fs_type;
+    struct file *s_bdev_file;
+    struct block_device_ref device_ref; /* Borrowed from s_bdev_file for mounted volumes. */
     struct tmpfs_super *tmpfs;
     struct sqfs_super *squashfs;
     char tmpfs_source[RELIEFOS_FS_PATH_LEN];
@@ -205,7 +205,8 @@ static inline bool storage_filesystem_is_ext(const struct storage_volume *volume
 struct disk_block_partition_cache;
 struct install_disk_state {
     bool present;
-    uint64_t device; /* Stable core dev_t, never a native driver pointer. */
+    uint64_t device; /* stat-encoded dev_t, reusable after device removal. */
+    uint64_t diskseq;
     uint32_t name_index;
     char disk_name[32]; /* Explicit gendisk name for drivers without a native transport. */
     struct disk_block_partition_cache *block_cache; /* Core-owned, no native pointer. */
@@ -252,11 +253,9 @@ extern uint32_t g_install_disk_capacity;
 extern uint32_t g_install_disk_count;
 extern uint8_t g_devfs_enabled;
 
-/* AHCI uses shared command RAM and IDE PIO owns channel registers while an
- * operation is in flight.  NVMe has a queue per controller, but it shares a
- * staging page with the transport.  Serialize these synchronous operations
- * without disabling interrupts, so SMP callers cannot corrupt a command. */
-extern struct kernel_spinlock storage_transport_lock;
+/* Shared transport staging and read-modify-write transactions cross
+ * sleeping blk-mq callbacks. No spinlock may cover a blocking queue. */
+extern struct mutex storage_transport_lock;
 
 extern uint8_t storage_scratch[STORAGE_SCRATCH_SECTORS * SECTOR_SIZE] __attribute__((aligned(4096)));
 extern uint8_t storage_cluster_buf[64 * SECTOR_SIZE] __attribute__((aligned(4096)));

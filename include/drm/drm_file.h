@@ -1,7 +1,8 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #ifndef RELIEFNT_DRM_FILE_H
 #define RELIEFNT_DRM_FILE_H
-#include <reliefnt/wait.h>
+#include <linux/wait.h>
+#include <linux/ktime.h>
 #include <linux/fs.h>
 #include <linux/idr.h>
 #include <drm/drm_device.h>
@@ -22,10 +23,12 @@ struct drm_minor {
 /* Embed as the first member. Until send/cancel, the driver owns the
  * allocation. Closing the file disarms pending completions. */
 struct drm_pending_event {
+    struct completion *completion;
+    void (*completion_release)(struct completion *);
     struct drm_event *event;
+    struct dma_fence *fence;
     struct drm_file *file_priv;
-    struct drm_pending_event *next, **pending_link;
-    void (*release)(void *);
+    struct list_head link, pending_link;
 };
 
 int drm_open(struct inode *inode, struct file *filp);
@@ -35,29 +38,27 @@ __poll_t drm_poll(struct file *filp, struct poll_table_struct *wait);
 long drm_ioctl(struct file *filp, unsigned int cmd, unsigned long arg);
 
 struct drm_file {
+    struct list_head lhead;
     struct file *filp;
     struct drm_minor *minor;
-    struct drm_device *device;
+    spinlock_t master_lookup_lock;
     struct drm_master *master;
     struct pid *pid;
     uint32_t magic;
     bool is_master;
     bool was_master;
     bool authenticated;
-    struct kernel_wait_queue event_wait;
-    struct drm_pending_event *pending_event_list;
-    struct drm_pending_event *event_list, *event_tail;
+    wait_queue_head_t event_wait;
+    struct mutex event_read_lock;
+    struct list_head pending_event_list, event_list;
     uint32_t event_space;
-    int event_error;
-    uint32_t next_bo_handle;
-    struct drm_gem_handle *bo_handles;
+    spinlock_t table_lock;
+    struct idr object_idr;
     struct idr syncobj_idr;
-    struct drm_framebuffer *fbs;
-    unsigned int fb_count;
-    struct drm_property_blob *blobs;
+    struct list_head fbs;
+    struct mutex fbs_lock;
+    struct list_head blobs;
     void *driver_priv;
-    /* Synchronous callback scope, restored before a retry or return. */
-    struct drm_ioctl_call *ioctl_call;
     bool universal_planes, atomic, supports_virtualized_cursor_plane;
     bool stereo_allowed, aspect_ratio_allowed, writeback_connectors;
 };
@@ -71,6 +72,11 @@ static inline bool drm_is_render_client(const struct drm_file *file)
 {
     return file->minor && file->minor->type == DRM_MINOR_RENDER;
 }
+int drm_event_reserve_init_locked(struct drm_device *dev, struct drm_file *file,
+                                  struct drm_pending_event *pending, struct drm_event *event);
+void drm_send_event_timestamp_locked(struct drm_device *dev, struct drm_pending_event *pending,
+                                      ktime_t timestamp);
+void drm_send_event_locked(struct drm_device *dev, struct drm_pending_event *pending);
 int drm_event_reserve_init(struct drm_device *dev, struct drm_file *file,
                            struct drm_pending_event *pending, struct drm_event *event);
 void drm_event_cancel_free(struct drm_device *dev, struct drm_pending_event *pending);

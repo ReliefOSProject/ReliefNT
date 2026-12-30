@@ -1,9 +1,9 @@
 #include "internal.h"
-#include <reliefnt/nsfs.h>
+#include <linux/uaccess.h>
+#include <linux/stat.h>
 #include <reliefnt/pidfd.h>
 #include <reliefnt/seccomp.h>
 #include <reliefnt/swap.h>
-#include <linux/nsfs.h>
 #include <linux/sched.h>
 
 /**
@@ -19,7 +19,7 @@
  * @param fd_arg Raw first syscall argument; only the low 32 bits are used.
  * @return Zero for an open, non-O_PATH descriptor, otherwise -RELIEFOS_EBADF.
  */
-static int syscall_ioctl_resolve_fd(struct task *task, uint64_t fd_arg);
+static int syscall_ioctl_resolve_fd(struct task_struct *task, uint64_t fd_arg);
 
 /**
  * @brief Implement Linux do_vfs_ioctl() FIOCLEX/FIONCLEX for every descriptor.
@@ -38,10 +38,10 @@ static int syscall_ioctl_resolve_fd(struct task *task, uint64_t fd_arg);
  * @return Zero on success, -RELIEFOS_EBADF for an unopened descriptor, or
  *         -RELIEFOS_ENOTTY for every other ioctl request.
  */
-static int64_t syscall_ioctl_descriptor_flags(struct task *task, uint64_t fd_arg,
+static int64_t syscall_ioctl_descriptor_flags(struct task_struct *task, uint64_t fd_arg,
                                               uint32_t cmd);
 
-static int64_t syscall_ioctl_nonblock(struct task *task, int fd, uint64_t argument);
+static int64_t syscall_ioctl_nonblock(struct task_struct *task, int fd, uint64_t argument);
 
 struct reliefos_flock_entry reliefos_flocks[RELIEFOS_FLOCK_MAX];
 
@@ -58,7 +58,7 @@ struct reliefos_flock_entry reliefos_flocks[RELIEFOS_FLOCK_MAX];
  * @param fd_arg Raw first syscall argument; only the low 32 bits are used.
  * @return Zero for an open, non-O_PATH descriptor, otherwise -RELIEFOS_EBADF.
  */
-static int syscall_ioctl_resolve_fd(struct task *task, uint64_t fd_arg)
+static int syscall_ioctl_resolve_fd(struct task_struct *task, uint64_t fd_arg)
 {
     int fd = (int)(uint32_t)fd_arg;
     if (task && task->syscall_file && task->syscall_fd == fd &&
@@ -86,7 +86,7 @@ static int syscall_ioctl_resolve_fd(struct task *task, uint64_t fd_arg)
  * @return Zero on success, -RELIEFOS_EBADF for an unopened descriptor, or
  *         -RELIEFOS_ENOTTY for every other ioctl request.
  */
-static int64_t syscall_ioctl_descriptor_flags(struct task *task, uint64_t fd_arg,
+static int64_t syscall_ioctl_descriptor_flags(struct task_struct *task, uint64_t fd_arg,
                                               uint32_t cmd)
 {
     int fd = (int)(uint32_t)fd_arg;
@@ -99,7 +99,7 @@ static int64_t syscall_ioctl_descriptor_flags(struct task *task, uint64_t fd_arg
     return -RELIEFOS_ENOTTY;
 }
 
-static int64_t syscall_ioctl_nonblock(struct task *task, int fd, uint64_t argument)
+static int64_t syscall_ioctl_nonblock(struct task_struct *task, int fd, uint64_t argument)
 {
     int32_t enabled;
     struct task_file *file = task && task->syscall_file && task->syscall_fd==fd &&
@@ -115,38 +115,11 @@ static int64_t syscall_ioctl_nonblock(struct task *task, int fd, uint64_t argume
         if (enabled) file->flags |= RELIEFOS_O_NONBLOCK;
         else file->flags &= ~RELIEFOS_O_NONBLOCK;
         file->filp.f_flags = task_file_status_flags(file);
-    } else {
-        struct task_pty_fd *entry;
-        int ret = task_pty_ensure_fd(task, fd, &entry);
-        if (ret < 0) return ret;
-        if (enabled) entry->description->status_flags |= RELIEFOS_O_NONBLOCK;
-        else entry->description->status_flags &= ~RELIEFOS_O_NONBLOCK;
-    }
+    } else return -EBADF;
     return 0;
 }
 
-/** @brief Handle ioctl on an already authenticated namespace inode.
- * @param task Live caller under execution ownership.
- * @param type CLONE_NEWNS, CLONE_NEWUSER, CLONE_NEWUTS or CLONE_NEWNET from the inode.
- * @param cmd Normalized 32-bit Linux request, after generic FD ioctls.
- * @param argument User int output for FIONREAD, ignored for other requests.
- * @return Namespace type, zero for a copied byte count, or negative errno
- * (including the private swap retry result).
- */
-static int64_t syscall_nsfs_ioctl(struct task *task, uint32_t type,
-                                  uint32_t cmd, uint64_t argument)
-{
-    if (cmd == NS_GET_NSTYPE) return type;
-    if (cmd != FIONREAD) return -LINUX_ENOTTY;
-    int32_t available = 0;
-    int prep = swap_prepare_user_range(task, argument, sizeof(available), true);
-    if (prep == SWAP_STORAGE_CONTENDED) return KERNEL_SYSCALL_SWAP_CONTENDED;
-    if (prep < 0 || !argument || !user_range_writable(argument, sizeof(available))) return -LINUX_EFAULT;
-    __builtin_memcpy((void *)(uintptr_t)argument, &available, sizeof(available));
-    return 0;
-}
-
-/** @brief Admit the ioctl FD before generic, namespace or character requests.
+/** @brief Apply generic descriptor ioctls before dispatching file operations.
  * @param task Descriptor owner under syscall execution ownership.
  * @param fd Normalized 32-bit Linux descriptor number.
  * @param cmd Normalized 32-bit Linux request.
@@ -154,7 +127,7 @@ static int64_t syscall_nsfs_ioctl(struct task *task, uint32_t type,
  * @param result Required output when the request is handled or rejected.
  * @return True with a result, or false to continue to legacy device dispatch.
  */
-bool syscall_ioctl_front(struct task *task, uint32_t fd, uint32_t cmd,
+bool syscall_ioctl_front(struct task_struct *task, uint32_t fd, uint32_t cmd,
                         uint64_t argument, int64_t *result)
 {
     int resolve = syscall_ioctl_resolve_fd(task, fd);
@@ -171,9 +144,17 @@ bool syscall_ioctl_front(struct task *task, uint32_t fd, uint32_t cmd,
         return true;
     }
     struct task_file *file = task_file_for_io(task, (int32_t)fd);
-    uint32_t type = file ? nsfs_path_type(&file->path_ref) : 0;
-    if (type) {
-        *result = syscall_nsfs_ioctl(task, type, cmd, argument);
+    if (cmd == FIONREAD && file && file->filp.f_path.mnt && file->filp.f_inode &&
+        S_ISREG(file->filp.f_inode->i_mode) && !file->character_file) {
+        int bytes = (int)(i_size_read(file->filp.f_inode) - file->filp.f_pos);
+        *result = put_user(bytes, (int __user *)argument);
+        return true;
+    }
+    if (file && !file->character_file &&
+        (task_file_is_anon(file) || (file->filp.f_op && file->filp.f_op->unlocked_ioctl))) {
+        const struct file_operations *ops = file->filp.f_op;
+        *result = ops && ops->unlocked_ioctl ?
+            ops->unlocked_ioctl(&file->filp, cmd, argument) : -LINUX_ENOTTY;
         return true;
     }
     if (file && file->character_file) {
@@ -623,7 +604,7 @@ int64_t syscall_dispatch_regs_legacy(uint64_t number, uint64_t a0, uint64_t a1, 
         return syscall_fallocate_object(sched_current_task(), (int32_t)a0, (uint32_t)a1, a2, a3);
     if (number == LINUX_SYS_SYNC_FILE_RANGE)
         return syscall_legacy_filesystem(number, a0, a1, a2, a3, a4, a5);
-    struct task *actor = sched_current_task();
+    struct task_struct *actor = sched_current_task();
     if (number == LINUX_SYS_SYNC)
         return syscall_sync_object(vfs_system_namespace(), actor, number, (int32_t)a0);
     if (number == LINUX_SYS_SYNCFS)
@@ -743,7 +724,7 @@ int64_t syscall_dispatch_regs_legacy(uint64_t number, uint64_t a0, uint64_t a1, 
     if (number == LINUX_SYS_MKDIR || number == LINUX_SYS_MKDIRAT)
         return syscall_create_object(task_lookup_namespace(actor), actor,
             number==LINUX_SYS_MKDIRAT ? (int32_t)a0 : LINUX_AT_FDCWD,
-            number==LINUX_SYS_MKDIRAT ? a1 : a0,LINUX_S_IFDIR,
+            number==LINUX_SYS_MKDIRAT ? a1 : a0,S_IFDIR,
             (uint32_t)(number==LINUX_SYS_MKDIRAT ? a2 : a1),NULL);
     if (number == LINUX_SYS_UNLINK || number == LINUX_SYS_RMDIR || number == LINUX_SYS_UNLINKAT) {
         if(number==LINUX_SYS_UNLINKAT && ((uint32_t)a2&~LINUX_AT_REMOVEDIR))return -RELIEFOS_EINVAL;
@@ -759,7 +740,12 @@ int64_t syscall_dispatch_regs_legacy(uint64_t number, uint64_t a0, uint64_t a1, 
             number==LINUX_SYS_RENAME ? LINUX_AT_FDCWD : (int32_t)a2,
             number==LINUX_SYS_RENAME ? a1 : a3,
             number==LINUX_SYS_RENAMEAT2 ? (uint32_t)a4 : 0);
+    if (number == __NR_statmount)
+        return sys_statmount((const struct mnt_id_req __user *)a0, (struct statmount __user *)a1, a2, a3);
+    if (number == __NR_listmount)
+        return sys_listmount((const struct mnt_id_req __user *)a0, (u64 __user *)a1, a2, a3);
     if (number == LINUX_SYS_MOUNT || number == LINUX_SYS_UMOUNT2 ||
+        number == __NR_open_tree || number == __NR_fspick || number == __NR_mount_setattr ||
         number == __NR_fsopen || number == __NR_fsconfig ||
         number == __NR_fsmount || number == __NR_move_mount)
         return syscall_legacy_filesystem(number, a0, a1, a2, a3, a4, a5);
@@ -848,9 +834,9 @@ int64_t syscall_dispatch_regs_legacy(uint64_t number, uint64_t a0, uint64_t a1, 
  * @param a5 Sixth raw ABI argument.
  * @return Backend result, negative errno, or internal blocking/retry status.
  * @note Module syscalls enter their capability-checked implementation directly;
- * other paths preserve existing stdio materialization and owner scanning rules.
+ * descriptor lookup uses the same table for all descriptor numbers.
  */
-int64_t syscall_dispatch_regs(struct task *task, uint64_t number, uint64_t a0, uint64_t a1,
+int64_t syscall_dispatch_regs(struct task_struct *task, uint64_t number, uint64_t a0, uint64_t a1,
                                      uint64_t a2, uint64_t a3, uint64_t a4,
                                      uint64_t a5)
 {
@@ -867,44 +853,12 @@ int64_t syscall_dispatch_regs(struct task *task, uint64_t number, uint64_t a0, u
     if(number==LINUX_SYS_SWAPOFF)return syscall_mm_swapoff(a0);
     if(number==LINUX_SYS_INIT_MODULE || number==LINUX_SYS_DELETE_MODULE || number==LINUX_SYS_FINIT_MODULE)
         return syscall_modules(number,a0,a1,a2);
-    /* Identity/time calls and exact entry-pinned READ/WRITE descriptions need
-     * neither stdio materialization nor a subsystem ownership scan. Keep their
-     * existing legacy route; scalar backends are shared with the vector loop.
-     * Other calls materialize first (so fcntl/dup/fork still see real stdio
-     * descriptions) and keep the full ownership scan. */
-    switch (number) {
-    case LINUX_SYS_READ:
-    case LINUX_SYS_WRITE:
-        /* Entry already pinned this exact open description. These operations
-         * cannot observe unrelated implicit standard streams; fcntl/dup/fork
-         * still materialize them through the ordinary path. Keep all buffer,
-         * access-mode and device checks in the shared read/write backend. */
-        if (task && task->syscall_file && task->syscall_fd == (int32_t)a0 &&
-            task->syscall_file_number == number)
-            return syscall_dispatch_regs_legacy(number, a0, a1, a2, a3, a4, a5);
-        {
-            int ret = task_console_materialize_stdio(task);
-            if (ret < 0) return ret;
-        }
-        break;
-    case LINUX_SYS_GETPID:
-    case LINUX_SYS_GETPPID:
-    case LINUX_SYS_GETTID:
-    case LINUX_SYS_GETUID:
-    case LINUX_SYS_GETEUID:
-    case LINUX_SYS_GETGID:
-    case LINUX_SYS_GETEGID:
-    case LINUX_SYS_CLOCK_GETTIME:
-    case LINUX_SYS_CLOCK_GETRES:
-    case LINUX_SYS_GETTIMEOFDAY:
+    if (number == LINUX_SYS_READ || number == LINUX_SYS_WRITE ||
+        number == LINUX_SYS_GETPID || number == LINUX_SYS_GETPPID || number == LINUX_SYS_GETTID ||
+        number == LINUX_SYS_GETUID || number == LINUX_SYS_GETEUID || number == LINUX_SYS_GETGID ||
+        number == LINUX_SYS_GETEGID || number == LINUX_SYS_CLOCK_GETTIME ||
+        number == LINUX_SYS_CLOCK_GETRES || number == LINUX_SYS_GETTIMEOFDAY)
         return syscall_dispatch_regs_legacy(number, a0, a1, a2, a3, a4, a5);
-    default:
-        {
-            int ret = task_console_materialize_stdio(task);
-            if (ret < 0) return ret;
-        }
-        break;
-    }
     /* Normalize Linux ioctl's unsigned int operands before category routing. */
     if (number == LINUX_SYS_IOCTL) {
         a0 = (uint32_t)a0;

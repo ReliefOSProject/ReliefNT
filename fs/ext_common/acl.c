@@ -150,7 +150,7 @@ int storage_ext4_get_acl(struct storage_volume *v, uint64_t ino, const struct ex
 {
     struct posix_acl_xattr *acl;
     unsigned count;
-    if ((in->mode & LINUX_S_IFMT) == LINUX_S_IFLNK) return -EOPNOTSUPP;
+    if ((in->mode & S_IFMT) == S_IFLNK) return -EOPNOTSUPP;
     int rc = acl_read(v, ino, in, is_default, &acl, &count);
     if (rc) return rc;
     *length = sizeof(*acl) + count * sizeof(acl->entries[0]);
@@ -165,12 +165,12 @@ int storage_ext4_set_acl(struct storage_volume *v, uint64_t ino, const struct ex
                          bool is_default, const void *value, uint32_t length, bool clear_setgid)
 {
     const struct posix_acl_xattr *acl = value;
-    if ((in->mode & LINUX_S_IFMT) == LINUX_S_IFLNK) return -EOPNOTSUPP;
+    if ((in->mode & S_IFMT) == S_IFLNK) return -EOPNOTSUPP;
     if (length && (length < sizeof(*acl) || (length - sizeof(*acl)) % sizeof(acl->entries[0]) ||
                    acl->version != POSIX_ACL_XATTR_VERSION)) return -EINVAL;
     unsigned count = length ? (length - sizeof(*acl)) / sizeof(acl->entries[0]) : 0;
     if (count && !acl_valid(acl->entries, count)) return -EINVAL;
-    if (is_default && (in->mode & LINUX_S_IFMT) != LINUX_S_IFDIR) return count ? -EACCES : 0;
+    if (is_default && (in->mode & S_IFMT) != S_IFDIR) return count ? -EACCES : 0;
     if (!count && !in->inline_xattrs && !in->file_acl) return 0;
     if (!count || is_default) return acl_write(v, ino, is_default, count ? acl->entries : NULL, count, NULL);
     uint16_t mode = acl_mode(acl->entries, count, in->mode);
@@ -197,7 +197,7 @@ int storage_ext4_chmod_acl(struct storage_volume *v, uint64_t ino, const struct 
 int storage_ext4_init_acl(struct storage_volume *v, uint64_t parent, const struct ext4_inode_view *dir,
                           uint64_t ino, struct ext4_inode_view *in, uint32_t umask)
 {
-    if ((in->mode & LINUX_S_IFMT) == LINUX_S_IFLNK)
+    if ((in->mode & S_IFMT) == S_IFLNK)
         return storage_ext4_write_inode(v, ino, in);
     struct posix_acl_xattr *acl;
     unsigned count;
@@ -210,7 +210,7 @@ int storage_ext4_init_acl(struct storage_volume *v, uint64_t parent, const struc
     uint16_t requested = in->mode;
     in->mode = (requested & ~0777u) | (acl_mode(acl->entries, count, requested) & requested & 0777u);
     rc = storage_ext4_write_inode(v, ino, in);
-    bool directory = (in->mode & LINUX_S_IFMT) == LINUX_S_IFDIR;
+    bool directory = (in->mode & S_IFMT) == S_IFDIR;
     if (!rc && directory) rc = acl_write(v, ino, true, acl->entries, count, NULL);
     if (!rc && count > 3) {
         acl_apply_mode(acl->entries, count, requested, true);

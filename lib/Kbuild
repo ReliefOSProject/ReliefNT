@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Objects are owned by this directory; child modules own their own lists.
-obj-y := bugcheck.o panic.o idr.o iov_iter.o string.o text_utf16.o decompress/
+obj-y := bugcheck.o panic.o kobject.o kobject_uevent.o klist.o uuid.o sg_pool.o pci_iomap.o devres.o rbtree.o plist.o math/ timerqueue.o kfifo.o xarray.o idr.o iov_iter.o strncpy_from_user.o string.o ctype.o bitmap.o bitmap-str.o cpumask.o kstrtox.o vsprintf.o text_utf16.o decompress/
 
 include $(srctree)/scripts/Makefile.module
 

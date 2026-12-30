@@ -1,6 +1,5 @@
 #include "../internal.h"
 #include <reliefnt/swap.h>
-#include <reliefnt/kmsg.h>
 #include <reliefnt/net_udp.h>
 #include <reliefnt/net_packet.h>
 #include <reliefnt/netlink.h>
@@ -23,8 +22,7 @@ static bool scalar_staged_file(const struct task_file *file)
     if (!file || file->character_file || file->kind == TASK_FILE_KIND_SIGNALFD ||
         (file->flags & (TASK_FILE_FLAG_PIPE | TASK_FILE_FLAG_SOCKET_UNIX |
                         TASK_FILE_FLAG_SOCKET_INET | TASK_FILE_FLAG_EVENTFD |
-                        TASK_FILE_FLAG_TIMERFD | TASK_FILE_FLAG_DEV_SHM |
-                        TASK_FILE_FLAG_DEV_NULL))) return false;
+                        TASK_FILE_FLAG_TIMERFD | TASK_FILE_FLAG_DEV_SHM))) return false;
     if (file->flags & TASK_FILE_FLAG_DEV_NODE) return (file->flags & TASK_FILE_FLAG_DEV_BLOCK) != 0;
     return file->node.type == RELIEFOS_FS_TYPE_FILE;
 }
@@ -53,7 +51,7 @@ static bool scalar_address_valid(uint64_t address,uint64_t count)
  * Other provider classes retain their existing validation until separately
  * audited; ordinary files use their own owned staging path.
  */
-static int scalar_prepare_user(struct task *task,const struct task_file *file,
+static int scalar_prepare_user(struct task_struct *task,const struct task_file *file,
                                uint64_t address,uint64_t count,bool writing)
 {
     if(!scalar_address_valid(address,count))return -RELIEFOS_EFAULT;
@@ -62,21 +60,8 @@ static int scalar_prepare_user(struct task *task,const struct task_file *file,
     /* FUSE prefaults exactly one frame before consuming it. */
     if (file && file->fuse_connection) return 0;
 #endif
-    /* The current DRM event provider has no event payload; its empty read
-     * must reach the provider without faulting an unused destination. */
-    if (!writing && file && file->character_file && file->drm_file) return 0;
-#ifdef CONFIG_SWAP
-    /* Sound providers prepare actual frames or emitted events themselves,
-     * before taking their PCM/timer locks. They must see empty queues before
-     * touching an unused capacity and preserve accepted stream prefixes. */
-    if (file && file->character_file &&
-        (file->audio_file || file->audio_control_file || file->audio_mixer_file ||
-         file->audio_timer_file || file->audio_oss_file)) return 0;
-#endif
-    if (file && !file->character_file &&
-        ((file->flags & TASK_FILE_FLAG_DEV_NULL) ||
-         ((file->flags & TASK_FILE_FLAG_DEV_NODE) && task_device_is(file,STORAGE_DEV_KIND_NULL))))
-        return 0;
+    /* Character drivers validate only the bytes actually consumed by their operations. */
+    if (file && file->character_file) return 0;
     uint64_t size=count;
     bool bounded=!file || (file->flags & (TASK_FILE_FLAG_PIPE | TASK_FILE_FLAG_SOCKET_INET
 #ifdef CONFIG_SWAP
@@ -123,17 +108,12 @@ static int scalar_prepare_user(struct task *task,const struct task_file *file,
  */
 int64_t syscall_io_write(uint64_t a0, uint64_t a1, uint64_t a2)
 {
-    struct task *task = sched_current_task();
-    uint32_t request_len;
-    int pty_stream;
+    struct task_struct *task = sched_current_task();
     struct task_file *signal_file = task_file_for_io(task, (int32_t)a0);
     if (signal_file && (signal_file->flags & TASK_FILE_FLAG_PATH)) return -RELIEFOS_EBADF;
-    if (signal_file && (signal_file->node.flags & STORAGE_NODE_FLAG_NSFS)) return -LINUX_EBADF;
     if (signal_file && (signal_file->kind == TASK_FILE_KIND_SIGNALFD ||
                         signal_file->kind == TASK_FILE_KIND_PIDFD)) return -LINUX_EINVAL;
     if (signal_file && signal_file->kind == TASK_FILE_KIND_INOTIFY) return -LINUX_EBADF;
-    if (task_device_is(signal_file, STORAGE_DEV_KIND_KMSG) && a2 > KMSG_MESSAGE_MAX)
-        return file_can_write(signal_file) ? -LINUX_EINVAL : -LINUX_EBADF;
 #ifdef CONFIG_SWAP
     if(signal_file && (signal_file->flags & TASK_FILE_FLAG_SOCKET_UNIX)) {
         if(!scalar_address_valid(a1,a2))return -RELIEFOS_EFAULT;
@@ -146,28 +126,10 @@ int64_t syscall_io_write(uint64_t a0, uint64_t a1, uint64_t a2)
     int prep=scalar_prepare_user(task,signal_file,a1,a2,true);
     if(prep)return prep;
     {
-        struct task_pty_fd *endpoint = task_pty_for_io(task, (int)a0);
-        if (endpoint) {
-            uint32_t access = task_pty_status(endpoint) & RELIEFOS_O_ACCMODE;
-            if (access != RELIEFOS_O_WRONLY && access != RELIEFOS_O_RDWR) return -RELIEFOS_EBADF;
-            if (!a2) return 0;
-            uint32_t request = a2 > RELIEFOS_FS_IO_SLICE_BYTES
-                                   ? RELIEFOS_FS_IO_SLICE_BYTES : (uint32_t)a2;
-            if (endpoint->endpoint == TASK_PTY_ENDPOINT_MASTER) {
-                return pty_write_input(0, endpoint->pty_id,
-                                       (const char *)(uintptr_t)a1, request);
-            }
-            int64_t change = pty_check_change(endpoint->pty_id, task->pid, 0);
-            if (change) return change;
-            return pty_write_output(endpoint->pty_id,
-                                    (const char *)(uintptr_t)a1, request);
-        }
-    }
-    {
         struct task_file *pipe_file = task_file_for_io(task, (int)a0);
         if (pipe_file && (pipe_file->flags & TASK_FILE_FLAG_PIPE)) {
             uint32_t request = a2 > 32768u ? 32768u : (uint32_t)a2;
-            return task_pipe_write(pipe_file, (const void *)(uintptr_t)a1, request);
+            return vfs_write(&pipe_file->filp, (const char *)(uintptr_t)a1, request, NULL);
         }
         if (pipe_file && (pipe_file->flags & TASK_FILE_FLAG_SOCKET_UNIX)) {
             uint32_t request = a2 > 0x7ffff000 ? 0x7ffff000 : (uint32_t)a2;
@@ -182,29 +144,12 @@ int64_t syscall_io_write(uint64_t a0, uint64_t a1, uint64_t a2)
             return task_inet_write(pipe_file, (const void *)(uintptr_t)a1, request);
         }
     }
-    pty_stream = task->syscall_file ? -1 : task_pty_stream_for_fd(task, (int)a0);
-    if (pty_stream == 1 || pty_stream == 2) {
-        request_len = a2 > RELIEFOS_FS_IO_SLICE_BYTES
-                          ? RELIEFOS_FS_IO_SLICE_BYTES
-                          : (uint32_t)a2;
-        return pty_write_output(task->pty_id, (const char *)(uintptr_t)a1, request_len);
-    }
-    /**
- * @brief A redirected stdio descriptor must be handled by the regular file path below. Only an unbound implicit PTY stream falls back to the kernel console; otherwise a pipe on fd 1/2 would be silently bypassed and its consumer would receive EOF/zero bytes.
- */
-    if ((a0 == 1 || a0 == 2) &&
-        (sched_task_fds(task)->closed_stdio_mask & (1u << (uint32_t)a0)) == 0 &&
-        !task_file_for_io(task, (int)a0)) {
-        request_len = a2 > RELIEFOS_FS_IO_SLICE_BYTES
-                          ? RELIEFOS_FS_IO_SLICE_BYTES
-                          : (uint32_t)a2;
-        console_serial_write_len((const char *)(uintptr_t)a1, (size_t)request_len);
-        return (int64_t)request_len;
-    }
     struct task_file *file = task_file_for_io(task, (int)a0);
     if (!file) {
         return -RELIEFOS_EBADF;
     }
+    if (task_file_is_anon(file))
+        return vfs_write(&file->filp, (const char __user *)(uintptr_t)a1, a2, &file->filp.f_pos);
     if(file->character_file) {
         if(!file_can_write(file))return -RELIEFOS_EBADF;
 #ifdef CONFIG_FUSE_FS
@@ -212,7 +157,7 @@ int64_t syscall_io_write(uint64_t a0, uint64_t a1, uint64_t a2)
             return character_file_write(file->character_file,task,file,(const void *)(uintptr_t)a1,a2);
 #endif
         return character_file_write(file->character_file,task,file,(const void *)(uintptr_t)a1,
-                                     task_device_write_length(file,a2));
+                                     a2 > MAX_RW_COUNT ? MAX_RW_COUNT : a2);
     }
     if (file->flags & TASK_FILE_FLAG_EVENTFD) {
         uint64_t value;
@@ -239,28 +184,13 @@ int64_t syscall_io_write(uint64_t a0, uint64_t a1, uint64_t a2)
         return task_shm_write(file, (const void *)(uintptr_t)a1, (uint32_t)a2);
 #endif
     }
-    /* A null node can carry DEV_NODE and DEV_NULL together, or only DEV_NODE.
-     * Handle it before device chunking; discarding bytes needs no I/O slice. */
-    if ((file->flags & TASK_FILE_FLAG_DEV_NULL) ||
-        task_device_is(file, STORAGE_DEV_KIND_NULL)) {
-        if (!file_can_write(file)) return -RELIEFOS_EBADF;
-        return (int64_t)(a2 > LINUX_MAX_RW_COUNT ? LINUX_MAX_RW_COUNT : a2);
-    }
     if (file->flags & TASK_FILE_FLAG_DEV_NODE) {
         if (!file_can_write(file)) return -RELIEFOS_EBADF;
         if (file->flags & TASK_FILE_FLAG_DEV_BLOCK) {
             /* open(2) checked device DAC; the writable descriptor authorizes I/O. */
             return syscall_regular_io(task,file,a1,a2,0,true,false);
         }
-        request_len = task_device_write_length(file, a2);
-        {
-            int result = task_device_write(task, file, (const void *)(uintptr_t)a1,
-                                           request_len);
-            if (result > 0 && (file->flags & TASK_FILE_FLAG_DEV_BLOCK)) {
-                file->filp.f_pos += (uint32_t)result;
-            }
-            return result;
-        }
+        return -EBADF;
     }
     if (!file_can_write(file)) {
         return -RELIEFOS_EBADF;
@@ -279,24 +209,20 @@ int64_t syscall_io_write(uint64_t a0, uint64_t a1, uint64_t a2)
  * @param a0 Descriptor number; entry may already pin its open description.
  * @param a1 User buffer, validated by the backend before accessing its bytes.
  * @param a2 Requested byte count, subject to each backend's existing limits.
- * @param phase Optional in/out packet phase shared across readv segments.
  * @return Byte count, negative errno (including EISDIR for directories), or
  * internal retry. Namespace handles reject even empty reads before buffer
  * validation. Ordinary reads use the actual OFD provider/open capture;
  * diagnostic paths never select an inode. Entry owns the OFD through waits,
  * under execution ownership without graph/module locks across callbacks.
  */
-int64_t syscall_io_read_iter(uint64_t a0, uint64_t a1, uint64_t a2, enum pty_read_phase *phase)
+int64_t syscall_io_read(uint64_t a0, uint64_t a1, uint64_t a2)
 {
     /* Standalone scalar-I/O fixtures may omit the anonymous inotify provider. */
-    extern int64_t task_inotify_read(struct task *, struct task_file *, uint64_t, uint64_t) __attribute__((weak));
-    struct task *task = sched_current_task();
+    extern int64_t task_inotify_read(struct task_struct *, struct task_file *, uint64_t, uint64_t) __attribute__((weak));
+    struct task_struct *task = sched_current_task();
     struct task_file *file;
-    uint32_t request_len;
-    int pty_stream;
     file = task_file_for_io(task, (int32_t)a0);
     if (file && (file->flags & TASK_FILE_FLAG_PATH)) return -RELIEFOS_EBADF;
-    if (file && (file->node.flags & STORAGE_NODE_FLAG_NSFS)) return -LINUX_EINVAL;
     if (file && file->kind == TASK_FILE_KIND_PIDFD) return -LINUX_EINVAL;
     if (file && file->kind == TASK_FILE_KIND_SIGNALFD) return task_signalfd_read(task, file, a1, a2);
     if (file && file->kind == TASK_FILE_KIND_INOTIFY)
@@ -314,6 +240,8 @@ int64_t syscall_io_read_iter(uint64_t a0, uint64_t a1, uint64_t a2, enum pty_rea
     }
     int prep=scalar_prepare_user(task,file,a1,a2,false);
     if(prep)return prep;
+    if (file && task_file_is_anon(file))
+        return vfs_read(&file->filp, (char __user *)(uintptr_t)a1, a2, &file->filp.f_pos);
     if(file && file->character_file) {
         if(!file_can_read(file))return -RELIEFOS_EBADF;
 #ifdef CONFIG_FUSE_FS
@@ -324,34 +252,10 @@ int64_t syscall_io_read_iter(uint64_t a0, uint64_t a1, uint64_t a2, enum pty_rea
         return character_file_read(file->character_file,task,file,(void *)(uintptr_t)a1,count);
     }
     {
-        struct task_pty_fd *endpoint = task_pty_for_io(task, (int)a0);
-        if (endpoint) {
-            uint32_t access = task_pty_status(endpoint) & RELIEFOS_O_ACCMODE;
-            if (access != RELIEFOS_O_RDONLY && access != RELIEFOS_O_RDWR) return -RELIEFOS_EBADF;
-            if (!a2) return 0;
-            uint32_t request = a2 > RELIEFOS_FS_IO_SLICE_BYTES
-                                   ? RELIEFOS_FS_IO_SLICE_BYTES : (uint32_t)a2;
-            if (endpoint->endpoint == TASK_PTY_ENDPOINT_MASTER) {
-                return pty_read_output(0, endpoint->pty_id,
-                                       (char *)(uintptr_t)a1, request, phase);
-            }
-            if ((task_pty_status(endpoint) & RELIEFOS_O_NONBLOCK) &&
-                !pty_input_ready(endpoint->pty_id) &&
-                !pty_is_hungup(endpoint->pty_id)) {
-                int64_t change = pty_check_change(endpoint->pty_id, task->pid, 21);
-                return change ? change : -RELIEFOS_EAGAIN;
-            }
-            int64_t change = pty_check_change(endpoint->pty_id, task->pid, 21);
-            if (change) return change;
-            return pty_read_input(endpoint->pty_id,
-                                  (char *)(uintptr_t)a1, request);
-        }
-    }
-    {
         struct task_file *pipe_file = task_file_for_io(task, (int)a0);
         if (pipe_file && (pipe_file->flags & TASK_FILE_FLAG_PIPE)) {
             uint32_t request = a2 > 32768u ? 32768u : (uint32_t)a2;
-            return task_pipe_read(pipe_file, (void *)(uintptr_t)a1, request);
+            return vfs_read(&pipe_file->filp, (char *)(uintptr_t)a1, request, NULL);
         }
         if (pipe_file && (pipe_file->flags & TASK_FILE_FLAG_SOCKET_UNIX)) {
             uint32_t request = a2 > RELIEFOS_FS_IO_SLICE_BYTES ? RELIEFOS_FS_IO_SLICE_BYTES : (uint32_t)a2;
@@ -363,11 +267,6 @@ int64_t syscall_io_read_iter(uint64_t a0, uint64_t a1, uint64_t a2, enum pty_rea
             if (!user_range_ok(a1, request)) return -RELIEFOS_EFAULT;
             return task_inet_read(pipe_file, (void *)(uintptr_t)a1, request);
         }
-    }
-    pty_stream = task->syscall_file ? -1 : task_pty_stream_for_fd(task, (int)a0);
-    if (pty_stream == 0) {
-        uint32_t count=a2>RELIEFOS_FS_IO_SLICE_BYTES ? RELIEFOS_FS_IO_SLICE_BYTES : (uint32_t)a2;
-        return pty_read_input(task->pty_id, (char *)(uintptr_t)a1, count);
     }
     file = task_file_for_io(task, (int)a0);
     if (!file) {
@@ -409,22 +308,7 @@ int64_t syscall_io_read_iter(uint64_t a0, uint64_t a1, uint64_t a2, enum pty_rea
         if (file->flags & TASK_FILE_FLAG_DEV_BLOCK) {
             return syscall_regular_io(task,file,a1,a2,0,false,false);
         }
-        request_len = a2 > RELIEFOS_FS_IO_SLICE_BYTES
-                          ? RELIEFOS_FS_IO_SLICE_BYTES : (uint32_t)a2;
-        {
-            int result = task_device_read(task, file, (void *)(uintptr_t)a1,
-                                          request_len);
-            if (result > 0 && (file->flags & TASK_FILE_FLAG_DEV_BLOCK)) {
-                file->filp.f_pos += (uint32_t)result;
-            }
-            return result;
-        }
-    }
-    if (file->flags & TASK_FILE_FLAG_DEV_NULL) {
-        if (!file_can_read(file)) {
-            return -RELIEFOS_EBADF;
-        }
-        return 0;
+        return -EBADF;
     }
     /* Every ordinary provider, including proc/sysfs, follows its retained
      * inode and optional open-time capture. Linux read(2) never enumerates
@@ -433,15 +317,4 @@ int64_t syscall_io_read_iter(uint64_t a0, uint64_t a1, uint64_t a2, enum pty_rea
     if (file->node.type == RELIEFOS_FS_TYPE_DIR) return -RELIEFOS_EISDIR;
     if (file->node.type != RELIEFOS_FS_TYPE_FILE) return -RELIEFOS_EBADF;
     return syscall_regular_io(task, file, a1, a2, 0, false, false);
-}
-
-/** @brief Perform a scalar read with a fresh PTY packet phase.
- * @param a0 Descriptor number.
- * @param a1 User buffer address.
- * @param a2 Requested number of bytes.
- * @return Bytes read, negative errno, or an internal blocking/retry result.
- */
-int64_t syscall_io_read(uint64_t a0, uint64_t a1, uint64_t a2)
-{
-    return syscall_io_read_iter(a0, a1, a2, NULL);
 }

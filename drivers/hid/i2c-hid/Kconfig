@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: Apache-2.0
+config I2C_HID
+    bool
+    depends on I2C
+    select HID
+config I2C_HID_ACPI
+    bool "HID over I2C transport for ACPI systems"
+    depends on ACPI && I2C
+    select I2C_HID
+    default y

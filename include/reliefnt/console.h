@@ -28,6 +28,10 @@ void console_serial_write_len(const char *s, size_t len);
 void console_vt_write(uint32_t number, const char *s, size_t len);
 /** @brief Present the active text VT or yield the framebuffer to graphics. */
 void console_vt_activate(uint32_t number, bool graphical);
+/** @brief Release a text console's backing stores after it becomes unused. */
+void console_vt_deallocate(uint32_t number);
+/** @brief Return the text renderer's current grid in character cells. */
+void console_vt_dimensions(unsigned int *cols, unsigned int *rows);
 /** @brief True when the hardware VGA terminal was successfully bound. */
 extern bool console_vga_text_mode;
 /** @brief Prepare an opt-in VGA display transaction before committing VT ownership.
@@ -38,11 +42,11 @@ int console_prepare_vt(bool graphical);
  * @param cmdline Boot command line. @param legacy_boot Non-EFI firmware handoff. */
 void vga_console_configure(const char *cmdline, bool legacy_boot);
 /** @brief Encode navigation/function keys using either backend's DEC cursor mode.
- * @param vt Fixed console 1..6. @param keycode Normalized keyboard make code.
+ * @param vt Fixed console 1..6. @param keycode Linux input key code.
  * @param modifiers xterm modifier value, 1..8. @param bytes Eight writable bytes.
  * @return Encoded length, or zero to use the unchanged ordinary key translator.
  * Caller holds TTY execution ownership. */
-unsigned vga_console_key(uint32_t vt, uint8_t keycode, unsigned modifiers, char *bytes);
+unsigned vga_console_key(uint32_t vt, uint16_t keycode, unsigned modifiers, char *bytes);
 
 /** Original display owner captured before a fatal console takeover. */
 struct console_panic_context {
@@ -119,10 +123,6 @@ void console_boot_complete(void);
  * @brief Route console output to the legacy VGA text buffer.
  */
 void console_enable_vga_fallback(void);
-/**
- * @brief Write a string to the serial backend (or the early COM1 fallback).
- */
-void serial_write(const char *s);
 /**
  * @brief Initialize the legacy VGA text-mode console.
  */

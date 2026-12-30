@@ -1,5 +1,4 @@
 # SPDX-License-Identifier: Apache-2.0
 menu "Input device drivers"
 source "drivers/input/mouse/Kconfig"
-source "drivers/input/touchpad/Kconfig"
 endmenu

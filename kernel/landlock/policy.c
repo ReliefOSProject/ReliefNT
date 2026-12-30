@@ -33,7 +33,7 @@ void landlock_ruleset_free(struct landlock_ruleset *ruleset)
 }
 
 /** @copydoc landlock_ruleset_add */
-int landlock_ruleset_add(struct landlock_ruleset *ruleset, const struct vfs_path *path, uint64_t access)
+int landlock_ruleset_add(struct landlock_ruleset *ruleset, const struct path *path, uint64_t access)
 {
     const struct storage_node *node = vfs_path_node(path);
     if (!node || !access || (access & ~ruleset->handled)) return -EINVAL;
@@ -73,7 +73,7 @@ static void domain_put(struct landlock_domain *domain)
 }
 
 /** @copydoc landlock_inherit */
-void landlock_inherit(struct task *child, const struct task *parent)
+void landlock_inherit(struct task_struct *child, const struct task_struct *parent)
 {
     child->landlock_domain = parent->landlock_domain;
     if (child->landlock_domain)
@@ -81,7 +81,7 @@ void landlock_inherit(struct task *child, const struct task *parent)
 }
 
 /** @copydoc landlock_release */
-void landlock_release(struct task *task)
+void landlock_release(struct task_struct *task)
 {
     struct landlock_domain *domain = task->landlock_domain;
     task->landlock_domain = NULL;
@@ -89,7 +89,7 @@ void landlock_release(struct task *task)
 }
 
 /** @copydoc landlock_restrict */
-int landlock_restrict(struct task *task, const struct landlock_ruleset *ruleset)
+int landlock_restrict(struct task_struct *task, const struct landlock_ruleset *ruleset)
 {
     if (task->landlock_domain && task->landlock_domain->depth >= LANDLOCK_MAX_LAYERS) return -E2BIG;
     struct landlock_domain *domain = kernel_malloc(sizeof(*domain));
@@ -116,7 +116,7 @@ int landlock_restrict(struct task *task, const struct landlock_ruleset *ruleset)
  * @param requested Rights still needed by the ancestry query.
  * @return Requested grants, without allocations, names or provider I/O. */
 static uint64_t object_access(const struct landlock_ruleset *policy,
-    const struct vfs_path *path, uint64_t requested)
+    const struct path *path, uint64_t requested)
 {
     for (size_t i = 0; i < policy->count; ++i)
         if ((policy->rules[i].access & requested) &&
@@ -131,11 +131,11 @@ static uint64_t object_access(const struct landlock_ruleset *policy,
  * @return Requested allowed mask. Traversal follows the actual attachment and
  * stops once all requested rights have been granted. */
 static uint64_t layer_access(const struct landlock_ruleset *policy,
-    const struct vfs_path *path, uint64_t requested)
+    const struct path *path, uint64_t requested)
 {
     if (!requested) return 0;
     uint64_t access = 0;
-    struct vfs_path cursor = *path, parent;
+    struct path cursor = *path, parent;
     do {
         access |= object_access(policy, &cursor, requested & ~access);
         if (access == requested) break;
@@ -146,20 +146,20 @@ static uint64_t layer_access(const struct landlock_ruleset *policy,
 }
 
 /** @copydoc landlock_denied_access */
-uint64_t landlock_denied_access(const struct task *task, const struct vfs_path *path, uint64_t access)
+uint64_t landlock_denied_access(const struct task_struct *task, const struct path *path, uint64_t access)
 {
     uint64_t denied = 0;
     for (const struct landlock_domain *domain = task ? task->landlock_domain : NULL;
          domain; domain = domain->parent) {
         uint64_t requested = (domain->policy.handled | LANDLOCK_ACCESS_FS_REFER) & access & ~denied;
-        uint64_t allowed = path && path->mount ? layer_access(&domain->policy, path, requested) : 0;
+        uint64_t allowed = path && path->mnt ? layer_access(&domain->policy, path, requested) : 0;
         denied |= requested & ~allowed;
     }
     return denied;
 }
 
 /** @copydoc landlock_check_access */
-int landlock_check_access(const struct task *task, const struct vfs_path *path, uint64_t access)
+int landlock_check_access(const struct task_struct *task, const struct path *path, uint64_t access)
 {
     if (!task || !task->landlock_domain || !access) return 0;
     return landlock_denied_access(task, path, access) ? -EACCES : 0;
@@ -168,14 +168,14 @@ int landlock_check_access(const struct task *task, const struct vfs_path *path, 
 /** @copydoc landlock_make_access */
 uint64_t landlock_make_access(uint32_t mode)
 {
-    switch (mode & LINUX_S_IFMT) {
-    case LINUX_S_IFREG: return LANDLOCK_ACCESS_FS_MAKE_REG;
-    case LINUX_S_IFDIR: return LANDLOCK_ACCESS_FS_MAKE_DIR;
-    case LINUX_S_IFLNK: return LANDLOCK_ACCESS_FS_MAKE_SYM;
-    case LINUX_S_IFCHR: return LANDLOCK_ACCESS_FS_MAKE_CHAR;
-    case LINUX_S_IFBLK: return LANDLOCK_ACCESS_FS_MAKE_BLOCK;
-    case LINUX_S_IFIFO: return LANDLOCK_ACCESS_FS_MAKE_FIFO;
-    case LINUX_S_IFSOCK: return LANDLOCK_ACCESS_FS_MAKE_SOCK;
+    switch (mode & S_IFMT) {
+    case S_IFREG: return LANDLOCK_ACCESS_FS_MAKE_REG;
+    case S_IFDIR: return LANDLOCK_ACCESS_FS_MAKE_DIR;
+    case S_IFLNK: return LANDLOCK_ACCESS_FS_MAKE_SYM;
+    case S_IFCHR: return LANDLOCK_ACCESS_FS_MAKE_CHAR;
+    case S_IFBLK: return LANDLOCK_ACCESS_FS_MAKE_BLOCK;
+    case S_IFIFO: return LANDLOCK_ACCESS_FS_MAKE_FIFO;
+    case S_IFSOCK: return LANDLOCK_ACCESS_FS_MAKE_SOCK;
     default: return 0;
     }
 }
@@ -185,21 +185,21 @@ uint64_t landlock_make_access(uint32_t mode)
  * @param access Receives the directory-content MAKE permission.
  * @return Zero or provider errno. Device metadata distinguishes block devices
  * and whiteouts. The caller retains the path across provider I/O. */
-static int path_make_access(const struct vfs_path *path, uint64_t *access)
+static int path_make_access(const struct path *path, uint64_t *access)
 {
     const struct storage_node *node = vfs_path_node(path);
-    uint32_t mode = LINUX_S_IFREG;
-    if (node->type == RELIEFOS_FS_TYPE_DIR) mode = LINUX_S_IFDIR;
-    else if (node->type == RELIEFOS_FS_TYPE_SYMLINK) mode = LINUX_S_IFLNK;
-    else if (node->type == RELIEFOS_FS_TYPE_FIFO) mode = LINUX_S_IFIFO;
-    else if (node->type == RELIEFOS_FS_TYPE_SOCKET) mode = LINUX_S_IFSOCK;
+    uint32_t mode = S_IFREG;
+    if (node->type == RELIEFOS_FS_TYPE_DIR) mode = S_IFDIR;
+    else if (node->type == RELIEFOS_FS_TYPE_SYMLINK) mode = S_IFLNK;
+    else if (node->type == RELIEFOS_FS_TYPE_FIFO) mode = S_IFIFO;
+    else if (node->type == RELIEFOS_FS_TYPE_SOCKET) mode = S_IFSOCK;
     else if (node->type == RELIEFOS_FS_TYPE_DEVICE) {
-        struct linux_stat_abi status;
+        struct kstat status;
         int rc = vfs_path_stat(path, &status);
         if (rc) return rc;
-        mode = status.st_mode & LINUX_S_IFMT;
-        if (mode == LINUX_S_IFCHR && !status.st_rdev)
-            mode = LINUX_S_IFREG;
+        mode = status.mode & S_IFMT;
+        if (mode == S_IFCHR && !status.rdev)
+            mode = S_IFREG;
     }
     *access = landlock_make_access(mode);
     return 0;
@@ -210,7 +210,7 @@ static int path_make_access(const struct vfs_path *path, uint64_t *access)
  * @param parent Destination directory whose inherited rights would apply.
  * @return True if every resulting handled grant was already available. */
 static bool reparent_allowed(const struct landlock_ruleset *policy,
-    const struct vfs_path *source, const struct vfs_path *parent)
+    const struct path *source, const struct path *parent)
 {
     uint64_t relevant = policy->handled | LANDLOCK_ACCESS_FS_REFER;
     if (vfs_path_node(source)->type != RELIEFOS_FS_TYPE_DIR) relevant &= LANDLOCK_FS_FILE;
@@ -220,9 +220,9 @@ static bool reparent_allowed(const struct landlock_ruleset *policy,
 }
 
 /** @copydoc landlock_check_refer */
-int landlock_check_refer(const struct task *task, const struct vfs_path *old_parent,
-    const struct vfs_path *source, const struct vfs_path *new_parent,
-    const struct vfs_path *target, bool rename, uint32_t flags)
+int landlock_check_refer(const struct task_struct *task, const struct path *old_parent,
+    const struct path *source, const struct path *new_parent,
+    const struct path *target, bool rename, uint32_t flags)
 {
     if (!task || !task->landlock_domain) return 0;
     bool exchange = (flags & RENAME_EXCHANGE) != 0;
@@ -255,7 +255,7 @@ int landlock_check_refer(const struct task *task, const struct vfs_path *old_par
 }
 
 /** @copydoc landlock_ptrace_allowed */
-bool landlock_ptrace_allowed(const struct task *caller, const struct task *target)
+bool landlock_ptrace_allowed(const struct task_struct *caller, const struct task_struct *target)
 {
     if (!caller || !caller->landlock_domain) return true;
     for (const struct landlock_domain *domain = target ? target->landlock_domain : NULL;

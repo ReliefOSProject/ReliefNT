@@ -1,4 +1,5 @@
 #include "pcm_internal.h"
+#include <linux/slab.h>
 
 /** @brief Borrow the read-only CPU alias for a retained PCM ring.
  * @param pcm Caller-retained PCM, serialized against reconfiguration.
@@ -34,6 +35,11 @@ static const uint8_t *audio_pcm_const_buffer(const struct audio_pcm *pcm)
  */
 void audio_pcm_free_buffer(struct audio_pcm *pcm)
 {
+    if (pcm) {
+        kfree(pcm->runtime.hw_constraints.rules);
+        pcm->runtime.hw_constraints.rules = NULL;
+        pcm->runtime.hw_constraints.rules_num = pcm->runtime.hw_constraints.rules_all = 0;
+    }
     void *storage = pcm->extended_storage;
     pcm->extended_storage = NULL;
     pcm->extended_buffer = NULL;

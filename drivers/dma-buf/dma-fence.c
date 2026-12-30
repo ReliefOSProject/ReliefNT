@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include <linux/dma-fence.h>
 #include <linux/errno.h>
+#include <linux/completion.h>
 #include <linux/export.h>
 #include <linux/slab.h>
 
@@ -48,6 +49,20 @@ struct dma_fence *dma_fence_get_stub(void)
     return &stub;
 }
 EXPORT_SYMBOL(dma_fence_get_stub);
+
+struct dma_fence *dma_fence_allocate_private_stub(ktime_t timestamp)
+{
+    static DEFINE_SPINLOCK(lock);
+    static const struct dma_fence_ops ops = {
+        .get_driver_name = stub_name, .get_timeline_name = stub_name,
+    };
+    struct dma_fence *fence = kmalloc(sizeof(*fence), GFP_KERNEL);
+    if (!fence) return NULL;
+    dma_fence_init(fence, &ops, &lock, 0, 0);
+    dma_fence_signal_timestamp(fence, timestamp);
+    return fence;
+}
+EXPORT_SYMBOL(dma_fence_allocate_private_stub);
 
 /* Publish terminal data before notifying observers. Callbacks run under
  * the fence lock with interrupts masked and may release their own storage. */
@@ -175,3 +190,94 @@ void dma_fence_release(struct kref *ref)
     else kfree(f);
 }
 EXPORT_SYMBOL(dma_fence_release);
+
+struct fence_wait {
+    struct dma_fence_cb cb;
+    struct completion *done;
+};
+
+static void wake_waiter(struct dma_fence *fence, struct dma_fence_cb *cb)
+{
+    (void)fence;
+    complete(container_of(cb, struct fence_wait, cb)->done);
+}
+
+/** @brief Removal takes the fence lock and waits for any in-flight stack callback. */
+long dma_fence_default_wait(struct dma_fence *fence, bool intr, long timeout)
+{
+    if (!fence || timeout < 0) return -EINVAL;
+    if (dma_fence_is_signaled(fence)) return timeout ? timeout : 1;
+    if (!timeout) return 0;
+    DECLARE_COMPLETION_ONSTACK(done);
+    struct fence_wait wait = { .done = &done };
+    int ret = dma_fence_add_callback(fence, &wait.cb, wake_waiter);
+    if (ret) return ret == -ENOENT ? timeout : ret;
+    long left = intr ? wait_for_completion_interruptible_timeout(&done, timeout) :
+                       (long)wait_for_completion_timeout(&done, timeout);
+    dma_fence_remove_callback(fence, &wait.cb);
+    return left;
+}
+EXPORT_SYMBOL(dma_fence_default_wait);
+
+long dma_fence_wait_timeout(struct dma_fence *fence, bool intr, long timeout)
+{
+    if (!fence || timeout < 0) return -EINVAL;
+    if (dma_fence_is_signaled(fence)) return timeout ? timeout : 1;
+    if (fence->ops->wait) return fence->ops->wait(fence, intr, timeout);
+    return dma_fence_default_wait(fence, intr, timeout);
+}
+EXPORT_SYMBOL(dma_fence_wait_timeout);
+
+long dma_fence_wait_any_timeout(struct dma_fence **fences, u32 count, bool intr,
+                                long timeout, u32 *idx)
+{
+    if (!fences || !count || timeout < 0) return -EINVAL;
+    for (u32 i = 0; i < count; ++i) {
+        if (!fences[i]) return -EINVAL;
+        if (dma_fence_is_signaled(fences[i])) {
+            if (idx) *idx = i;
+            return timeout ? timeout : 1;
+        }
+    }
+    if (!timeout) return 0;
+    struct fence_wait *wait = kcalloc(count, sizeof(*wait), GFP_KERNEL);
+    if (!wait) return -ENOMEM;
+    DECLARE_COMPLETION_ONSTACK(done);
+    u32 armed = 0;
+    long left = timeout;
+    for (; armed < count; ++armed) {
+        wait[armed].done = &done;
+        int ret = dma_fence_add_callback(fences[armed], &wait[armed].cb, wake_waiter);
+        if (ret) {
+            if (ret == -ENOENT) {
+                if (idx) *idx = armed;
+            } else left = ret;
+            break;
+        }
+    }
+    if (armed == count) {
+        left = intr ? wait_for_completion_interruptible_timeout(&done, timeout) :
+                      (long)wait_for_completion_timeout(&done, timeout);
+        if (idx && left > 0) {
+            for (u32 i = 0; i < count; ++i)
+                if (dma_fence_is_signaled(fences[i])) {
+                    *idx = i;
+                    break;
+                }
+        }
+    }
+    while (armed) {
+        --armed;
+        dma_fence_remove_callback(fences[armed], &wait[armed].cb);
+    }
+    kfree(wait);
+    return left;
+}
+EXPORT_SYMBOL(dma_fence_wait_any_timeout);
+
+void dma_fence_set_deadline(struct dma_fence *fence, ktime_t deadline)
+{
+    if (fence && fence->ops->set_deadline && !dma_fence_is_signaled(fence))
+        fence->ops->set_deadline(fence, deadline);
+}
+EXPORT_SYMBOL(dma_fence_set_deadline);

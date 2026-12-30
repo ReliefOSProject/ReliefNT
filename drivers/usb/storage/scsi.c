@@ -2,6 +2,8 @@
 #include "internal.h"
 #include <reliefnt/storage_request.h>
 #include <linux/errno.h>
+#include <linux/pci.h>
+#include <reliefnt/text_stream.h>
 #include <reliefnt/console.h>
 
 /** @brief Decode a SCSI big-endian word from an unaligned response. */
@@ -33,7 +35,7 @@ static void scsi_put64(uint8_t *p, uint64_t value)
 static int scsi_revoke(struct usb_storage_lun *lun)
 {
     __atomic_store_n(&lun->revoked,true,__ATOMIC_RELEASE);
-    (void)disconnect_block_device(&lun->registration);
+    blk_mark_disk_dead(lun->disk);
     return -ENODEV;
 }
 
@@ -72,13 +74,13 @@ static int scsi_sense(struct usb_storage_lun *lun, struct scsi_sense_result *sen
     *sense=(struct scsi_sense_result){.valid=true,.key=key,.asc=asc,.ascq=ascq};
     switch(key) {
     case 2:
-        if(asc==0x3a)return lun->registered ? scsi_revoke(lun) : -ENOMEDIUM;
+        if(asc==0x3a)return lun->disk ? scsi_revoke(lun) : -ENOMEDIUM;
         return -EAGAIN;
     case 5: return asc==0x21 ? -EINVAL : -EOPNOTSUPP;
     case 6:
         /* Reset or mode-parameter attention can affect other LUNs too. */
         scsi_forget_cache(lun->storage);
-        return lun->registered ? scsi_revoke(lun) : -EAGAIN;
+        return lun->disk ? scsi_revoke(lun) : -EAGAIN;
     case 7: return -EROFS;
     default: return -EIO;
     }
@@ -101,7 +103,7 @@ static int scsi_command_result(struct usb_storage_lun *lun, const uint8_t *cdb,
             /* The missing explanation could be a target-wide reset or mode
              * change, including while a later LUN is still being probed. */
             scsi_forget_cache(lun->storage);
-            if(lun->registered) {
+            if(lun->disk) {
                 (void)scsi_revoke(lun);
                 if(rc==-EAGAIN)rc=-EIO;
             }
@@ -111,7 +113,7 @@ static int scsi_command_result(struct usb_storage_lun *lun, const uint8_t *cdb,
     if(!rc && !actual_out && actual!=length)rc=-EIO;
     if(rc<0) {
         scsi_forget_cache(lun->storage);
-        if(lun->registered) {
+        if(lun->disk) {
             (void)scsi_revoke(lun);
             if(rc==-EAGAIN)rc=-EIO;
         }
@@ -131,10 +133,9 @@ static int scsi_begin(struct usb_storage_lun *lun)
 {
     struct usb_storage *storage=lun->storage;
     if(scsi_lun_gone(lun))return -ENODEV;
-    int rc=storage->device->operations->acquire(storage->device);
-    if(rc)return rc==-EBUSY ? -EAGAIN : rc;
+    if (!usb_trylock_device(storage->device->bus->root_hub)) return -EAGAIN;
     if(scsi_lun_gone(lun)) {
-        storage->device->operations->release(storage->device);
+        usb_unlock_device(storage->device->bus->root_hub);
         return -ENODEV;
     }
     return 0;
@@ -143,14 +144,14 @@ static int scsi_begin(struct usb_storage_lun *lun)
 /** @brief Release the gate after one complete SCSI transaction. */
 static void scsi_end(struct usb_storage_lun *lun)
 {
-    lun->storage->device->operations->release(lun->storage->device);
+    usb_unlock_device(lun->storage->device->bus->root_hub);
 }
 
 /** @brief Validate bounds and encode a READ/WRITE(10) or (16) CDB. */
 static int scsi_transfer(struct usb_storage_lun *lun, uint64_t first,
                          uint32_t count, void *buffer, bool write)
 {
-    const struct block_device_info *info=&lun->registration.info;
+    const struct block_device_info *info=&lun->info;
     if(scsi_lun_gone(lun))return -ENODEV;
     if(!buffer || !count || count>info->max_blocks || first>=info->blocks ||
        (uint64_t)count>info->blocks-first)return -EINVAL;
@@ -178,7 +179,7 @@ static int scsi_block_flush(struct usb_storage_lun *lun)
 {
     int rc=scsi_begin(lun);
     if(rc)return rc;
-    if(!lun->write_attempted || (lun->registration.info.flags&BLOCK_DEVICE_READ_ONLY) || lun->write_through) {
+    if(!lun->write_attempted || (lun->info.flags&BLOCK_DEVICE_READ_ONLY) || lun->write_through) {
         scsi_end(lun);return 0;
     }
     uint8_t cdb[10]={0x35}; struct scsi_sense_result sense;
@@ -212,6 +213,49 @@ static blk_status_t scsi_queue_rq(struct blk_mq_hw_ctx *hctx, const struct blk_m
 }
 
 static const struct blk_mq_ops scsi_mq_ops = { .queue_rq = scsi_queue_rq };
+
+static void scsi_free_disk(struct gendisk *disk)
+{
+    struct usb_storage_lun *lun = disk->private_data;
+    blk_mq_free_tag_set(&lun->tags);
+    usb_stor_put(lun->storage);
+}
+
+static const struct block_device_operations scsi_fops = {
+    .owner = THIS_MODULE, .free_disk = scsi_free_disk,
+};
+
+/* The disk holds one independent reference. Open files can keep this object
+ * past disconnect, while del_gendisk() drains I/O before the HCD is released. */
+static int scsi_add_disk(struct usb_storage_lun *lun)
+{
+    struct usb_storage *storage = lun->storage;
+    struct queue_limits limits = {
+        .logical_block_size = 512, .max_hw_sectors = USB_STORAGE_MAX_BLOCKS,
+    };
+    lun->tags = (struct blk_mq_tag_set) {
+        .ops = &scsi_mq_ops, .nr_hw_queues = 1, .queue_depth = 1, .numa_node = NUMA_NO_NODE,
+        .flags = BLK_MQ_F_BLOCKING, .driver_data = lun,
+    };
+    int ret = blk_mq_alloc_tag_set(&lun->tags);
+    if (ret) return ret;
+    struct gendisk *disk = blk_mq_alloc_disk(&lun->tags, &limits, lun);
+    if (IS_ERR(disk)) {
+        blk_mq_free_tag_set(&lun->tags);
+        return PTR_ERR(disk);
+    }
+    kref_get(&storage->kref);
+    disk->private_data = lun;
+    disk->fops = &scsi_fops;
+    disk->flags |= GENHD_FL_REMOVABLE;
+    set_capacity(disk, lun->info.blocks);
+    ret = block_disk_set_info(disk, &lun->info, NULL);
+    if (!ret) ret = device_add_disk(&storage->intf->dev, disk, NULL);
+    if (ret) put_disk(disk);
+    else lun->disk = disk;
+    return ret;
+}
+
 
 /** @brief Retry transient unit attention or not-ready status a bounded number. */
 static int scsi_ready(struct usb_storage_lun *lun)
@@ -354,18 +398,16 @@ int usb_scsi_probe_lun(struct usb_storage *storage, uint8_t number, bool *fatal)
     else if(sense.valid && (rc==-ENOMEDIUM || rc==-EAGAIN))return rc;
     else if(!sense.valid || rc!=-EOPNOTSUPP) { *fatal=true; return rc; }
     rc=scsi_cache_probe(lun,fatal);if(rc)return rc;
+    struct device *host = storage->device->bus->controller;
+    struct pci_dev *pdev = dev_is_pci(host) ? to_pci_dev(host) : NULL;
+    struct usb_device *root = storage->device;
+    while (root->parent && root->parent->parent) root = root->parent;
     struct block_device_info info={.blocks=blocks,.block_size=512,
         .max_blocks=USB_STORAGE_MAX_BLOCKS,.flags=flags,.transport=BLOCK_TRANSPORT_USB,
-        .bus=storage->device->bus,.slot=storage->device->slot,
-        .function=storage->device->function,.port=storage->device->root_port,
+        .bus = pdev ? pdev->bus->number : 0, .slot = pdev ? PCI_SLOT(pdev->devfn) : 0,
+        .function = pdev ? PCI_FUNC(pdev->devfn) : 0, .port = root->portnum - 1,
         .namespace_id=number};
-    info.device=block_device_allocate_number(false);
-    if(!info.device)return -ENOSPC;
     scsi_model(info.model,inquiry);
-    lun->fops = (struct block_device_operations){.owner = storage->device->owner};
-    lun->registration=(struct block_device_registration){.info=info,
-        .fops=&lun->fops,.mq_ops=&scsi_mq_ops,.context=lun,.owner=storage->device->owner};
-    rc=register_block_device(&lun->registration);
-    if(!rc)lun->registered=true;
-    return rc;
+    lun->info = info;
+    return scsi_add_disk(lun);
 }

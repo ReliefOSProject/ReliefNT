@@ -5,4 +5,5 @@
 #include <reliefnt/module.h>
 #include <linux/export.h>
 #include <linux/moduleparam.h>
+struct module *__module_text_address(unsigned long addr);
 #endif

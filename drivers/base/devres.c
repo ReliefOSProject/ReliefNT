@@ -200,3 +200,17 @@ void devm_kfree(struct device *dev, const void *ptr)
         (void)devres_destroy(dev, release_memory, match_memory, (void *)ptr);
 }
 EXPORT_SYMBOL(devm_kfree);
+
+void *devm_kmemdup(struct device *dev, const void *src, size_t len, gfp_t gfp)
+{
+    void *copy = devm_kmalloc(dev, len, gfp);
+    if (copy && len) __builtin_memcpy(copy, src, len);
+    return copy;
+}
+EXPORT_SYMBOL_GPL(devm_kmemdup);
+
+char *devm_kstrdup(struct device *dev, const char *src, gfp_t gfp)
+{
+    return src ? devm_kmemdup(dev, src, __builtin_strlen(src) + 1, gfp) : NULL;
+}
+EXPORT_SYMBOL_GPL(devm_kstrdup);

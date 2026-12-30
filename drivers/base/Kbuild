@@ -1,3 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-obj-y := core.o devres.o
+obj-y := core.o syscore.o firmware.o property.o swnode.o dd.o bus.o driver.o class.o map.o devtmpfs.o devres.o platform.o
+obj-$(CONFIG_PM) += power/
+obj-$(CONFIG_REGMAP) += regmap/
 include $(srctree)/scripts/Makefile.module

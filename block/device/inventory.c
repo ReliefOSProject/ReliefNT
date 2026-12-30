@@ -4,20 +4,7 @@
 #include <reliefnt/heap.h>
 #include <linux/errno.h>
 #include <linux/blkdev.h>
-
-static uint32_t next_sd_name, next_vd_name;
-
-/* sd and vd have distinct name namespaces; RAM and NVMe do not use either. */
-static bool storage_disk_name_used(uint32_t name,uint32_t before,bool virtio)
-{
-    for(uint32_t i=0;i<before;++i) {
-        const struct install_disk_state *disk=&g_install_disks[i];
-        if(disk->present && disk->transport!=STORAGE_TRANSPORT_MEMORY &&
-           disk->transport!=STORAGE_TRANSPORT_NVME && disk->transport!=STORAGE_TRANSPORT_MAPPER && disk->name_index==name &&
-           (disk->transport==STORAGE_TRANSPORT_VIRTIO)==virtio)return true;
-    }
-    return false;
-}
+#include <reliefnt/devfs.h>
 
 /** @brief Grow permanent scalar identity slots without copying native ownership.
  * @return Zero, -ENOMEM or -ENOSPC at the encoded node-ID namespace boundary.
@@ -55,7 +42,8 @@ int storage_refresh_disks(void)
     int result=0;
     for(uint32_t i=0;i<g_install_disk_count;++i) {
         struct block_device_ref ref={0};
-        g_install_disks[i].present=block_device_get(g_install_disks[i].device,&ref)==0;
+        g_install_disks[i].present = !block_device_get(g_install_disks[i].device, &ref) &&
+            block_device_sequence(&ref) == g_install_disks[i].diskseq;
         block_device_put(&ref);
         if(!g_install_disks[i].present) {
             kernel_free(g_install_disks[i].block_cache);g_install_disks[i].block_cache=NULL;
@@ -66,42 +54,21 @@ int storage_refresh_disks(void)
         struct block_device_info info;int rc=block_device_info(&ref,&info);
         if(!rc && !(info.flags&BLOCK_DEVICE_OPTICAL)) {
             uint32_t i=0;
-            while(i<g_install_disk_count && g_install_disks[i].device!=info.device)++i;
+            while (i < g_install_disk_count &&
+                   g_install_disks[i].diskseq != block_device_sequence(&ref)) ++i;
             if(i==g_install_disk_count) {
                 int grown=storage_grow_inventory();
                 if(grown){if(!result)result=grown;block_device_put(&ref);continue;}
                 struct install_disk_state *disk=&g_install_disks[g_install_disk_count++];
-                *disk=(struct install_disk_state){.present=true,.device=info.device,
+                *disk=(struct install_disk_state){.present=true,.device=info.device,.diskseq=block_device_sequence(&ref),
                     .transport=info.transport,.bus=info.bus,.slot=info.slot,.function=info.function,
                     .port=info.port,.nvme_controller_index=info.controller,.nvme_nsid=info.namespace_id,
                     .sector_count=info.blocks,.logical_block_size=info.block_size,.flags=info.flags};
-                if (!info.transport && ref.device->bd_disk->disk_name[0])
-                    storage_copy_text(disk->disk_name, sizeof(disk->disk_name), ref.device->bd_disk->disk_name);
-                else if(info.transport==STORAGE_TRANSPORT_MAPPER)
-                    disk->name_index=(info.device & 255u)|((info.device>>12)&0xfff00u);
-                else if(info.transport==STORAGE_TRANSPORT_MEMORY)disk->name_index=info.controller;
-                else if(info.transport!=STORAGE_TRANSPORT_NVME) {
-                    bool virtio=info.transport==STORAGE_TRANSPORT_VIRTIO;
-                    bool known=false;
-                    for(uint32_t old=0;info.transport!=STORAGE_TRANSPORT_USB && old<i;++old) {
-                        const struct install_disk_state *previous=&g_install_disks[old];
-                        if(!previous->present && previous->transport==info.transport && previous->bus==info.bus &&
-                           previous->slot==info.slot && previous->function==info.function && previous->port==info.port &&
-                           previous->nvme_controller_index==info.controller && previous->nvme_nsid==info.namespace_id &&
-                           previous->sector_count==info.blocks && previous->logical_block_size==info.block_size &&
-                           !__builtin_strncmp(previous->device_model,info.model,sizeof(previous->device_model)) &&
-                           !storage_disk_name_used(previous->name_index,i,virtio)) {
-                            disk->name_index=previous->name_index;known=true;break;
-                        }
-                    }
-                    if(!known)disk->name_index=virtio ? next_vd_name++ : next_sd_name++;
-                }
-                storage_copy_text(disk->device_model,sizeof(disk->device_model),info.model);
-                if (info.transport) {
-                    char path[DISK_NAME_LEN + 5];
-                    if (!storage_disk_device_name(i, -1, path, sizeof(path)))
-                        storage_copy_text(ref.device->bd_disk->disk_name, DISK_NAME_LEN, path + 5);
-                }
+                storage_copy_text(disk->disk_name, sizeof(disk->disk_name),
+                                  ref.device->bd_disk->disk_name);
+                if (info.transport == STORAGE_TRANSPORT_MEMORY)
+                    disk->name_index = info.controller;
+                storage_copy_text(disk->device_model, sizeof(disk->device_model), info.model);
             } else {
                 g_install_disks[i].flags = info.flags;
                 g_install_disks[i].sector_count = info.blocks;
@@ -110,6 +77,39 @@ int storage_refresh_disks(void)
         block_device_put(&ref);
     }
     return result;
+}
+
+/** @copydoc storage_bdev_node */
+int storage_bdev_node(struct block_device *bdev, struct storage_node *out)
+{
+    struct gendisk *disk = bdev->bd_disk;
+    uint32_t id;
+    if (!disk_live(disk) || test_bit(GD_DEAD, &disk->state))
+        return -ENODEV;
+    if (MAJOR(disk_devt(disk)) == 11) {
+        id = STORAGE_BLOCK_OPTICAL_BIT | MINOR(disk_devt(disk));
+    } else {
+        for (id = 0; id < g_install_disk_count; ++id)
+            if (g_install_disks[id].diskseq == disk->diskseq)
+                break;
+        if (id == g_install_disk_count) {
+            int ret = storage_refresh_disks();
+            if (ret)
+                return ret;
+            while (id < g_install_disk_count && g_install_disks[id].diskseq != disk->diskseq)
+                ++id;
+            if (id == g_install_disk_count)
+                return -ENODEV;
+        }
+    }
+    *out = (struct storage_node){
+        .type = RELIEFOS_FS_TYPE_DEVICE,
+        .flags = STORAGE_NODE_FLAG_DEV_NODE | STORAGE_NODE_FLAG_DEV_BLOCK,
+        .first_cluster = STORAGE_DEV_KIND_DISK,
+        .volume_id = STORAGE_BLOCK_VOLUME_ID(id, (int)bdev_partno(bdev) - 1),
+        .size = bdev_nr_bytes(bdev),
+    };
+    return 0;
 }
 
 /** @brief Hold the original block/code identity through an OFD or disk transaction.
@@ -122,7 +122,15 @@ int storage_disk_block_get(uint32_t disk_id,struct block_device_ref *out)
 {
     int refreshed=storage_refresh_disks();
     uint64_t device=storage_block_rdev(STORAGE_BLOCK_VOLUME_ID(disk_id,-1));
-    return device ? block_device_get(device,out) : refreshed ? refreshed : -ENODEV;
+    if (!device)
+        return refreshed ? refreshed : -ENODEV;
+    int rc = block_device_get(device, out);
+    if (!rc && !(disk_id & STORAGE_BLOCK_OPTICAL_BIT) &&
+        g_install_disks[disk_id].diskseq != block_device_sequence(out)) {
+        block_device_put(out);
+        return -ENODEV;
+    }
+    return rc;
 }
 EXPORT_SYMBOL(storage_disk_block_get);
 

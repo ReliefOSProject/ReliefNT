@@ -1,125 +1,60 @@
 /* SPDX-License-Identifier: Apache-2.0 */
-#include <reliefnt/audio.h>
-#include <reliefnt/chrdev.h>
+#include "audio.h"
+#include <linux/fs.h>
 #include <reliefnt/sched.h>
 #include <linux/errno.h>
 #include <linux/mm.h>
 #include "mapping.h"
-#include "services.h"
+#include <linux/poll.h>
+#include <sound/pcm.h>
+#include "card.h"
+#include "sound.h"
 #include "usercopy.h"
 
-/** @brief Release the selected sound backend while the provider is pinned.
- * Existing PCM mappings retain independent backing references. Also used to
- * unwind a partial open, for which VFS does not issue a release callback.
- */
-static int audio_release(struct inode *inode, struct file *filp)
+static int snd_pcm_open(struct inode *inode, struct file *file)
 {
-    (void)inode;
-    struct task_file *file = task_file_from_filp(filp);
-    if (file->audio_file) (void)audio_device_close(file);
-    if (file->audio_control_file) (void)audio_control_close(file);
-    if (file->audio_mixer_file) (void)audio_mixer_close(file);
-    if (file->audio_timer_file) (void)audio_timer_close(file);
-    if (file->audio_oss_file) (void)audio_oss_close(file);
-    filp->private_data = NULL;
-    return 0;
+    unsigned int minor = iminor(inode);
+    bool capture = SNDRV_MINOR_DEVICE(minor) >= SNDRV_MINOR_PCM_CAPTURE;
+    int type = capture ? SNDRV_DEVICE_TYPE_PCM_CAPTURE : SNDRV_DEVICE_TYPE_PCM_PLAYBACK;
+    struct snd_pcm *pcm = snd_lookup_minor_data(minor, type);
+    if (!pcm) return -ENODEV;
+    struct snd_card *card = pcm->card;
+    int err = audio_device_open(sched_current_task(), file, audio_card_token(card), pcm->device,
+                                capture ? AUDIO_CAPTURE : AUDIO_PLAYBACK);
+    snd_card_unref(card);
+    if (!err) file->f_mode &= ~(FMODE_PREAD | FMODE_PWRITE);
+    return err;
 }
 
-/** @brief Select the actual ALSA/OSS inode and retain its one per-open state. */
-static int audio_open(struct inode *inode, struct file *filp)
+static int snd_timer_open(struct inode *inode, struct file *file)
 {
-    struct task *task = sched_current_task();
-    struct task_file *file = task_file_from_filp(filp);
-    int ret;
-    if (file->node.flags & STORAGE_NODE_FLAG_AUDIO_PCM) {
-        ret = audio_device_open(task, file);
-        filp->private_data = file->audio_file;
-    } else if (file->node.flags & STORAGE_NODE_FLAG_AUDIO_CONTROL) {
-        ret = audio_control_open(task, file);
-        filp->private_data = file->audio_control_file;
-    } else if (file->node.flags & STORAGE_NODE_FLAG_AUDIO_MIXER) {
-        ret = audio_mixer_open(task, file);
-        filp->private_data = file->audio_mixer_file;
-    } else if (file->node.flags & STORAGE_NODE_FLAG_AUDIO_TIMER) {
-        ret = audio_timer_open(task, file);
-        filp->private_data = file->audio_timer_file;
-    } else if (file->node.first_cluster == STORAGE_DEV_KIND_AUDIO) {
-        ret = audio_oss_open(task, file);
-        filp->private_data = file->audio_oss_file;
-    } else {
-        return -ENODEV;
-    }
-    if (ret) {
-        audio_release(inode, filp);
-        return ret;
-    }
-    filp->f_mode &= ~(FMODE_PREAD | FMODE_PWRITE);
-    return 0;
+    int err = audio_timer_open(sched_current_task(), file);
+    return err ? err : nonseekable_open(inode, file);
 }
 
-static ssize_t audio_read(struct file *filp, char __user *buffer, size_t length, loff_t *pos)
+static int snd_oss_open(struct inode *inode, struct file *file)
 {
-    (void)pos;
-    struct task *task = sched_current_task();
-    struct task_file *file = task_file_from_filp(filp);
-    uint32_t count = length > UINT32_MAX ? UINT32_MAX : (uint32_t)length;
-    if (file->audio_file) return audio_device_read(task, file, buffer, count);
-    if (file->audio_control_file) return audio_control_read_user(task, filp->private_data, buffer, count);
-    if (file->audio_timer_file) return audio_timer_read(task, file, buffer, count);
-    if (file->audio_oss_file) return audio_oss_read(task, file, buffer, count);
-    return -EBADF;
+    unsigned int minor = iminor(inode);
+    struct snd_card *card = snd_card_ref(SNDRV_MINOR_OSS_CARD(minor));
+    if (!card) return -ENODEV;
+    uint32_t token = audio_card_token(card);
+    int err = audio_oss_open(sched_current_task(), file, token);
+    snd_card_unref(card);
+    return err ? err : nonseekable_open(inode, file);
 }
 
-static ssize_t audio_write(struct file *filp, const char __user *buffer, size_t length, loff_t *pos)
+static unsigned int snd_io_count(size_t count)
 {
-    (void)pos;
-    struct task *task = sched_current_task();
-    struct task_file *file = task_file_from_filp(filp);
-    uint32_t count = length > UINT32_MAX ? UINT32_MAX : (uint32_t)length;
-    if (file->audio_file) return audio_device_write(task, file, buffer, count);
-    if (file->audio_oss_file) return audio_oss_write(task, file, buffer, count);
-    return -EBADF;
-}
-
-static long audio_ioctl(struct file *filp, unsigned int request, unsigned long argument)
-{
-    struct task *task = sched_current_task();
-    struct task_file *file = task_file_from_filp(filp);
-    if (file->audio_file) return audio_device_ioctl(task, file, request, argument);
-    if (file->audio_control_file) return audio_control_ioctl(task, file, request, argument);
-    if (file->audio_mixer_file) return audio_mixer_ioctl(task, file, request, argument);
-    if (file->audio_timer_file) return audio_timer_ioctl(task, file, request, argument);
-    if (file->audio_oss_file) return audio_oss_ioctl(task, file, request, argument);
-    return -ENOTTY;
-}
-
-static __poll_t audio_poll(struct file *filp, poll_table *wait)
-{
-    struct task_file *file = task_file_from_filp(filp);
-    short events = (short)poll_requested_events(wait);
-    if (file->audio_file) return audio_device_poll(file, events);
-    if (file->audio_control_file) return audio_control_poll_file(filp->private_data, events);
-    if (file->audio_mixer_file) return audio_mixer_poll(file, events);
-    if (file->audio_timer_file) return audio_timer_poll(file, events);
-    return audio_oss_poll(file, events);
-}
-
-static loff_t audio_llseek(struct file *filp, loff_t offset, int whence)
-{
-    struct task_file *file = task_file_from_filp(filp);
-    if (file->audio_file) return audio_device_seek(file, offset, whence, NULL);
-    if (file->audio_timer_file) return audio_timer_seek(file, offset, whence, NULL);
-    return file->audio_oss_file ? -EINVAL : -ESPIPE;
+    return count > UINT32_MAX ? UINT32_MAX : (unsigned int)count;
 }
 
 /** @brief Transfer the PCM generation lease to the VM only after adoption. */
 static int audio_mmap(struct file *filp, struct vm_area_struct *vma)
 {
-    struct task_file *file = task_file_from_filp(filp);
-    if (!file->audio_file || vma->vm_pgoff > (UINT64_MAX >> PAGE_SHIFT))
+    if (!filp->private_data || vma->vm_pgoff > (UINT64_MAX >> PAGE_SHIFT))
         return -EINVAL;
     struct audio_pcm_mmap backing = {0};
-    int ret = audio_device_mmap(sched_current_task(), file, vma->vm_pgoff << PAGE_SHIFT,
+    int ret = audio_device_mmap(sched_current_task(), filp, vma->vm_pgoff << PAGE_SHIFT,
                                 vma->vm_end - vma->vm_start,
                                 vma->vm_flags & (VM_READ | VM_WRITE | VM_EXEC), &backing);
     if (ret) return ret;
@@ -134,43 +69,110 @@ static int audio_mmap(struct file *filp, struct vm_area_struct *vma)
     return 0;
 }
 
-static const struct file_operations audio_fops = {
-    .owner = THIS_MODULE, .open = audio_open, .release = audio_release,
-    .read = audio_read, .write = audio_write, .unlocked_ioctl = audio_ioctl,
-    .poll = audio_poll, .llseek = audio_llseek, .mmap = audio_mmap,
-};
-static const struct character_device_registration audio_alsa_registration = {
-    .major = 116, .count = 1048576, .owner = THIS_MODULE, .fops = &audio_fops,
-};
-static const struct character_device_registration audio_oss_registration = {
-    .major = 14, .count = 1048576, .owner = THIS_MODULE, .fops = &audio_fops,
-};
-/** @brief Register the real sound core's standard character namespaces.
- * @return Zero or native registration errno with the first range rolled back.
- * Init task context; registrations do not create self module references.
- */
-static int audio_character_init(void)
+static int snd_pcm_release(struct inode *inode, struct file *file)
 {
-    int rc=character_device_register(&audio_alsa_registration);if(rc)return rc;
-    rc=character_device_register(&audio_oss_registration);
-    if(!rc) {
-        rc=audio_core_services_start();
-        if(rc)(void)character_device_unregister(&audio_oss_registration);
-    }
-    if(rc)(void)character_device_unregister(&audio_alsa_registration);
-    return rc;
+    (void)inode;
+    return audio_device_close(file);
 }
-/** @brief Remove sound character admission after all OFDs have drained.
- * Task context; ledger STOP may already have removed these exact registrations.
- * No backing/page release or hardware callbacks occur in this adapter.
- */
-static void audio_character_exit(void)
+
+static long snd_pcm_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 {
-    audio_core_services_stop();
-    (void)character_device_unregister(&audio_oss_registration);
-    (void)character_device_unregister(&audio_alsa_registration);
+    return audio_device_ioctl(sched_current_task(), file, cmd, arg);
 }
-subsys_initcall(audio_character_init);
-module_exit(audio_character_exit);
-MODULE_LICENSE("Apache-2.0");
-MODULE_DESCRIPTION("ReliefNT ALSA and OSS sound core");
+
+static __poll_t snd_pcm_poll(struct file *file, poll_table *wait)
+{
+    return audio_device_poll(file, poll_requested_events(wait));
+}
+
+static ssize_t snd_pcm_read(struct file *file, char __user *buf, size_t count, loff_t *pos)
+{
+    (void)pos;
+    return audio_device_read(sched_current_task(), file, buf, snd_io_count(count));
+}
+
+static ssize_t snd_pcm_write(struct file *file, const char __user *buf, size_t count, loff_t *pos)
+{
+    (void)pos;
+    return audio_device_write(sched_current_task(), file, buf, snd_io_count(count));
+}
+
+const struct file_operations snd_pcm_f_ops = {
+    .owner = THIS_MODULE,
+    .open = snd_pcm_open,
+    .release = snd_pcm_release,
+    .unlocked_ioctl = snd_pcm_ioctl,
+    .poll = snd_pcm_poll,
+    .read = snd_pcm_read,
+    .write = snd_pcm_write,
+    .mmap = audio_mmap,
+};
+
+static int snd_timer_release(struct inode *inode, struct file *file)
+{
+    (void)inode;
+    return audio_timer_close(file);
+}
+
+static long snd_timer_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+{
+    return audio_timer_ioctl(sched_current_task(), file, cmd, arg);
+}
+
+static __poll_t snd_timer_poll(struct file *file, poll_table *wait)
+{
+    return audio_timer_poll(file, poll_requested_events(wait));
+}
+
+static ssize_t snd_timer_read(struct file *file, char __user *buf, size_t count, loff_t *pos)
+{
+    (void)pos;
+    return audio_timer_read(sched_current_task(), file, buf, snd_io_count(count));
+}
+
+const struct file_operations snd_timer_f_ops = {
+    .owner = THIS_MODULE,
+    .open = snd_timer_open,
+    .release = snd_timer_release,
+    .unlocked_ioctl = snd_timer_ioctl,
+    .poll = snd_timer_poll,
+    .read = snd_timer_read,
+};
+
+static int snd_pcm_oss_release(struct inode *inode, struct file *file)
+{
+    (void)inode;
+    return audio_oss_close(file);
+}
+
+static long snd_pcm_oss_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+{
+    return audio_oss_ioctl(sched_current_task(), file, cmd, arg);
+}
+
+static __poll_t snd_pcm_oss_poll(struct file *file, poll_table *wait)
+{
+    return audio_oss_poll(file, poll_requested_events(wait));
+}
+
+static ssize_t snd_pcm_oss_read(struct file *file, char __user *buf, size_t count, loff_t *pos)
+{
+    (void)pos;
+    return audio_oss_read(sched_current_task(), file, buf, snd_io_count(count));
+}
+
+static ssize_t snd_pcm_oss_write(struct file *file, const char __user *buf, size_t count, loff_t *pos)
+{
+    (void)pos;
+    return audio_oss_write(sched_current_task(), file, buf, snd_io_count(count));
+}
+
+const struct file_operations snd_pcm_oss_f_ops = {
+    .owner = THIS_MODULE,
+    .open = snd_oss_open,
+    .release = snd_pcm_oss_release,
+    .unlocked_ioctl = snd_pcm_oss_ioctl,
+    .poll = snd_pcm_oss_poll,
+    .read = snd_pcm_oss_read,
+    .write = snd_pcm_oss_write,
+};

@@ -1,6 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # Objects are owned by this directory; child modules own their own lists.
-obj-y := device/ dma/ exec/ init/ ipc/ kthread/ params/ random/ sched/ signal/ sync/ syscall/ time/ workqueue/
+obj-y := notifier.o reboot.o device/ dma/ exec/ futex/ init/ ipc/ irq/ kthread/ locking/ params/ printk/ random/ rcu/ sched/ signal/ sync/ syscall/ time/ workqueue/
+obj-y += async.o ksysfs.o resource.o irq_work.o softirq.o
+obj-y += utsname.o nsproxy.o user_namespace.o
+obj-$(CONFIG_PROC_SYSCTL) += utsname_sysctl.o
+obj-$(CONFIG_SYSCTL) += sysctl.o
 obj-$(CONFIG_MODULES) += module/
 obj-$(CONFIG_SECCOMP_FILTER) += seccomp/
 obj-$(CONFIG_SECURITY_LANDLOCK) += landlock/

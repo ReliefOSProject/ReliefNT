@@ -1,35 +1,36 @@
+#include <linux/irqflags.h>
+#include <linux/kernel.h>
+#include <linux/export.h>
+#include <linux/vt_kern.h>
 #include <reliefnt/moduleparam.h>
 /*
  * ReliefNT kernel bootstrap: coordinates early platform initialization.
  * Starts memory, interrupts, drivers, storage and scheduling.
  */
 #include <reliefnt/arch.h>
-#include <reliefnt/apic.h>
+#include <asm/apic.h>
 #include <reliefnt/console.h>
-#include <reliefnt/serial.h>
-#include <reliefnt/driver_manager.h>
-#include <reliefnt/graphics_service.h>
+#include <linux/console.h>
+#include <linux/workqueue.h>
+#include <linux/async.h>
 #include <reliefnt/efi_fs.h>
 #include <reliefnt/framebuffer.h>
-#include <reliefnt/input.h>
 #include <reliefnt/inventory.h>
 #include <reliefnt/kernel.h>
-#include <reliefnt/lock.h>
 #include <reliefnt/mm.h>
 #include <reliefnt/memory_topology.h>
 #include <reliefnt/heap.h>
 #include <reliefnt/multiboot2.h>
 #include <reliefnt/module.h>
+#include "init.h"
 #include "../../fs/initramfs/boot.h"
 #include <reliefnt/panic.h>
 #include <reliefnt/net.h>
 #include <reliefnt/platform.h>
-#include <reliefnt/power.h>
+#include <asm/acpi.h>
 #include <reliefnt/paging.h>
 #include <reliefnt/pat.h>
-#include <reliefnt/pty.h>
 #include <reliefnt/random.h>
-#include <reliefnt/power_supply.h>
 #include <reliefnt/page_cache.h>
 #include <reliefnt/object.h>
 #include <reliefnt/sched.h>
@@ -37,12 +38,14 @@
 #include <reliefnt/storage.h>
 #include <reliefnt/syscall.h>
 #include <reliefnt/time.h>
-#include <reliefnt/usb.h>
 #include <reliefnt/userland.h>
 #include <reliefnt/vdso.h>
 #include <reliefnt/version.h>
 
 #include "../../arch/x86_64/idt.h"
+
+enum system_states system_state = SYSTEM_BOOTING;
+EXPORT_SYMBOL(system_state);
 
 static uint8_t kernel_ring0_stack[65536] __attribute__((aligned(16)));
 /** @brief Entry stub marker set only after the i386 root has been installed. */
@@ -117,19 +120,10 @@ static int cmdline_has(const struct boot_info *boot, const char *needle)
  */
 static void boot_log_wait_for_enter(void)
 {
-    struct input_raw_event event;
-    while (input_pop(&event)) {
-    }
+    unsigned int previous = vt_enter_sequence();
     console_info("[boot] Boot log paused. Press Enter to continue.\n");
-    for (;;) {
-        while (input_pop(&event)) {
-            if (event.type == INPUT_EVENT_KEYBOARD && event.pressed &&
-                event.keycode == 28u) {
-                return;
-            }
-        }
+    while (vt_enter_sequence() == previous)
         __asm__ volatile("sti; hlt; cli" ::: "memory");
-    }
 }
 
 /**
@@ -180,19 +174,32 @@ static int boot_capture_efi_acpi(struct boot_info *boot)
     boot->efi_mmap_addr = (uintptr_t)efi_mmap_buffer;
     boot->efi_mmap_entry_size = (uint32_t)stride;
     boot->efi_mmap_entry_count = count;
-    power_acpi_capture_efi_rsdp(boot);
+    efi_acpi_get_rsdp_addr(boot);
     platform_identity_init(boot);
     return 0;
 }
+
+static const struct boot_info *initramfs_boot_info __initdata;
+
+/** @brief Unpack the initial root after filesystem registration and before devices. */
+static int __init populate_rootfs(void)
+{
+    int rc = storage_initramfs_boot(initramfs_boot_info);
+    if (rc < 0) {
+        console_fatal("[boot] initial archive failed ret=%d; boot stopped\n", rc);
+        kernel_idle_loop();
+    }
+    return 0;
+}
+rootfs_initcall(populate_rootfs);
 
 /**
  * @brief Full boot sequence: parse Multiboot2/EFI info, then initialize every kernel subsystem in order and enter userland.
  * @param magic Multiboot2 bootloader handoff magic.
  * @param multiboot_info Physical address of the bootloader-owned information block.
- * Builds the shared root namespace before driver/network/debug configuration
- * consumes filesystem paths. No user task or secondary CPU is running yet.
+ * Runs device initcalls before selecting the physical root and starting networking. No user task or secondary CPU is running yet.
  */
-static void kernel_start(uint32_t magic, uintptr_t multiboot_info)
+static void __init kernel_start(uint32_t magic, uintptr_t multiboot_info)
 {
     bool boot_log_pause;
 
@@ -251,8 +258,8 @@ static void kernel_start(uint32_t magic, uintptr_t multiboot_info)
  * @brief Parse ACPI before the physical allocator can reclaim ACPI memory.
  */
     console_debug("[boot] discovering ACPI power controls and SMBIOS identity\n");
-    power_init(&boot);
-    if (power_acpi_capture_resources() < 0)
+    acpi_boot_table_init(&boot);
+    if (acpi_table_init() < 0)
         panic("Unable to preserve ACPI boot resources");
     if (!platform_captured) platform_identity_init(&boot);
     const struct platform_dmi_info *dmi = platform_dmi();
@@ -264,7 +271,6 @@ static void kernel_start(uint32_t magic, uintptr_t multiboot_info)
     console_debug("[boot] discovering interrupt controllers and CPU topology limit=%u\n", SMP_MAX_CPUS);
     arch_init();
     apic_init();
-    ioapic_init();
     smp_init();
     const struct cpu_inventory *cpu_info = cpu_inventory_get(smp_current_cpu());
     if (cpu_info) {
@@ -316,19 +322,19 @@ static void kernel_start(uint32_t magic, uintptr_t multiboot_info)
                  (unsigned long long)mm_total_memory_kib(),
                  (unsigned long long)mm_free_memory_kib());
     kernel_heap_init();
+    workqueue_init_early();
+    async_init();
     page_cache_init();
     kernel_objects_init();
     time_init();
     arch_sched_clock_init_cpu(smp_current_cpu(), vdso_prepare_boot_clock());
     kernel_random_init();
-    input_init();
     vga_console_configure(boot.cmdline, !boot.efi_system_table);
-    pty_init();
     console_enable_framebuffer();
     console_enable_vga_fallback();
     console_info("[boot] kernel_console=%s serial=%s\n",
                  console_vga_text_mode ? "VGA-text" : framebuffer_get()->available ? "framebuffer" : "VGA",
-                 serial_com1_available() ? "COM1" : "unavailable");
+                 console_list.first ? "earlycon" : "unavailable");
     sched_init();
     sched_create_idle_task();
     syscall_init();
@@ -341,29 +347,16 @@ static void kernel_start(uint32_t magic, uintptr_t multiboot_info)
     idt_init();
     console_debug("[boot] GDT/TSS/IDT installed\n");
     irq_init();
-    driver_manager_init();
     {
         int parameter_ret=module_parameters_boot(boot.cmdline);
         if(parameter_ret<0)console_error("[boot] builtin parameter error ret=%d\n",parameter_ret);
     }
+    initramfs_boot_info = &boot;
+    system_state = SYSTEM_SCHEDULING;
+    do_initcalls();
+    initramfs_boot_info = NULL;
     {
-        uint64_t block_flags;
-        kernel_execution_lock_irqsave(&block_flags);
-        int block_ret=module_run_block_initcalls();
-        kernel_execution_unlock_irqrestore(block_flags);
-        if(block_ret<0)console_error("[boot] block discovery failed ret=%d\n",block_ret);
-    }
-    {
-        int filesystem_ret=module_run_fs_initcalls();
-        if(filesystem_ret<0)
-            console_error("[boot] filesystem registration failed ret=%d\n",filesystem_ret);
-    }
-    {
-        int memory_root = storage_initramfs_boot(&boot);
-        if(memory_root<0) {
-            console_fatal("[boot] initial archive failed ret=%d; boot stopped\n",memory_root);
-            kernel_idle_loop();
-        }
+        bool memory_root = storage_initramfs_active();
         console_info("[boot] selecting root source=%s modules=%u\n",
                      memory_root ? "initramfs" : "physical disk",
                      boot.module_count);
@@ -379,25 +372,18 @@ static void kernel_start(uint32_t magic, uintptr_t multiboot_info)
             kernel_idle_loop();
         }
     }
-    console_debug("[boot] loading built-in mouse, serial, network and audio drivers\n");
-    driver_manager_load_builtin();
-    console_debug("[boot] input providers initialized; initializing IPv4 networking\n");
     net_init();
     if (boot_log_pause) boot_log_wait_for_enter();
-    if (pty_vt_init() < 0) {
-        console_fatal("[reliefnt] unable to initialize six virtual terminals\n");
-        kernel_idle_loop();
-    }
     console_debug("[boot] virtual terminals tty1-tty6 ready; preparing PID 1\n");
     userland_init(&boot);
-    power_supply_start();
     kernel_random_start_worker();
     /* The PM clock and task table are ready, with no shared locks held.
      * Give the BSP the same local preemption checks as the APs while the PIT
      * remains the sole source of the public 100 Hz tick clock. */
-    uint64_t preempt_flags = kernel_irq_save();
+    unsigned long preempt_flags;
+    local_irq_save(preempt_flags);
     apic_timer_init(0x40u, APIC_SCHED_TICK_HZ, APIC_SCHED_FALLBACK_COUNT);
-    kernel_irq_restore(preempt_flags);
+    local_irq_restore(preempt_flags);
     /* All initial task objects are now present. APs may enter the shared
      * scheduler without racing the bootstrap task construction above. */
     console_info("[boot] starting secondary CPUs discovered=%u\n", smp_cpu_count());
@@ -412,9 +398,10 @@ static void kernel_start(uint32_t magic, uintptr_t multiboot_info)
                  online_cpus, smp_cpu_count(),
                  (unsigned long long)mm_free_memory_kib());
 
+    system_state = SYSTEM_RUNNING;
     console_boot_complete();
     console_vt_activate(1, false);
-    serial_tx_start();
+    printk_late_init();
     userland_enter_first();
     kernel_idle_loop();
 }
@@ -422,7 +409,7 @@ static void kernel_start(uint32_t magic, uintptr_t multiboot_info)
 /**
  * @brief Multiboot2 entry point called by the arch entry stub; starts the kernel.
  */
-void kernel_main(uint32_t magic, uintptr_t multiboot_info)
+void __init kernel_main(uint32_t magic, uintptr_t multiboot_info)
 {
     kernel_start(magic, multiboot_info);
 }

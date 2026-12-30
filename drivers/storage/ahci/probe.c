@@ -87,7 +87,9 @@ static void ahci_controller_release(void *context)
         storage_disk_del(&disk->registration);
         kernel_free(disk);
     }
-    pci_unmap_mmio(controller->abar,controller->bytes);kernel_free(controller);
+    pci_iounmap(controller->pdev, controller->abar);
+    pci_release_region(controller->pdev, 5);
+    kernel_free(controller);
 }
 
 /** @brief Decode one fixed-width big-endian SCSI capacity response word.
@@ -108,7 +110,7 @@ static int ahci_probe_disk(struct ahci_controller *controller,unsigned port)
 {
     struct ahci_hba_port *p=&controller->abar->ports[port];
     bool optical;
-    int rc=ahci_probe_port(p,controller->abar->cap&(1u<<31) ? UINT64_MAX : UINT32_MAX,&optical);
+    int rc = ahci_probe_port(p, &controller->pdev->dev, &optical);
     if(rc)return rc;
     controller->ports[port]=ahci_dma_find(p);
     struct block_device_info info={.block_size=optical ? 2048u : 512u,.max_blocks=optical ? 32u : AHCI_MAX_SECTORS,
@@ -134,7 +136,6 @@ static int ahci_probe_disk(struct ahci_controller *controller,unsigned port)
         for(unsigned i=0;i<20;++i){info.model[2*i]=identify[27+i]>>8;info.model[2*i+1]=identify[27+i];}
         for(unsigned i=40;i && info.model[i-1]==' ';--i)info.model[i-1]=0;
     }
-    info.device=block_device_allocate_number(optical);if(!info.device)return -ENOSPC;
     struct ahci_disk *disk=kernel_malloc(sizeof(*disk));if(!disk)return -ENOMEM;
     *disk = (struct ahci_disk){.next=controller->disks, .port=p, .registration.info=info};
     controller->disks = disk;
@@ -154,32 +155,44 @@ static int ahci_probe_disk(struct ahci_controller *controller,unsigned port)
  */
 static int ahci_probe_controller(struct pci_dev *pdev)
 {
-    struct pci_device identity = pci_native_identity(pdev);
-    const struct pci_device *device = &identity;
     uint16_t command;
     if (pci_read_config_word(pdev, PCI_COMMAND, &command) ||
         pci_write_config_word(pdev, PCI_COMMAND, (command | PCI_COMMAND_MEMORY) & ~PCI_COMMAND_MASTER))
         return -EIO;
-    uint64_t bytes;
-    struct ahci_hba_mem *abar=pci_map_device_bar_prefix(device,5,sizeof(*abar),&bytes);
-    if(!abar)return bytes ? -ENOMEM : -EOPNOTSUPP;
+    if (!(pci_resource_flags(pdev, 5) & IORESOURCE_MEM)) return -EOPNOTSUPP;
+    uint64_t bytes = pci_resource_len(pdev, 5);
+    if (bytes > sizeof(struct ahci_hba_mem)) bytes = sizeof(struct ahci_hba_mem);
+    int rc = pci_request_region(pdev, 5, "ahci");
+    if (rc) return rc;
+    struct ahci_hba_mem *abar = pci_iomap(pdev, 5, bytes);
+    if (!abar) {
+        pci_release_region(pdev, 5);
+        return -ENOMEM;
+    }
     const size_t port_base=offsetof(struct ahci_hba_mem,ports);
     if(bytes<port_base) {
-        pci_unmap_mmio(abar,bytes);
+        pci_iounmap(pdev, abar); pci_release_region(pdev, 5);
         return -EOPNOTSUPP;
     }
-    uint32_t implemented=abar->pi;
+    u64 mask = (readl(&abar->cap) & (1u << 31)) ? DMA_BIT_MASK(64) : DMA_BIT_MASK(32);
+    rc = dma_set_mask_and_coherent(&pdev->dev, mask);
+    if (rc) {
+        pci_iounmap(pdev, abar);
+        pci_release_region(pdev, 5);
+        return rc;
+    }
+    uint32_t implemented = readl(&abar->pi);
     unsigned ports=32;while(ports && !(implemented&(1u<<(ports-1))))--ports;
     if(bytes<port_base+ports*sizeof(abar->ports[0])) {
-        pci_unmap_mmio(abar,bytes);
+        pci_iounmap(pdev, abar); pci_release_region(pdev, 5);
         return -EOPNOTSUPP;
     }
     struct ahci_controller *controller=kernel_malloc(sizeof(*controller));
-    if(!controller){pci_unmap_mmio(abar,bytes);return -ENOMEM;}
+    if(!controller){pci_iounmap(pdev, abar); pci_release_region(pdev, 5);return -ENOMEM;}
     *controller=(struct ahci_controller){.pdev=pdev,.abar=abar,.bytes=bytes,.implemented=implemented,
-        .bus=device->bus,.slot=device->slot,.function=device->function};
-    int rc=module_add_resource(THIS_MODULE,ahci_controller_stop,ahci_controller_release,controller);
-    if(rc){pci_unmap_mmio(abar,bytes);kernel_free(controller);return rc;}
+        .bus=pdev->bus->number,.slot=PCI_SLOT(pdev->devfn),.function=PCI_FUNC(pdev->devfn)};
+    rc=module_add_resource(THIS_MODULE,ahci_controller_stop,ahci_controller_release,controller);
+    if(rc){pci_iounmap(pdev, abar); pci_release_region(pdev, 5);kernel_free(controller);return rc;}
     abar->ghc=(abar->ghc|AHCI_GHC_AE)&~2u;
     for(unsigned p=0;p<32;++p)if(implemented&(1u<<p))abar->ports[p].ie=0;
     rc=ahci_controller_stop(controller);
@@ -197,7 +210,7 @@ static int ahci_probe_controller(struct pci_dev *pdev)
         if(det!=AHCI_PORT_DET_PRESENT && det!=AHCI_PORT_DET_NO_LINK)continue;
         int result=ahci_probe_disk(controller,p);
         if(result)console_warn("[ahci] unavailable pci=%u:%u.%u port=%u status=%d ssts=0x%x sig=0x%x tfd=0x%x\n",
-            device->bus,device->slot,device->function,p,result,port->ssts,port->sig,port->tfd);
+            pdev->bus->number,PCI_SLOT(pdev->devfn),PCI_FUNC(pdev->devfn),p,result,port->ssts,port->sig,port->tfd);
     }
     ahci_interrupt_start(controller);
     console_info("[ahci] controller pci=%u:%u.%u irq=%s\n",controller->bus,
@@ -263,7 +276,7 @@ static void ahci_exit(void)
     pci_unregister_driver(&ahci_driver);
 }
 
-block_initcall(ahci_init);
+module_init(ahci_init);
 module_exit(ahci_exit);
 MODULE_LICENSE("Apache-2.0");
 MODULE_DESCRIPTION("ReliefNT AHCI ATA and ATAPI block transport");

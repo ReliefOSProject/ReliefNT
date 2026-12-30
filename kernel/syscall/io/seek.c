@@ -1,6 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include "../internal.h"
-#include <reliefnt/kmsg.h>
 
 /** @brief Seek one admitted ordinary inode using its shared OFD position.
  * @param task Execution-owned caller retaining the admitted OFD until cleanup.
@@ -16,25 +15,14 @@
  * callback and released by common syscall cleanup; metadata wait cancellation
  * drains I/O before releasing the provider. No graph/module lock spans I/O.
  */
-int64_t syscall_seek_object(struct task *task,int32_t fd,int64_t offset,uint32_t whence)
+int64_t syscall_seek_object(struct task_struct *task,int32_t fd,int64_t offset,uint32_t whence)
 {
     struct task_file *file=task_file_for_io(task,fd);
     if(!task || !file || (file->flags&TASK_FILE_FLAG_PATH) || task->syscall_file!=file ||
        task->syscall_file_number!=LINUX_SYS_LSEEK)return -RELIEFOS_EBADF;
-    if(task_device_is(file,STORAGE_DEV_KIND_KMSG)) {
-        if(whence>4)return -LINUX_EINVAL;
-        if(offset)return -LINUX_ESPIPE;
-        switch(whence) {
-        case RELIEFOS_SEEK_SET: file->aux=kmsg_first_sequence();return 0;
-        case RELIEFOS_SEEK_END: file->aux=kmsg_next_sequence();return 0;
-        case 3: file->aux=0;return 0; /* SEEK_DATA: no SYSLOG_ACTION_CLEAR has occurred. */
-        default: return -LINUX_EINVAL;
-        }
-    }
     bool directory=file->node.type==RELIEFOS_FS_TYPE_DIR;
     if(!directory && file->node.type!=RELIEFOS_FS_TYPE_FILE)return -LINUX_ESPIPE;
     if(whence>4 || (directory && whence>RELIEFOS_SEEK_CUR))return -RELIEFOS_EINVAL;
-    if(file->node.flags&STORAGE_NODE_FLAG_NSFS)return -LINUX_ESPIPE;
     if(file->io_owner && file->io_owner!=task->pid)return -RELIEFOS_EAGAIN;
     file->io_owner=task->pid;
     if (directory) {

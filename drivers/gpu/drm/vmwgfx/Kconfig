@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: Apache-2.0
+config DRM_VMWGFX
+    tristate "VMware SVGA II DRM/KMS (experimental)"
+    depends on DRM
+    default y
+    help
+      Support the VMware SVGA II PCI graphics adapter.
+      To build this driver as vmwgfx.ko, choose M here.

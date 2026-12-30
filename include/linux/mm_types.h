@@ -3,6 +3,15 @@
 #define RELIEFNT_LINUX_MM_TYPES_H
 #include <linux/types.h>
 #include <linux/refcount.h>
+typedef u64 pgd_t;
+
+/** @brief Process address space. The architecture owns the page-table root. */
+struct mm_struct {
+    pgd_t *pgd;
+    u64 cr3;
+    u64 user_page_count;
+};
+
 typedef unsigned int vm_fault_t;
 typedef unsigned long pgoff_t;
 typedef unsigned long pgprot_t;
@@ -38,6 +47,7 @@ struct page {
     void *virtual;
     struct page *head;
     phys_addr_t phys;
+    unsigned long flags;
     refcount_t _refcount;
     unsigned int order;
     void (*release)(struct page *head);

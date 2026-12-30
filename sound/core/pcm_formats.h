@@ -2,7 +2,7 @@
 #ifndef RELIEFNT_PCM_FORMATS_H
 #define RELIEFNT_PCM_FORMATS_H
 #include <sound/pcm.h>
-#include <reliefnt/audio.h>
+#include "audio.h"
 
 struct audio_alsa_format {
     uint64_t capability;

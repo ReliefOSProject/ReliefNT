@@ -1,5 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
+#include <linux/spinlock.h>
 #include "storage_nvme.h"
+#include <asm/barrier.h>
 #include <linux/pci.h>
 #include <reliefnt/storage_wait.h>
 
@@ -15,7 +17,7 @@ static unsigned drain(struct nvme_controller *c)
         volatile struct nvme_completion *entry=&c->io_cq[c->io_cq_head];
         uint16_t status=entry->status;
         if((status&1u)!=c->cq_phase_io)break;
-        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        dma_rmb();
         bool matches=c->completion_active && !c->completion_done &&
             entry->sq_id==1 && entry->command_id==c->completion_cid;
         if(!matches)c->queue_fault=true;
@@ -26,7 +28,7 @@ static unsigned drain(struct nvme_controller *c)
         ++count;
     }
     if(count) {
-        __atomic_thread_fence(__ATOMIC_RELEASE);
+        dma_wmb();
         *(volatile uint32_t *)(c->mmio+0x1000u+3u*c->doorbell_stride)=c->io_cq_head;
     }
     return count;
@@ -40,9 +42,9 @@ static irqreturn_t interrupt(int irq, void *context)
 {
     (void)irq;
     struct nvme_controller *c=context;
-    uint64_t flags;kernel_spin_lock_irqsave(&c->completion_lock,&flags);
+    uint64_t flags;raw_spin_lock_irqsave(&c->completion_lock, flags);
     unsigned completed=drain(c);
-    kernel_spin_unlock_irqrestore(&c->completion_lock,flags);
+    raw_spin_unlock_irqrestore(&c->completion_lock,flags);
     if(completed)storage_completion_notify();
     return completed ? IRQ_HANDLED : IRQ_NONE;
 }
@@ -54,7 +56,7 @@ static irqreturn_t interrupt(int irq, void *context)
 int nvme_queue_issue(struct nvme_controller *c,struct nvme_command *command)
 {
     if(!c || !command || !c->ready || !c->queue_depth || !c->io_sq)return -22;
-    uint64_t flags;kernel_spin_lock_irqsave(&c->completion_lock,&flags);
+    uint64_t flags;raw_spin_lock_irqsave(&c->completion_lock, flags);
     int rc=0;
     if(!c->queues_live || c->queue_fault)rc=-5;
     else if(c->completion_active)rc=-16;
@@ -65,10 +67,10 @@ int nvme_queue_issue(struct nvme_controller *c,struct nvme_command *command)
         command->cdw0=(command->cdw0&0xffu)|((uint32_t)cid<<16);
         c->io_sq[c->io_sq_tail]=*command;
         c->io_sq_tail=(c->io_sq_tail+1u)%c->queue_depth;
-        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        mb();
         *(volatile uint32_t *)(c->mmio+0x1000u+2u*c->doorbell_stride)=c->io_sq_tail;
     }
-    kernel_spin_unlock_irqrestore(&c->completion_lock,flags);
+    raw_spin_unlock_irqrestore(&c->completion_lock,flags);
     return rc;
 }
 
@@ -78,7 +80,7 @@ int nvme_queue_issue(struct nvme_controller *c,struct nvme_command *command)
  */
 int nvme_queue_poll(struct nvme_controller *c)
 {
-    uint64_t flags;kernel_spin_lock_irqsave(&c->completion_lock,&flags);
+    uint64_t flags;raw_spin_lock_irqsave(&c->completion_lock, flags);
     unsigned completed=drain(c);
     int rc=-11;
     if(!c->queues_live || c->queue_fault)rc=-5;
@@ -86,7 +88,7 @@ int nvme_queue_poll(struct nvme_controller *c)
     else if(c->completion_done) {
         rc=c->completion_result;c->completion_active=false;
     } else if(*(volatile uint32_t *)(c->mmio+0x1cu)&2u)rc=-5;
-    kernel_spin_unlock_irqrestore(&c->completion_lock,flags);
+    raw_spin_unlock_irqrestore(&c->completion_lock,flags);
     if(completed)storage_completion_notify();
     return rc;
 }

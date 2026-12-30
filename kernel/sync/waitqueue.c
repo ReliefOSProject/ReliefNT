@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 */
+#include <reliefnt/lock.h>
 #include <linux/wait.h>
 #include <linux/export.h>
 #include <linux/jiffies.h>
@@ -77,7 +78,7 @@ EXPORT_SYMBOL(remove_wait_queue);
 static long prepare(wait_queue_head_t *head, wait_queue_entry_t *entry,
                     unsigned int state, bool check_signal)
 {
-    struct task *task = sched_current_task();
+    struct task_struct *task = sched_current_task();
     bool interrupted = check_signal && signal_pending_state(state, task);
     unsigned long irq;
     spin_lock_irqsave(&head->lock, irq);

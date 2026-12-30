@@ -23,7 +23,7 @@ static void proc_timer_duration(struct text_stream *s, struct linux_timespec val
 int proc_fd_details(struct task_file *file, struct text_stream *s)
 {
     if (file->kind == TASK_FILE_KIND_PIDFD) {
-        const struct task *target = sched_task_identity_task((void *)(uintptr_t)file->aux);
+        const struct task_struct *target = sched_task_identity_task((void *)(uintptr_t)file->aux);
         long pid = target && !(target->pid != sched_task_tgid(target) &&
             target->state == TASK_EXITED && (target->flags & TASK_FLAG_RESOURCES_RELEASED))
             ? (long)target->pid : -1;
@@ -56,22 +56,20 @@ int proc_fd_details(struct task_file *file, struct text_stream *s)
     }
     if ((file->flags & TASK_FILE_FLAG_EPOLL) && file->aux) {
         const struct task_epoll *epoll = (const void *)(uintptr_t)file->aux;
-        for (uint32_t i = 0; i < epoll->entries; ++i) {
+        for (uint32_t i = 0; i < epoll->capacity; ++i) {
             const struct task_epoll_entry *item = &epoll->item[i];
             if (!item->active || !item->watch)
                 continue;
             const struct task_file *target = item->watch->file;
-            const struct vfs_path *path = target             ? &target->path_ref
-                                          : item->watch->pty ? &item->watch->pty->path_ref
-                                                             : NULL;
+            const struct path *path = target ? &target->filp.f_path : NULL;
             uint64_t ino = target ? target->socket_ino : 0, device = 0;
-            if (path && path->mount) {
-                struct linux_stat_abi st;
+            if (path && path->mnt) {
+                struct kstat st;
                 int rc = vfs_path_stat(path, &st);
                 if (rc)
                     return rc;
-                ino = st.st_ino;
-                device = st.st_dev;
+                ino = st.ino;
+                device = st.dev;
             }
             text_string(s, "tfd: ");
             text_signed(s, item->fd);

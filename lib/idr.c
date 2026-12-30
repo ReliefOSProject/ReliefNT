@@ -103,3 +103,34 @@ void idr_destroy(struct idr *idr)
     idr_init_base(idr, idr->idr_base);
 }
 EXPORT_SYMBOL(idr_destroy);
+
+/** @brief Reserve the first free nonnegative integer in the inclusive range. */
+int ida_alloc_range(struct ida *ida, unsigned int min, unsigned int max, gfp_t gfp)
+{
+    unsigned long flags;
+    if (min > INT32_MAX || min > max) return -ENOSPC;
+    spin_lock_irqsave(&ida->lock, flags);
+    int id = idr_alloc(&ida->ids, NULL, min, max >= INT32_MAX ? 0 : (int)max + 1,
+                       gfp & ~__GFP_DIRECT_RECLAIM);
+    spin_unlock_irqrestore(&ida->lock, flags);
+    return id;
+}
+EXPORT_SYMBOL(ida_alloc_range);
+
+void ida_free(struct ida *ida, unsigned int id)
+{
+    unsigned long flags;
+    spin_lock_irqsave(&ida->lock, flags);
+    idr_remove(&ida->ids, id);
+    spin_unlock_irqrestore(&ida->lock, flags);
+}
+EXPORT_SYMBOL(ida_free);
+
+void ida_destroy(struct ida *ida)
+{
+    unsigned long flags;
+    spin_lock_irqsave(&ida->lock, flags);
+    idr_destroy(&ida->ids);
+    spin_unlock_irqrestore(&ida->lock, flags);
+}
+EXPORT_SYMBOL(ida_destroy);

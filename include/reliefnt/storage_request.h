@@ -32,10 +32,8 @@ static inline int storage_request_extent(struct request *rq, struct storage_exte
     return 0;
 }
 
-/* Native continuations need the precise errno after blk_status_t conversion. */
 static inline blk_status_t storage_end_request(struct request *rq, int result)
 {
-    rq->bio->native_errno = result;
     blk_mq_end_request(rq, errno_to_blk_status(result));
     return BLK_STS_OK;
 }

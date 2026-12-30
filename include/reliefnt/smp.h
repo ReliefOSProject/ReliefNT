@@ -10,6 +10,7 @@
 #define SMP_MAX_CPUS 64u
 #define SMP_MEMBARRIER_VECTOR 0x41u
 #define SMP_RESCHEDULE_VECTOR 0x42u
+#define IRQ_WORK_VECTOR 0xf6u
 
 struct smp_cpu_info {
     uint32_t apic_id;
@@ -38,6 +39,7 @@ const struct smp_cpu_info *smp_cpu_info(uint32_t cpu_index);
  * ignored; the periodic timer remains a backstop for delivery failures.
  */
 void smp_send_reschedule(uint32_t cpu_index);
+void arch_irq_work_raise_on(uint32_t cpu);
 
 /** @brief Acknowledge a pending local CPU barrier without taking locks.
  * @return None. IPI/task/spin context, including masked IRQs. Published mode is

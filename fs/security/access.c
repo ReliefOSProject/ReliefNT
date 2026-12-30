@@ -1,3 +1,4 @@
+#include <reliefnt/devfs.h>
 #include <reliefnt/export.h>
 #include <reliefnt/permissions.h>
 #include <reliefnt/storage.h>
@@ -5,8 +6,9 @@
 #include <reliefnt/syscall_internal.h>
 #include <reliefnt/heap.h>
 #include <reliefnt/posix_acl.h>
-#include <reliefnt/pty.h>
 #include <linux/mount.h>
+#include <linux/kdev_t.h>
+#include <drm/drm_ioctl.h>
 #include <linux/cred.h>
 
 /** @brief Find a GID in the sorted immutable supplementary group list.
@@ -93,7 +95,7 @@ EXPORT_SYMBOL(set_groups);
  * @par Context
  * Execution-owned credential snapshot; no reference, allocation, user access or capability override.
  */
-bool task_in_group(const struct task *task, uint32_t gid, bool real_ids)
+bool task_in_group(const struct task_struct *task, uint32_t gid, bool real_ids)
 {
     if (!task) return !gid;
     uint32_t primary = real_ids ? task->gid : task->fsgid;
@@ -114,7 +116,7 @@ void task_groups_put(struct group_info *groups)
 /** @brief Clear the task's supplementary group list and drop its reference.
  * @param task Borrowed task whose credentials the caller owns.
  */
-void task_groups_release(struct task *task)
+void task_groups_release(struct task_struct *task)
 {
     struct group_info *groups = task->groups;
     task->groups = NULL;
@@ -122,13 +124,13 @@ void task_groups_release(struct task *task)
 }
 
 /** @copydoc task_groups_set */
-int task_groups_set(struct task *task, const uint32_t *ids, uint32_t count)
+int task_groups_set(struct task_struct *task, const uint32_t *ids, uint32_t count)
 {
     return task_groups_set_mapped(task, NULL, ids, count);
 }
 
 /** @copydoc task_groups_set_mapped */
-int task_groups_set_mapped(struct task *task, const struct user_namespace *ns,
+int task_groups_set_mapped(struct task_struct *task, const struct user_namespace *ns,
                            const uint32_t *ids, uint32_t count)
 {
     if (!task || count > 65536u) return -RELIEFOS_EINVAL;
@@ -170,10 +172,11 @@ static int device_metadata(const struct storage_node *node,
     }
     if (!write) {
         uint32_t mode = node->type == RELIEFOS_FS_TYPE_DIR ? 0755 : 0666;
-        if ((node->flags & STORAGE_NODE_FLAG_DEV_BLOCK) ||
-            node->first_cluster == STORAGE_DEV_KIND_KMSG) mode = 0600;
+        if ((node->flags & STORAGE_NODE_FLAG_DEV_BLOCK) || node->first_cluster == STORAGE_DEV_KIND_CHARDEV)
+            mode = devtmpfs_node_mode(node);
         uint32_t gid = 0;
-        if (storage_drm_minor(node->first_cluster) >= 0) {
+        if (node->first_cluster == STORAGE_DEV_KIND_CHARDEV &&
+            MAJOR(new_decode_dev(node->volume_id)) == DRM_MAJOR) {
             mode = 0660;
             gid = 44; /* Linux video group. */
         }
@@ -192,12 +195,11 @@ int fs_virtual_permissions(const char *intrinsic,const struct storage_node *node
                               struct reliefos_permissions *value,bool write)
 {
     if(!intrinsic || !node || !value)return -RELIEFOS_EINVAL;
-    if(node->flags&STORAGE_NODE_FLAG_PTY)return pty_inode_permissions(node,value,write);
     if(node->flags&STORAGE_NODE_FLAG_DEV_LINK) {
         if(write)return -RELIEFOS_EROFS;
         *value=(struct reliefos_permissions){0777,0,0};return 0;
     }
-    if(node->flags&(STORAGE_NODE_FLAG_DEV_NODE|STORAGE_NODE_FLAG_DEV_DIR|STORAGE_NODE_FLAG_DEV_FB0))
+    if(node->flags&(STORAGE_NODE_FLAG_DEV_NODE|STORAGE_NODE_FLAG_DEV_DIR))
         return device_metadata(node,value,write);
     if(!(node->flags&(STORAGE_NODE_FLAG_PROC|STORAGE_NODE_FLAG_SYSFS)))return -RELIEFOS_EOPNOTSUPP;
     if(write)return -RELIEFOS_EROFS;
@@ -212,7 +214,7 @@ int fs_virtual_permissions(const char *intrinsic,const struct storage_node *node
 }
 
 /** @copydoc fs_access_credentials */
-struct fs_access_cred fs_access_credentials(const struct task *task,bool real_ids)
+struct fs_access_cred fs_access_credentials(const struct task_struct *task,bool real_ids)
 {
     if(!task)return (struct fs_access_cred){.caps=UINT64_MAX};
     return (struct fs_access_cred){.uid=real_ids ? task->uid : task->fsuid,
@@ -274,7 +276,7 @@ static int fs_acl_permission(const struct posix_acl_xattr *acl,uint32_t length,
 /** @brief Read and check the native access ACL when it can affect DAC.
  * @return Zero or negative errno. ENODATA means to use ordinary mode bits.
  */
-static int fs_check_access_acl(const struct vfs_path *path,const struct fs_access_cred *cred,
+static int fs_check_access_acl(const struct path *path,const struct fs_access_cred *cred,
                               const struct reliefos_permissions *value,uint32_t access)
 {
     uint32_t small[33],length=0;
@@ -295,7 +297,7 @@ static int fs_check_access_acl(const struct vfs_path *path,const struct fs_acces
 }
 
 /** @copydoc fs_permissions_check_path */
-int fs_permissions_check_path(const struct task *task,const struct vfs_path *path,
+int fs_permissions_check_path(const struct task_struct *task,const struct path *path,
                                  uint32_t access,bool real_ids)
 {
     const struct storage_node *node=vfs_path_node(path);
@@ -330,13 +332,13 @@ int fs_permissions_check_path(const struct task *task,const struct vfs_path *pat
  * @return Zero or negative errno. No locks or references are acquired.
  * CAP_FOWNER and CAP_FSETID overrides require initial user namespace authority.
  */
-static int chmod_value(const struct task *task,const struct storage_node *node,
+static int chmod_value(const struct task_struct *task,const struct storage_node *node,
                        struct reliefos_permissions *value,uint32_t mode)
 {
     if (task && task->fsuid != value->uid && !(task_initial_capabilities(task) & (1ULL << CAP_FOWNER)))
         return -RELIEFOS_EPERM;
     if (node->type == RELIEFOS_FS_TYPE_SYMLINK) return -RELIEFOS_EOPNOTSUPP;
-    value->mode = (value->mode & LINUX_S_IFMT) | (mode & 07777u);
+    value->mode = (value->mode & S_IFMT) | (mode & 07777u);
     if (task && !(task_initial_capabilities(task) & (1ULL << CAP_FSETID)) &&
         !task_in_group(task, value->gid, false)) value->mode &= ~02000u;
     return 0;
@@ -351,7 +353,7 @@ static int chmod_value(const struct task *task,const struct storage_node *node,
  * @return Zero or negative errno. No locks or references are acquired.
  * A CAP_CHOWN override requires initial user namespace authority.
  */
-static int chown_value(const struct task *task,const struct storage_node *node,
+static int chown_value(const struct task_struct *task,const struct storage_node *node,
                        struct reliefos_permissions *value,uint32_t uid,uint32_t gid)
 {
     bool drop_sgid = (value->mode & 02000u) &&
@@ -384,7 +386,7 @@ static int chown_value(const struct task *task,const struct storage_node *node,
  * capability and set-ID policy applies; regular disk inodes are unsupported.
  * Execution ownership required; no locks or new inode references are taken.
  */
-int fs_virtual_chmod(const struct task *task,const char *intrinsic,
+int fs_virtual_chmod(const struct task_struct *task,const char *intrinsic,
                          const struct storage_node *node,uint32_t mode)
 {
     struct reliefos_permissions value;
@@ -404,7 +406,7 @@ int fs_virtual_chmod(const struct task *task,const char *intrinsic,
  * capability and set-ID policy applies; no disk/name fallback exists. Caller
  * owns execution and endpoint lifetime; no locks or inode refs are acquired.
  */
-int fs_virtual_chown(const struct task *task,const char *intrinsic,
+int fs_virtual_chown(const struct task_struct *task,const char *intrinsic,
                          const struct storage_node *node,uint32_t uid,uint32_t gid)
 {
     struct reliefos_permissions value;
@@ -414,7 +416,7 @@ int fs_virtual_chown(const struct task *task,const char *intrinsic,
     return rc;
 }
 
-int fs_permissions_chmod_path(const struct task *task,const struct vfs_path *path,uint32_t mode)
+int fs_permissions_chmod_path(const struct task_struct *task,const struct path *path,uint32_t mode)
 {
     if (!vfs_path_node(path)) return -RELIEFOS_EINVAL;
     if (vfs_path_mount_flags(path) & MS_RDONLY) return -RELIEFOS_EROFS;
@@ -425,7 +427,7 @@ int fs_permissions_chmod_path(const struct task *task,const struct vfs_path *pat
     return ret;
 }
 
-int fs_permissions_chown_path(const struct task *task,const struct vfs_path *path,uint32_t uid,uint32_t gid)
+int fs_permissions_chown_path(const struct task_struct *task,const struct path *path,uint32_t uid,uint32_t gid)
 {
     if (!vfs_path_node(path)) return -RELIEFOS_EINVAL;
     if (vfs_path_mount_flags(path) & MS_RDONLY) return -RELIEFOS_EROFS;

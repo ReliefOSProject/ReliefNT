@@ -49,9 +49,9 @@ static struct sysv_shm_state initial_shared_memory;
 static struct sysv_shm_segment *locked_segments;
 static uint64_t sysv_shm_identity;
 
-static struct sysv_shm_state *sysv_shm_state(const struct task *task)
+static struct sysv_shm_state *sysv_shm_state(const struct task_struct *task)
 {
-    return task->ipc_ns ? task->ipc_ns->shared_memory : &initial_shared_memory;
+    return task->nsproxy->ipc_ns ? task->nsproxy->ipc_ns->shared_memory : &initial_shared_memory;
 }
 
 /** @brief Prepare one fixed shmctl operand before its copy or mutation.
@@ -59,7 +59,7 @@ static struct sysv_shm_state *sysv_shm_state(const struct task *task)
  * @param size Exact operand length. @param writing True for output.
  * @return Zero, EFAULT or private prerequisite contention, with no retained VA.
  */
-static int sysv_shm_prepare(struct task *task,uint64_t address,uint64_t size,bool writing)
+static int sysv_shm_prepare(struct task_struct *task,uint64_t address,uint64_t size,bool writing)
 {
     int rc=swap_prepare_user_range(task,address,size,writing);
     if(rc==SWAP_STORAGE_CONTENDED)return KERNEL_SYSCALL_SWAP_CONTENDED;
@@ -77,7 +77,7 @@ static long sysv_shm_now(void)
  * @param task Caller credentials. @param gid Segment owner or creator group.
  * @return True when the caller belongs to that group.
  */
-static bool sysv_shm_group(const struct task *task, uint32_t gid)
+static bool sysv_shm_group(const struct task_struct *task, uint32_t gid)
 {
     if (task->fsgid == gid) return true;
     if (task->groups) for (int i = 0; i < task->groups->ngroups; ++i)
@@ -90,7 +90,7 @@ static bool sysv_shm_group(const struct task *task, uint32_t gid)
  * @return True when DAC or the effective capability permits access.
  * The override is checked in the IPC namespace's owning user namespace.
  */
-static bool sysv_shm_access(const struct task *task,
+static bool sysv_shm_access(const struct task_struct *task,
                             const struct sysv_shm_segment *segment, uint32_t requested)
 {
     const struct ipc64_perm *perm = &segment->stat.shm_perm;
@@ -99,17 +99,17 @@ static bool sysv_shm_access(const struct task *task,
     if (task->euid == perm->uid || task->euid == perm->cuid) mode >>= 6;
     else if (sysv_shm_group(task, perm->gid) || sysv_shm_group(task, perm->cgid)) mode >>= 3;
     return !(requested & ~mode) ||
-        task_ns_capable(task, ipc_namespace_owner(task->ipc_ns), CAP_IPC_OWNER);
+        task_ns_capable(task, ipc_namespace_owner(task->nsproxy->ipc_ns), CAP_IPC_OWNER);
 }
 /** @brief Check IPC_SET/RMID ownership.
  * @param task Caller credentials. @param segment Live registry entry.
  * @return True for its owner, creator, or CAP_SYS_ADMIN.
  * The override is checked in the IPC namespace's owning user namespace.
  */
-static bool sysv_shm_owner(const struct task *task, const struct sysv_shm_segment *segment)
+static bool sysv_shm_owner(const struct task_struct *task, const struct sysv_shm_segment *segment)
 {
     return task->euid == segment->stat.shm_perm.uid || task->euid == segment->stat.shm_perm.cuid ||
-        task_ns_capable(task, ipc_namespace_owner(task->ipc_ns), CAP_SYS_ADMIN);
+        task_ns_capable(task, ipc_namespace_owner(task->nsproxy->ipc_ns), CAP_SYS_ADMIN);
 }
 /** @brief Resolve a generation ID or SHM_STAT slot.
  * @param id Nonnegative native ID or slot. @param index Select a slot lookup.
@@ -175,7 +175,7 @@ void sysv_shm_namespace_clear(struct sysv_shm_state *state)
  * @param size Logical byte count. @param flags IPC creation and permission bits.
  * @return Generation-bearing ID or negative errno; failures publish no entry.
  */
-static int64_t sysv_shm_get(struct task *task, int32_t key, uint64_t size, uint32_t flags)
+static int64_t sysv_shm_get(struct task_struct *task, int32_t key, uint64_t size, uint32_t flags)
 {
     struct sysv_shm_state *state = sysv_shm_state(task);
     if (key != IPC_PRIVATE) {
@@ -221,7 +221,7 @@ static int64_t sysv_shm_get(struct task *task, int32_t key, uint64_t size, uint3
  * @param address Requested address or zero. @param flags Native SHM attach flags.
  * @return User address or negative errno, with no new attachment on failure.
  */
-static int64_t sysv_shm_attach(struct task *task, int32_t id, uint64_t address, uint32_t flags)
+static int64_t sysv_shm_attach(struct task_struct *task, int32_t id, uint64_t address, uint32_t flags)
 {
     if (id < 0) return -LINUX_EINVAL;
     if (address & (SYSV_SHM_PAGE - 1)) {
@@ -251,7 +251,7 @@ static int64_t sysv_shm_attach(struct task *task, int32_t id, uint64_t address, 
         if (s->deleted && !s->stat.shm_nattch && !s->pending_attach) sysv_shm_destroy(s);
         return mapped == SWAP_STORAGE_CONTENDED ? KERNEL_SYSCALL_SWAP_CONTENDED : mapped;
     }
-    a->ns = ipc_namespace_get(task->ipc_ns);
+    a->ns = get_ipc_ns(task->nsproxy->ipc_ns);
     a->base = (uint64_t)mapped; ++s->stat.shm_nattch;
     s->stat.shm_atime = sysv_shm_now(); s->stat.shm_lpid = (int)sched_task_tgid(task);
     return mapped;
@@ -272,7 +272,7 @@ void sysv_shm_vma_split(struct task_vma *vma)
  * @param src Parent VMA with a live attachment.
  * @return Zero or -ENOMEM; failed destination owns no SHM reference.
  */
-int sysv_shm_vma_clone(struct task *child, struct task_vma *dst, const struct task_vma *src)
+int sysv_shm_vma_clone(struct task_struct *child, struct task_vma *dst, const struct task_vma *src)
 {
     dst->sysv_shm_attachment = NULL;
     struct sysv_shm_attachment *source = src->sysv_shm_attachment;
@@ -286,7 +286,7 @@ int sysv_shm_vma_clone(struct task *child, struct task_vma *dst, const struct ta
     struct sysv_shm_attachment *a = kernel_malloc(sizeof(*a));
     if (!a) return -LINUX_ENOMEM;
     *a = (struct sysv_shm_attachment){.segment = source->segment, .base = source->base,
-        .ns = ipc_namespace_get(source->ns), .identity = ++sysv_shm_identity,
+        .ns = get_ipc_ns(source->ns), .identity = ++sysv_shm_identity,
         .fork_origin = source->identity, .pieces = 1};
     dst->sysv_shm_attachment = a; ++a->segment->stat.shm_nattch;
     a->segment->stat.shm_atime = sysv_shm_now(); a->segment->stat.shm_lpid = (int)sched_task_tgid(child);
@@ -297,7 +297,7 @@ int sysv_shm_vma_clone(struct task *child, struct task_vma *dst, const struct ta
  * @param vma Owned VMA piece whose attachment pointer is cleared.
  * @return No value; registry references are retired only after the last piece.
  */
-void sysv_shm_vma_release(struct task *task, struct task_vma *vma)
+void sysv_shm_vma_release(struct task_struct *task, struct task_vma *vma)
 {
     if (!vma || !vma->sysv_shm_attachment) return;
     struct sysv_shm_attachment *a = vma->sysv_shm_attachment;
@@ -307,7 +307,7 @@ void sysv_shm_vma_release(struct task *task, struct task_vma *vma)
     bool last_piece = a->pieces && !--a->pieces;
     if (s->deleted && !s->stat.shm_nattch && !s->pending_attach) sysv_shm_destroy(s);
     if (last_piece) {
-        ipc_namespace_put(a->ns);
+        put_ipc_ns(a->ns);
         kernel_free(a);
     }
 }
@@ -329,7 +329,7 @@ struct shmem_page *sysv_shm_backing_page(const struct task_vma *vma, uint64_t pa
 }
 
 #ifdef CONFIG_SWAP
-static uint64_t sysv_shm_swap_alias(const struct shmem_page *page, struct task *task,
+static uint64_t sysv_shm_swap_alias(const struct shmem_page *page, struct task_struct *task,
                                     const struct task_vma *vma, uint64_t start)
 {
     (void)task;
@@ -395,7 +395,7 @@ int sysv_shm_populate_locked(struct sysv_shm_attachment *a)
  * @param page Aligned virtual address inside the original attachment.
  * @return Zero or negative EFAULT/ENOMEM; successful mapping owns a PMM pin.
  */
-int sysv_shm_fault_page(struct task *task, struct task_vma *vma, uint64_t page)
+int sysv_shm_fault_page(struct task_struct *task, struct task_vma *vma, uint64_t page)
 {
     uint64_t index;
     struct sysv_shm_attachment *a = sysv_shm_page_attachment(vma, page, &index);
@@ -426,7 +426,7 @@ bool sysv_shm_page_resident(struct task_vma *vma, uint64_t page)
  * @param task Current user address space. @param address Original shmat base.
  * @return Zero or negative errno; unrelated and adjacent VMAs stay live.
  */
-static int64_t sysv_shm_detach(struct task *task, uint64_t address)
+static int64_t sysv_shm_detach(struct task_struct *task, uint64_t address)
 {
     if (!address || (address & (SYSV_SHM_PAGE - 1))) return -LINUX_EINVAL;
     struct sysv_shm_attachment *a = NULL;
@@ -462,9 +462,9 @@ static int64_t sysv_shm_detach(struct task *task, uint64_t address)
  * @return Zero or negative errno, without changing a denied segment's mode.
  * The memlock override is checked in the initial user namespace.
  */
-static int sysv_shm_lock(struct task *task, struct sysv_shm_segment *s, bool lock)
+static int sysv_shm_lock(struct task_struct *task, struct sysv_shm_segment *s, bool lock)
 {
-    bool privileged = task_ns_capable(task, ipc_namespace_owner(task->ipc_ns), CAP_IPC_LOCK);
+    bool privileged = task_ns_capable(task, ipc_namespace_owner(task->nsproxy->ipc_ns), CAP_IPC_LOCK);
     if (!privileged && task->euid != s->stat.shm_perm.uid &&
         task->euid != s->stat.shm_perm.cuid) return -LINUX_EPERM;
     uint64_t limit = sched_task_limits(task)->memlock.rlim_cur;
@@ -492,7 +492,7 @@ static int sysv_shm_lock(struct task *task, struct sysv_shm_segment *s, bool loc
  * @param pointer User structure address, ignored for RMID and LOCK/UNLOCK.
  * @return Native command result or negative errno.
  */
-static int64_t sysv_shm_control(struct task *task, int32_t id, int32_t command, uint64_t pointer)
+static int64_t sysv_shm_control(struct task_struct *task, int32_t id, int32_t command, uint64_t pointer)
 {
     struct sysv_shm_state *state = sysv_shm_state(task);
     if (id < 0 || command < 0) return -LINUX_EINVAL;
@@ -560,7 +560,7 @@ static int64_t sysv_shm_control(struct task *task, int32_t id, int32_t command, 
  */
 int64_t syscall_sysv_shm(uint64_t number, uint64_t a0, uint64_t a1, uint64_t a2)
 {
-    struct task *task = sched_current_task(); if (!task) return -LINUX_ESRCH;
+    struct task_struct *task = sched_current_task(); if (!task) return -LINUX_ESRCH;
     switch (number) {
     case __NR_shmget: return sysv_shm_get(task, (int32_t)a0, a1, (uint32_t)a2);
     case __NR_shmat: return sysv_shm_attach(task, (int32_t)a0, a1, (uint32_t)a2);

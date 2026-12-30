@@ -87,9 +87,8 @@ int vmx_activate(struct vmx_device *d)
     put32(q, 60, VMX_RX_BODY_COUNT);
     put32(q, 64, VMX_RXC_COUNT);
     __atomic_thread_fence(__ATOMIC_RELEASE);
-    const struct reliefos_driver_pci_device *p = &d->pci;
-    uint16_t pci_cmd = d->api->pci_read16(p->bus, p->slot, p->function, 4);
-    d->api->pci_write16(p->bus, p->slot, p->function, 4, pci_cmd | 6u);
+    pci_set_master(d->pdev);
+    if (!d->pdev->is_busmaster) return -EIO;
     vmx_io_write(d->bar[1], VMX_DS_LOW, (uint32_t)d->shared_pa);
     vmx_io_write(d->bar[1], VMX_DS_HIGH, (uint32_t)(d->shared_pa >> 32));
     d->exposed = true;
@@ -156,9 +155,9 @@ static int reclaim_tx_locked(struct vmx_device *d)
 int vmx_reclaim_tx(struct vmx_device *d)
 {
     uint64_t flags;
-    kernel_spin_lock_irqsave(&d->tx_lock,&flags);
+    spin_lock_irqsave(&d->tx_lock,flags);
     int result=reclaim_tx_locked(d);
-    kernel_spin_unlock_irqrestore(&d->tx_lock,flags);
+    spin_unlock_irqrestore(&d->tx_lock,flags);
     return result;
 }
 
@@ -173,12 +172,12 @@ int vmx_send(struct vmx_device *d, const void *frame, uint32_t length)
     if (__atomic_load_n(&d->broken,__ATOMIC_RELAXED)) return -5;
     if (!vmx_link(d)) return -100;
     uint64_t flags;
-    kernel_spin_lock_irqsave(&d->tx_lock,&flags);
+    spin_lock_irqsave(&d->tx_lock,flags);
     int result=reclaim_tx_locked(d);
-    if (result) { kernel_spin_unlock_irqrestore(&d->tx_lock,flags); return result; }
+    if (result) { spin_unlock_irqrestore(&d->tx_lock,flags); return result; }
     unsigned index = d->tx_next, next = (index + 1) % VMX_TX_COUNT;
     if (next == d->tx_clean) {
-        kernel_spin_unlock_irqrestore(&d->tx_lock, flags);
+        spin_unlock_irqrestore(&d->tx_lock, flags);
         return -11;
     }
     uint8_t *buffer = d->tx_data + index * VMX_BUFFER_BYTES;
@@ -192,7 +191,7 @@ int vmx_send(struct vmx_device *d, const void *frame, uint32_t length)
         d->tx_gen ^= 1;
     __atomic_thread_fence(__ATOMIC_RELEASE);
     vmx_io_write(d->bar[0], VMX_TX_PROD, next);
-    kernel_spin_unlock_irqrestore(&d->tx_lock, flags);
+    spin_unlock_irqrestore(&d->tx_lock, flags);
     return 0;
 }
 
@@ -212,12 +211,11 @@ int vmx_receive(struct vmx_device *d, void *frame, uint32_t capacity, uint32_t *
         return -19;
     if (vmx_interrupt_events(d) || vmx_reclaim_tx(d)) return -5;
     uint64_t flags;
-    kernel_spin_lock_irqsave(&d->rx_lock, &flags);
+    spin_lock_irqsave(&d->rx_lock, flags);
     volatile struct vmx_desc *c = &d->rxc[d->rxc_next];
     uint32_t last = c->b;
     if ((last >> 31) != d->rxc_gen) {
-        vmx_interrupt_complete(d);
-        kernel_spin_unlock_irqrestore(&d->rx_lock, flags);
+        spin_unlock_irqrestore(&d->rx_lock, flags);
         return 0;
     }
     __atomic_thread_fence(__ATOMIC_ACQUIRE);
@@ -226,7 +224,7 @@ int vmx_receive(struct vmx_device *d, void *frame, uint32_t capacity, uint32_t *
     /* QEMU's legacy model leaves type zero; native revision 1 uses type 3. */
     if (queue || index != d->rx_next || (type != 0 && type != 3)) {
         int rc = broken(d);
-        kernel_spin_unlock_irqrestore(&d->rx_lock, flags);
+        spin_unlock_irqrestore(&d->rx_lock, flags);
         return rc;
     }
     uint32_t bytes = info & 0x3fffu;
@@ -258,6 +256,6 @@ int vmx_receive(struct vmx_device *d, void *frame, uint32_t capacity, uint32_t *
     /* Device-owned updateRxProd requests doorbells only when it needs them. */
     if (*(volatile uint8_t *)(d->shared+VMX_QUEUE_OFFSET+256))
         vmx_io_write(d->bar[0], VMX_RX_PROD, d->rx_fill);
-    kernel_spin_unlock_irqrestore(&d->rx_lock, flags);
+    spin_unlock_irqrestore(&d->rx_lock, flags);
     return rc;
 }

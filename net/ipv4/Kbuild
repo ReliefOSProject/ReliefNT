@@ -1,4 +1,4 @@
 # SPDX-License-Identifier: Apache-2.0
-obj-y := core.o udp.o
+obj-y := core.o udp.o sysctl_net_ipv4.o
 
 include $(srctree)/scripts/Makefile.module

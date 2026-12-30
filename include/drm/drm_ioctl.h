@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #ifndef RELIEFNT_DRM_IOCTL_H
 #define RELIEFNT_DRM_IOCTL_H
+#define DRM_MAJOR 226
 
 #include <linux/types.h>
 #include <drm/drm.h>

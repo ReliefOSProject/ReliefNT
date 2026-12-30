@@ -10,7 +10,7 @@
 static unsigned long user_transfer(uintptr_t address, void *buffer, unsigned long n, bool to_user)
 {
     if (!n || !access_ok((void *)address, n)) return n;
-    struct task *task = sched_current_task();
+    struct task_struct *task = sched_current_task();
     unsigned char *data = buffer;
     while (n) {
         size_t chunk = PAGE_SIZE - (address & (PAGE_SIZE - 1));
@@ -92,3 +92,20 @@ size_t copy_to_iter(const void *addr, size_t bytes, struct iov_iter *i)
     return transfer_iter((void *)addr, bytes, i, false);
 }
 EXPORT_SYMBOL(copy_to_iter);
+
+size_t iov_iter_zero(size_t bytes, struct iov_iter *iter)
+{
+    static const unsigned char zeros[4096];
+    size_t done = 0;
+    while (done < bytes) {
+        size_t n = bytes - done;
+        if (n > sizeof(zeros))
+            n = sizeof(zeros);
+        size_t copied = copy_to_iter(zeros, n, iter);
+        done += copied;
+        if (copied != n)
+            break;
+    }
+    return done;
+}
+EXPORT_SYMBOL(iov_iter_zero);

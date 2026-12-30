@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 */
+#include <reliefnt/lock.h>
 #include <linux/export.h>
 #include <linux/jiffies.h>
 #include <linux/sched/signal.h>
@@ -72,7 +73,7 @@ static long wait_state(struct completion *x, unsigned long timeout, unsigned int
     unsigned long start = jiffies, flags;
     bool infinite = timeout == __LONG_MAX__;
     bool interruptible = state & (TASK_INTERRUPTIBLE | TASK_WAKEKILL);
-    struct task *task = interruptible ? sched_current_task() : NULL;
+    struct task_struct *task = interruptible ? sched_current_task() : NULL;
     struct completion_waiter waiter = { .thread = kthread_current() };
     INIT_LIST_HEAD(&waiter.node);
     struct kernel_execution_suspend_token token = {0};

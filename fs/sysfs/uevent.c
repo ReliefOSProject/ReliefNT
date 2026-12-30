@@ -79,6 +79,13 @@ int sysfs_write_instance(void *instance,const char *path,uint64_t offset,
                           const void *buffer,uint32_t length,uint32_t *written)
 {
     *written=0;
+    struct kernfs_node *kn = sysfs_find_node(path);
+    if (kn) {
+        struct kernfs_open_file of = {.kn = kn};
+        int rc = sysfs_node_write(&of, offset, buffer, length, written);
+        kernfs_put(kn);
+        return rc;
+    }
     if(!sysfs_uevent_key(path))
         return sysfs_parameter_write(path,offset,buffer,length,written);
     char action[8],uuid[37];

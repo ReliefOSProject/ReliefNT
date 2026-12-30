@@ -54,7 +54,7 @@ int initramfs_view_start(struct unpack_context *context)
 {
     static const struct vfs_backend_ops ops={.lookup=view_lookup,.retain=view_retain,
         .release=view_release,.same_node=view_same,.readlink=view_readlink};
-    struct storage_node root;struct vfs_mount *mount=NULL;
+    struct storage_node root;struct mount *mount=NULL;
     int rc=tmpfs_lookup(context->fs,"/",&root);
     if(!rc)rc=vfs_mount_new(&ops,context->fs,NULL,&root,&mount);
     if(!rc)rc=vfs_namespace_init(&context->ns,mount);

@@ -1,0 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+obj-y := gpiolib.o gpiolib-swnode.o
+obj-$(CONFIG_GPIO_CDEV) += gpiolib-cdev.o
+obj-$(CONFIG_ACPI) += gpiolib-acpi.o
+include $(srctree)/scripts/Makefile.module

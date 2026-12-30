@@ -1,11 +1,35 @@
 /* SPDX-License-Identifier: Apache-2.0 */
+#include <linux/spinlock.h>
 #include <reliefnt/export.h>
 #include "internal.h"
 #include <reliefnt/heap.h>
+#include "../workqueue/internal.h"
 #include <linux/fcntl.h>
+#include <linux/rcupdate.h>
 
-struct kernel_spinlock module_table_lock=KERNEL_SPINLOCK_INIT;
+DEFINE_RAW_SPINLOCK(module_table_lock);
 struct module_runtime *module_list;
+
+/** @brief Look up the module containing an executable address.
+ * Callers retaining this pointer must hold a reference or otherwise protect
+ * the callback lifetime until they acquire an execution reference.
+ */
+struct module *__module_text_address(unsigned long addr)
+{
+    if (addr < RELIEFNT_MODULE_BASE || addr >= RELIEFNT_MODULE_END) return NULL;
+    unsigned long flags;
+    struct module *owner = NULL;
+    raw_spin_lock_irqsave(&module_table_lock, flags);
+    for (struct module_runtime *r = module_list; r; r = r->next) {
+        if (module_layout_contains(&r->layout, addr, 1, MODULE_ELF_EXEC)) {
+            owner = r->owner;
+            break;
+        }
+    }
+    raw_spin_unlock_irqrestore(&module_table_lock, flags);
+    return owner;
+}
+EXPORT_SYMBOL_GPL(__module_text_address);
 
 /** @brief Retain the exact published instance's non-code identity token.
  * @param name Terminated normalized registry name, nullable.
@@ -17,7 +41,7 @@ struct module_identity *module_identity_get(const char *name)
 {
     if(!name)return NULL;
     struct module_identity *identity=NULL;
-    uint64_t flags;kernel_spin_lock_irqsave(&module_table_lock,&flags);
+    uint64_t flags;raw_spin_lock_irqsave(&module_table_lock, flags);
     for(struct module_runtime *r=module_list;r;r=r->next) {
         if(!module_string_equal(r->name,name))continue;
         if(r->identity && r->identity->alive && r->identity->references<UINT64_MAX) {
@@ -25,7 +49,7 @@ struct module_identity *module_identity_get(const char *name)
         }
         break;
     }
-    kernel_spin_unlock_irqrestore(&module_table_lock,flags);return identity;
+    raw_spin_unlock_irqrestore(&module_table_lock,flags);return identity;
 }
 
 /** @brief Test a retained token without borrowing potentially freed module data.
@@ -37,9 +61,9 @@ struct module_identity *module_identity_get(const char *name)
 bool module_identity_alive(const struct module_identity *identity)
 {
     if(!identity)return false;
-    uint64_t flags;kernel_spin_lock_irqsave(&module_table_lock,&flags);
+    uint64_t flags;raw_spin_lock_irqsave(&module_table_lock, flags);
     bool alive=identity->alive;
-    kernel_spin_unlock_irqrestore(&module_table_lock,flags);return alive;
+    raw_spin_unlock_irqrestore(&module_table_lock,flags);return alive;
 }
 
 /** @brief Drop one runtime/generated-inode identity reference.
@@ -50,9 +74,9 @@ bool module_identity_alive(const struct module_identity *identity)
 void module_identity_put(struct module_identity *identity)
 {
     if(!identity)return;
-    uint64_t flags;kernel_spin_lock_irqsave(&module_table_lock,&flags);
+    uint64_t flags;raw_spin_lock_irqsave(&module_table_lock, flags);
     bool final=!--identity->references;
-    kernel_spin_unlock_irqrestore(&module_table_lock,flags);
+    raw_spin_unlock_irqrestore(&module_table_lock,flags);
     if(final)kernel_free(identity);
 }
 
@@ -88,21 +112,32 @@ static struct module_runtime *runtime_find(const char *name)
 bool try_module_get(struct module *owner)
 {
     if(!owner) return true;
-    uint64_t flags; kernel_spin_lock_irqsave(&module_table_lock,&flags);
+    uint64_t flags; raw_spin_lock_irqsave(&module_table_lock, flags);
     struct module_runtime *r=owner->runtime;
     bool allowed=r && r->state==MODULE_LIVE && r->users!=UINT64_MAX;
     if(allowed) ++r->users;
-    kernel_spin_unlock_irqrestore(&module_table_lock,flags); return allowed;
+    raw_spin_unlock_irqrestore(&module_table_lock,flags); return allowed;
 }
+/** @brief Duplicate an already held module reference in any context. */
+void __module_get(struct module *owner)
+{
+    if (!owner) return;
+    unsigned long flags;
+    raw_spin_lock_irqsave(&module_table_lock, flags);
+    if (owner->runtime) ++owner->runtime->users;
+    raw_spin_unlock_irqrestore(&module_table_lock, flags);
+}
+EXPORT_SYMBOL(__module_get);
+
 /** @brief Release a caller-owned external module reference without entering module code.
  * @param owner Owner of one reference; NULL is a no-op. IRQ-safe.
  */
 void module_put(struct module *owner)
 {
     if(!owner) return;
-    uint64_t flags; kernel_spin_lock_irqsave(&module_table_lock,&flags);
+    uint64_t flags; raw_spin_lock_irqsave(&module_table_lock, flags);
     if(owner->runtime && owner->runtime->users) --owner->runtime->users;
-    kernel_spin_unlock_irqrestore(&module_table_lock,flags);
+    raw_spin_unlock_irqrestore(&module_table_lock,flags);
 }
 /** @brief Resolve a LIVE module name and atomically pin its image.
  * @param name Terminated lookup name; NULL yields NULL.
@@ -110,24 +145,26 @@ void module_put(struct module *owner)
  */
 struct module *module_get_by_name(const char *name)
 {
-    uint64_t flags; kernel_spin_lock_irqsave(&module_table_lock,&flags);
+    uint64_t flags; raw_spin_lock_irqsave(&module_table_lock, flags);
     struct module_runtime *r=runtime_find(name);
     struct module *owner=NULL;
     if(r && r->state==MODULE_LIVE && r->users!=UINT64_MAX) { ++r->users; owner=r->owner; }
-    kernel_spin_unlock_irqrestore(&module_table_lock,flags); return owner;
+    raw_spin_unlock_irqrestore(&module_table_lock,flags); return owner;
 }
 /** @brief Pin admitted module code before a callback is entered or queued.
  * @param owner Borrowed stable registration owner; NULL denotes permanent code.
- * @return True if execution was pinned; false while initializing/unloading, IRQ-safe.
+ * @return True if execution was pinned; false once teardown closes admission, IRQ-safe.
  */
 bool module_execution_get(struct module *owner)
 {
     if(!owner) return true;
-    uint64_t flags; kernel_spin_lock_irqsave(&module_table_lock,&flags);
+    uint64_t flags; raw_spin_lock_irqsave(&module_table_lock, flags);
     struct module_runtime *r=owner->runtime;
-    bool allowed=r && r->state==MODULE_LIVE && r->executing!=UINT64_MAX;
+    /* Probe may start workers or enable interrupt sources during init. */
+    bool allowed=r && (r->state==MODULE_LIVE || r->state==MODULE_COMING) &&
+                 r->executing!=UINT64_MAX;
     if(allowed) ++r->executing;
-    kernel_spin_unlock_irqrestore(&module_table_lock,flags); return allowed;
+    raw_spin_unlock_irqrestore(&module_table_lock,flags); return allowed;
 }
 /** @brief Release one completed or cancelled execution pin; never calls module code.
  * @param owner Owner of an acquired pin; NULL is a no-op. IRQ-safe.
@@ -135,9 +172,9 @@ bool module_execution_get(struct module *owner)
 void module_execution_put(struct module *owner)
 {
     if(!owner) return;
-    uint64_t flags; kernel_spin_lock_irqsave(&module_table_lock,&flags);
+    uint64_t flags; raw_spin_lock_irqsave(&module_table_lock, flags);
     if(owner->runtime && owner->runtime->executing) --owner->runtime->executing;
-    kernel_spin_unlock_irqrestore(&module_table_lock,flags);
+    raw_spin_unlock_irqrestore(&module_table_lock,flags);
 }
 /** @brief Add a self-owned cleanup ledger entry without an external self-reference.
  * @param owner Stable COMING/LIVE owner; NULL denotes a permanent builtin resource.
@@ -154,11 +191,11 @@ int module_add_resource(struct module *owner,int (*quiesce)(void *),
     struct module_resource *resource=kernel_malloc(sizeof(*resource));
     if(!resource) return -ENOMEM;
     *resource=(struct module_resource){.quiesce=quiesce,.release=release,.context=context};
-    uint64_t flags; kernel_spin_lock_irqsave(&module_table_lock,&flags);
+    uint64_t flags; raw_spin_lock_irqsave(&module_table_lock, flags);
     struct module_runtime *r=owner->runtime;
     bool allowed=r && r->state!=MODULE_GOING;
     if(allowed) { resource->next=r->resources; r->resources=resource; }
-    kernel_spin_unlock_irqrestore(&module_table_lock,flags);
+    raw_spin_unlock_irqrestore(&module_table_lock,flags);
     if(!allowed) { kernel_free(resource); return -EBUSY; }
     return 0;
 }
@@ -168,13 +205,13 @@ int module_add_resource(struct module *owner,int (*quiesce)(void *),
  */
 static void runtime_destroy(struct module_runtime *runtime)
 {
-    uint64_t flags; kernel_spin_lock_irqsave(&module_table_lock,&flags);
+    uint64_t flags; raw_spin_lock_irqsave(&module_table_lock, flags);
     struct module_runtime **at=&module_list;
     while(*at && *at!=runtime) at=&(*at)->next;
     if(*at) *at=runtime->next;
     if(runtime->identity)runtime->identity->alive=false;
     if(runtime->owner) runtime->owner->runtime=NULL;
-    kernel_spin_unlock_irqrestore(&module_table_lock,flags);
+    raw_spin_unlock_irqrestore(&module_table_lock,flags);
     module_identity_put(runtime->identity);
     parameter_values_release(&runtime->parameters);
     module_dependencies_release(runtime);
@@ -188,15 +225,18 @@ static void runtime_destroy(struct module_runtime *runtime)
  */
 static int runtime_cleanup(struct module_runtime *runtime)
 {
+    /* Admission is closed before the queue lock is acquired. Running
+     * callbacks retain their pin and cannot enqueue a successor. */
+    if (runtime->owner) workqueue_cancel_module(runtime->owner);
     bool stopped=true;
     for(struct module_resource *r=runtime->resources;r;r=r->next) {
         if(!r->stopped && (!r->quiesce || !r->quiesce(r->context))) r->stopped=true;
         if(!r->stopped) stopped=false;
     }
-    uint64_t flags; kernel_spin_lock_irqsave(&module_table_lock,&flags);
+    uint64_t flags; raw_spin_lock_irqsave(&module_table_lock, flags);
     bool drained=runtime->executing==0;
     if(!stopped || !drained) runtime->cleanup_running=false;
-    kernel_spin_unlock_irqrestore(&module_table_lock,flags);
+    raw_spin_unlock_irqrestore(&module_table_lock,flags);
     if(!stopped || !drained) return -EBUSY;
     if(runtime->init_succeeded && runtime->owner->exit && !runtime->exit_called) {
         runtime->exit_called=true; runtime->owner->exit();
@@ -206,6 +246,8 @@ static int runtime_cleanup(struct module_runtime *runtime)
         runtime->resources=resource->next;
         resource->release(resource->context); kernel_free(resource);
     }
+    /* Exit and resource release may enqueue callbacks in the departing image. */
+    rcu_barrier();
     runtime_destroy(runtime); return 0;
 }
 /** @brief Claim unload admission only after external references reach zero.
@@ -225,7 +267,7 @@ int module_unload(const char *name,unsigned int flags)
      * Userspace module tooling can supply O_EXCL. With forced unloading disabled all requests
      * still take exactly the ordinary reference/exit/drain checks below. */
     (void)flags;
-    uint64_t irq_flags; kernel_spin_lock_irqsave(&module_table_lock,&irq_flags);
+    uint64_t irq_flags; raw_spin_lock_irqsave(&module_table_lock, irq_flags);
     struct module_runtime *runtime=runtime_find(name);
     int rc=0;
     if(!runtime) rc=-ENOENT;
@@ -233,7 +275,7 @@ int module_unload(const char *name,unsigned int flags)
     else if(runtime->state==MODULE_COMING || runtime->cleanup_running ||
             (runtime->init_succeeded && runtime->owner->init && !runtime->owner->exit)) rc=-EBUSY;
     else { runtime->state=MODULE_GOING; runtime->cleanup_running=true; }
-    kernel_spin_unlock_irqrestore(&module_table_lock,irq_flags);
+    raw_spin_unlock_irqrestore(&module_table_lock,irq_flags);
     return rc ? rc : runtime_cleanup(runtime);
 #endif
 }
@@ -279,10 +321,10 @@ int module_load_image(const void *image,size_t size,const char *params,unsigned 
     *runtime->identity=(struct module_identity){.references=1};
     rc=module_metadata_prepare(&view,runtime);
     if(rc) { runtime_destroy(runtime); return rc; }
-    uint64_t irq_flags; kernel_spin_lock_irqsave(&module_table_lock,&irq_flags);
+    uint64_t irq_flags; raw_spin_lock_irqsave(&module_table_lock, irq_flags);
     if(runtime_find(runtime->name) || module_parameter_builtin_exists(runtime->name)) rc=-EEXIST;
     else { runtime->state=MODULE_COMING;runtime->identity->alive=true;runtime->next=module_list;module_list=runtime; }
-    kernel_spin_unlock_irqrestore(&module_table_lock,irq_flags);
+    raw_spin_unlock_irqrestore(&module_table_lock,irq_flags);
     if(rc) { runtime_destroy(runtime); return rc; }
     rc=module_layout_create(&view,&runtime->layout);
     if(!rc) rc=module_versions_prepare(&view,runtime);
@@ -292,13 +334,13 @@ int module_load_image(const void *image,size_t size,const char *params,unsigned 
     if(!rc) rc=module_layout_seal(&runtime->layout);
     if(!rc) rc=module_parameters_prepare(&view,runtime,params);
     if(!rc && runtime->owner->init) rc=runtime->owner->init();
-    kernel_spin_lock_irqsave(&module_table_lock,&irq_flags);
+    raw_spin_lock_irqsave(&module_table_lock, irq_flags);
     if(rc>=0) {
         runtime->init_succeeded=true; runtime->state=MODULE_LIVE;
         for(size_t i=1;i<runtime->layout.section_count;++i)
             if(runtime->layout.sections[i].memory) runtime->memory_size+=runtime->layout.sections[i].memory->size;
     } else { runtime->state=MODULE_GOING; runtime->cleanup_running=true; }
-    kernel_spin_unlock_irqrestore(&module_table_lock,irq_flags);
+    raw_spin_unlock_irqrestore(&module_table_lock,irq_flags);
     if(rc<0) { (void)runtime_cleanup(runtime); return rc; }
     return 0;
 }

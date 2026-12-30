@@ -54,7 +54,7 @@ int64_t syscall_legacy_io(uint64_t number, uint64_t a0, uint64_t a1, uint64_t a2
     }
 
     if (number == LINUX_SYS_PREAD64 || number == LINUX_SYS_PWRITE64) {
-        struct task *task = sched_current_task();
+        struct task_struct *task = sched_current_task();
         struct task_file *file = task_file_for_io(task, (int)a0);
         uint64_t saved;
         int64_t result;
@@ -64,8 +64,6 @@ int64_t syscall_legacy_io(uint64_t number, uint64_t a0, uint64_t a1, uint64_t a2
         if ((int64_t)a3 < 0) return -RELIEFOS_EINVAL;
         if (file && (file->flags & TASK_FILE_FLAG_PIPE)) return -LINUX_ESPIPE;
         if (!file || (file->flags & TASK_FILE_FLAG_PATH)) return -RELIEFOS_EBADF;
-        if (file->node.flags & STORAGE_NODE_FLAG_NSFS)
-            return number == LINUX_SYS_PWRITE64 ? -LINUX_EBADF : -LINUX_EINVAL;
         if (file->flags & TASK_FILE_FLAG_DEV_BLOCK) {
             bool writing = number == LINUX_SYS_PWRITE64;
             if (writing ? !file_can_write(file) : !file_can_read(file)) return -RELIEFOS_EBADF;
@@ -73,6 +71,7 @@ int64_t syscall_legacy_io(uint64_t number, uint64_t a0, uint64_t a1, uint64_t a2
             /* Match write(2): device DAC is checked when this descriptor is opened. */
             return syscall_regular_io(task,file,a1,a2,a3,writing,true);
         }
+        if (task_file_is_anon(file)) return -LINUX_ESPIPE;
         if (!file->character_file && file->node.type == RELIEFOS_FS_TYPE_FILE &&
             !(file->flags & (TASK_FILE_FLAG_DEV_NODE | TASK_FILE_FLAG_DEV_SHM))) {
             bool writing = number == LINUX_SYS_PWRITE64;
@@ -96,46 +95,24 @@ int64_t syscall_legacy_io(uint64_t number, uint64_t a0, uint64_t a1, uint64_t a2
         return syscall_getdents_object(sched_current_task(),number,(int32_t)a0,a1,(uint32_t)a2);
 
     if (number == LINUX_SYS_LSEEK) {
-        struct task *task = sched_current_task();
+        struct task_struct *task = sched_current_task();
         struct task_file *file = task_file_for_io(task, (int)a0);
         int64_t offset = (int64_t)a1;
-        int64_t base = 0;
-        int64_t size = 0;
         if (!file || (file->flags & TASK_FILE_FLAG_PATH)) {
             return -RELIEFOS_EBADF;
         }
+        if (task_file_is_anon(file)) return vfs_llseek(&file->filp, offset, (int)a2);
         if(file->character_file)return character_file_seek(file->character_file,file,offset,(uint32_t)a2);
         if (file->kind == TASK_FILE_KIND_INOTIFY) return (uint32_t)a2 > 4 ? -LINUX_EINVAL : 0;
         if ((file->flags & TASK_FILE_FLAG_PIPE) || file->kind == TASK_FILE_KIND_PIDFD)
             return -LINUX_ESPIPE;
-        if (task_device_is(file, STORAGE_DEV_KIND_CONSOLE)) return -LINUX_ESPIPE;
         if (file->io_owner && file->io_owner != task->pid) return -RELIEFOS_EAGAIN;
         if (file->kind == TASK_FILE_KIND_SIGNALFD) return (uint32_t)a2 > 4 ? -LINUX_EINVAL : (int64_t)file->filp.f_pos;
-        if (task_device_is(file, STORAGE_DEV_KIND_KMSG) ||
-            file->node.type == RELIEFOS_FS_TYPE_FILE || file->node.type == RELIEFOS_FS_TYPE_DIR)
+        if (file->flags & TASK_FILE_FLAG_DEV_BLOCK)
+            return vfs_llseek(&file->filp, offset, (int)a2);
+        if (file->node.type == RELIEFOS_FS_TYPE_FILE || file->node.type == RELIEFOS_FS_TYPE_DIR)
             return syscall_seek_object(task,(int32_t)a0,offset,(uint32_t)a2);
-        if (file->flags & TASK_FILE_FLAG_DEV_BLOCK) {
-            /* Block devices are seekable byte streams.  GPT editors and
-             * filesystem tools use lseek(2) before issuing aligned raw I/O;
-             * treating them as non-seekable makes every read after offset
-             * zero fail with EINVAL. */
-            size = (int64_t)file->node.size;
-            if ((int)a2 == RELIEFOS_SEEK_CUR) {
-                base = (int64_t)file->filp.f_pos;
-            } else if ((int)a2 == RELIEFOS_SEEK_END) {
-                base = size;
-            } else if ((int)a2 != RELIEFOS_SEEK_SET) {
-                return -RELIEFOS_EINVAL;
-            }
-        } else {
-            return -RELIEFOS_EINVAL;
-        }
-        int64_t position;
-        if (__builtin_add_overflow(base,offset,&position) || position < 0)
-            return -RELIEFOS_EINVAL;
-        file->filp.f_pos = (uint64_t)position;
-        file->read_cursor.valid = 0;
-        return (int64_t)file->filp.f_pos;
+        return -RELIEFOS_EINVAL;
     }
 
     return -RELIEFOS_ENOSYS;

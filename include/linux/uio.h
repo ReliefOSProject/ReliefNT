@@ -60,6 +60,10 @@ static inline void iov_iter_truncate(struct iov_iter *i, size_t count)
 {
     if (i->count > count) i->count = count;
 }
+static inline void iov_iter_reexpand(struct iov_iter *i, size_t count)
+{
+    i->count = count;
+}
 static inline void iov_iter_advance(struct iov_iter *i, size_t bytes)
 {
     if (bytes > i->count) bytes = i->count;
@@ -84,6 +88,7 @@ static inline void iov_iter_advance(struct iov_iter *i, size_t bytes)
         else ++i->kvec;
     }
 }
+size_t iov_iter_zero(size_t bytes, struct iov_iter *iter);
 size_t copy_to_iter(const void *addr, size_t bytes, struct iov_iter *i);
 size_t copy_from_iter(void *addr, size_t bytes, struct iov_iter *i);
 static inline bool copy_from_iter_full(void *addr, size_t bytes, struct iov_iter *i)

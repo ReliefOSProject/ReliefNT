@@ -18,11 +18,12 @@ SECTIONS
     }
 
     .text ALIGN(4K) : {
-        *(.text .text.*)
+        KEEP(*(.head.text))
+        *(.text .text.* .init.text .ref.text .exit.text)
     }
 
     .rodata ALIGN(4K) : {
-        *(.rodata .rodata.*)
+        *(.rodata .rodata.* .init.rodata .ref.rodata)
         *(__ksymtab_strings)
         . = ALIGN(8);
         __start___ksymtab = .;
@@ -39,19 +40,35 @@ SECTIONS
         KEEP(*(SORT(___kcrctab_gpl+*)))
         __stop___kcrctab_gpl = .;
         . = ALIGN(8);
-        __start_reliefnt_fs_initcalls = .;
-        KEEP(*(.reliefnt.fs_initcall))
-        __stop_reliefnt_fs_initcalls = .;
-        __start_reliefnt_block_initcalls = .;
-        KEEP(*(.reliefnt.block_initcall))
-        __stop_reliefnt_block_initcalls = .;
-        __start_reliefnt_subsys_initcalls = .;
-        KEEP(*(.reliefnt.subsys_initcall))
-        __stop_reliefnt_subsys_initcalls = .;
-        __start_reliefnt_initcalls = .;
-        KEEP(*(.reliefnt.initcall))
-        __stop_reliefnt_initcalls = .;
-        KEEP(*(.reliefnt.exitcall))
+        __initcall_start = .;
+        KEEP(*(.initcallearly.init))
+        __initcall0_start = .;
+        KEEP(*(.initcall0.init))
+        KEEP(*(.initcall0s.init))
+        __initcall1_start = .;
+        KEEP(*(.initcall1.init))
+        KEEP(*(.initcall1s.init))
+        __initcall2_start = .;
+        KEEP(*(.initcall2.init))
+        KEEP(*(.initcall2s.init))
+        __initcall3_start = .;
+        KEEP(*(.initcall3.init))
+        KEEP(*(.initcall3s.init))
+        __initcall4_start = .;
+        KEEP(*(.initcall4.init))
+        KEEP(*(.initcall4s.init))
+        __initcall5_start = .;
+        KEEP(*(.initcall5.init))
+        KEEP(*(.initcall5s.init))
+        KEEP(*(.initcallrootfs.init))
+        __initcall6_start = .;
+        KEEP(*(.initcall6.init))
+        KEEP(*(.initcall6s.init))
+        __initcall7_start = .;
+        KEEP(*(.initcall7.init))
+        KEEP(*(.initcall7s.init))
+        __initcall_end = .;
+        KEEP(*(.exitcall.exit))
         . = ALIGN(8);
         __start___param = .;
         KEEP(*(__param))
@@ -59,7 +76,7 @@ SECTIONS
     }
 
     .data ALIGN(4K) : {
-        *(.data .data.*)
+        *(.data .data.* .init.data .ref.data .exit.data)
     }
 
     .bss ALIGN(4K) : {

@@ -40,7 +40,7 @@ static int task_vma_file_attrs_match(const struct task_vma *vma,
  *        adjacent mappings coalesce only when this OFD identity also matches.
  * @return The value or status produced by the operation.
  */
-static struct task_vma *task_vma_left_adjacent(struct task *task, uint64_t start,
+static struct task_vma *task_vma_left_adjacent(struct task_struct *task, uint64_t start,
                                                 uint64_t prot, uint32_t flags,
                                                 const struct storage_node *file_node,
                                                 uint64_t file_offset, uint32_t max_prot,
@@ -57,7 +57,7 @@ static struct task_vma *task_vma_left_adjacent(struct task *task, uint64_t start
  * @param len Maximum number of elements available in the related buffer.
  * @return The value or status produced by the operation.
  */
-static struct task_vma *task_vma_right_adjacent(struct task *task, uint64_t end,
+static struct task_vma *task_vma_right_adjacent(struct task_struct *task, uint64_t end,
                                                  uint64_t prot, uint32_t flags,
                                                  const struct storage_node *file_node,
                                                  uint64_t file_offset,
@@ -70,7 +70,7 @@ static struct task_vma *task_vma_right_adjacent(struct task *task, uint64_t end,
  * @param task Value supplied by the caller.
  * @return The value or status produced by the operation.
  */
-struct task_vma *task_vma_free_slot(struct task *task)
+struct task_vma *task_vma_free_slot(struct task_struct *task)
 {
     if (!task) {
         return NULL;
@@ -90,7 +90,7 @@ struct task_vma *task_vma_free_slot(struct task *task)
  * @param index_out Receives the stable VMA slot index.
  * @return Zero on success or a negative errno when the store cannot grow.
  */
-int task_vma_free_slot_index(struct task *task, uint32_t *index_out)
+int task_vma_free_slot_index(struct task_struct *task, uint32_t *index_out)
 {
     if (!task || !index_out) return -RELIEFOS_EINVAL;
     uint32_t capacity = sched_task_vma_capacity(task);
@@ -210,7 +210,7 @@ static bool vma_covers(const struct task_vma *vma, uint64_t start, uint64_t end)
  * after slot reuse. Concurrent execution readers may replace the hint pair;
  * no store is needed on a hit and a lost update only reduces locality.
  */
-struct task_vma *task_vma_containing(struct task *task, uint64_t start, uint64_t end)
+struct task_vma *task_vma_containing(struct task_struct *task, uint64_t start, uint64_t end)
 {
     if (!task) return NULL;
     struct task_address_space_state *mm = sched_task_mm(task);
@@ -251,7 +251,7 @@ struct task_vma *task_vma_containing(struct task *task, uint64_t start, uint64_t
  *        adjacent mappings coalesce only when this OFD identity also matches.
  * @return The value or status produced by the operation.
  */
-static struct task_vma *task_vma_left_adjacent(struct task *task, uint64_t start,
+static struct task_vma *task_vma_left_adjacent(struct task_struct *task, uint64_t start,
                                                 uint64_t prot, uint32_t flags,
                                                 const struct storage_node *file_node,
                                                 uint64_t file_offset, uint32_t max_prot,
@@ -266,7 +266,7 @@ static struct task_vma *task_vma_left_adjacent(struct task *task, uint64_t start
         if (task_vma_attrs_match(vma, prot, flags) && vma->max_prot == max_prot &&
             vma->end == start &&
             task_vma_file_attrs_match(vma, file_node) &&
-            vma->mapping_file == task_file_description(mapping_file) &&
+            vma->mapping_file == mapping_file &&
             (!(flags & TASK_VMA_FLAG_FILE) ||
              vma->file_offset + (vma->end - vma->start) == file_offset)) {
             return vma;
@@ -286,7 +286,7 @@ static struct task_vma *task_vma_left_adjacent(struct task *task, uint64_t start
  * @param len Maximum number of elements available in the related buffer.
  * @return The value or status produced by the operation.
  */
-static struct task_vma *task_vma_right_adjacent(struct task *task, uint64_t end,
+static struct task_vma *task_vma_right_adjacent(struct task_struct *task, uint64_t end,
                                                  uint64_t prot, uint32_t flags,
                                                  const struct storage_node *file_node,
                                                  uint64_t file_offset,
@@ -302,7 +302,7 @@ static struct task_vma *task_vma_right_adjacent(struct task *task, uint64_t end,
         if (task_vma_attrs_match(vma, prot, flags) && vma->max_prot == max_prot &&
             vma->start == end &&
             task_vma_file_attrs_match(vma, file_node) &&
-            vma->mapping_file == task_file_description(mapping_file) &&
+            vma->mapping_file == mapping_file &&
             (!(flags & TASK_VMA_FLAG_FILE) ||
              file_offset + len == vma->file_offset)) {
             return vma;
@@ -325,7 +325,7 @@ static struct task_vma *task_vma_right_adjacent(struct task *task, uint64_t end,
  *        adjacent mappings coalesce only when this OFD identity also matches.
  * @return The value or status produced by the operation.
  */
-int task_vma_can_record_mapping(struct task *task, uint64_t start, uint64_t end,
+int task_vma_can_record_mapping(struct task_struct *task, uint64_t start, uint64_t end,
                                        uint64_t prot, uint32_t flags,
                                        const struct storage_node *file_node,
                                        uint64_t file_offset, uint32_t max_prot,
@@ -352,7 +352,7 @@ int task_vma_can_record_mapping(struct task *task, uint64_t start, uint64_t end,
  *        adjacent mappings coalesce only when this OFD identity also matches.
  * @return The value or status produced by the operation.
  */
-int task_vma_record_mapping(struct task *task, uint64_t start, uint64_t end,
+int task_vma_record_mapping(struct task_struct *task, uint64_t start, uint64_t end,
                                    uint64_t prot, uint32_t flags,
                                    const struct storage_node *file_node,
                                    uint64_t file_offset, uint32_t max_prot,
@@ -398,13 +398,13 @@ int task_vma_record_mapping(struct task *task, uint64_t start, uint64_t end,
  * @param end Value supplied by the caller.
  * @return The value or status produced by the operation.
  */
-int task_vma_overlaps(const struct task *task, uint64_t start, uint64_t end)
+int task_vma_overlaps(const struct task_struct *task, uint64_t start, uint64_t end)
 {
     if (!task) {
         return 1;
     }
     for (uint32_t i = 0; i < sched_task_vma_capacity(task); ++i) {
-        const struct task_vma *vma = sched_task_vma_at((struct task *)task, i);
+        const struct task_vma *vma = sched_task_vma_at((struct task_struct *)task, i);
         if (vma && vma->used && start < vma->end && end > vma->start) {
             return 1;
         }
@@ -417,14 +417,14 @@ int task_vma_overlaps(const struct task *task, uint64_t start, uint64_t end)
  * @param task Value supplied by the caller.
  * @return The value or status produced by the operation.
  */
-uint32_t task_vma_count(const struct task *task)
+uint32_t task_vma_count(const struct task_struct *task)
 {
     uint32_t count = 0;
     if (!task) {
         return 0;
     }
     for (uint32_t i = 0; i < sched_task_vma_capacity(task); ++i) {
-        const struct task_vma *vma = sched_task_vma_at((struct task *)task, i);
+        const struct task_vma *vma = sched_task_vma_at((struct task_struct *)task, i);
         if (vma && vma->used) {
             ++count;
         }
@@ -432,14 +432,14 @@ uint32_t task_vma_count(const struct task *task)
     return count;
 }
 
-uint64_t task_vma_total_bytes(const struct task *task)
+uint64_t task_vma_total_bytes(const struct task_struct *task)
 {
     uint64_t total = 0;
     if (!task) {
         return 0;
     }
     for (uint32_t i = 0; i < sched_task_vma_capacity(task); ++i) {
-        const struct task_vma *vma = sched_task_vma_at((struct task *)task, i);
+        const struct task_vma *vma = sched_task_vma_at((struct task_struct *)task, i);
         if (!vma) continue;
         if (!vma->used || vma->end < vma->start) {
             continue;
@@ -456,7 +456,7 @@ uint64_t task_vma_total_bytes(const struct task *task)
         uint64_t stack_bytes = top - low;
         /* Initial stacks are not currently represented by ordinary VMAs. */
         for (uint32_t i = 0; i < sched_task_vma_capacity(task); ++i) {
-            const struct task_vma *vma = sched_task_vma_at((struct task *)task, i);
+            const struct task_vma *vma = sched_task_vma_at((struct task_struct *)task, i);
             if (!vma || !vma->used) continue;
             uint64_t start = low > vma->start ? low : vma->start;
             uint64_t end = top < vma->end ? top : vma->end;
@@ -472,14 +472,14 @@ uint64_t task_vma_total_bytes(const struct task *task)
  * @param task Execution-owned MM. @param start Destination start.
  * @param end Destination end. @param retiring Bytes at a separate remap source.
  * @return True if the replacement fits the soft RLIMIT_AS. */
-bool task_address_space_can_map(const struct task *task, uint64_t start, uint64_t end,
+bool task_address_space_can_map(const struct task_struct *task, uint64_t start, uint64_t end,
                                 uint64_t retiring)
 {
     uint64_t limit = sched_task_limits(task)->as.rlim_cur & ~(PAGE_SIZE - 1ULL);
     if (sched_task_limits(task)->as.rlim_cur == LINUX_RLIM_INFINITY) return true;
     uint64_t used = task_vma_total_bytes(task), replaced = retiring;
     for (uint32_t i = 0; i < sched_task_vma_capacity(task); ++i) {
-        const struct task_vma *vma = sched_task_vma_at((struct task *)task, i);
+        const struct task_vma *vma = sched_task_vma_at((struct task_struct *)task, i);
         if (!vma || !vma->used) continue;
         uint64_t first = start > vma->start ? start : vma->start;
         uint64_t last = end < vma->end ? end : vma->end;
@@ -492,7 +492,7 @@ bool task_address_space_can_map(const struct task *task, uint64_t start, uint64_
 
 /** @brief Read the data limit used by Linux VMA admission.
  * @param task Execution-owned user task. @return Byte limit or LINUX_RLIM_INFINITY. */
-uint64_t task_vma_data_limit(const struct task *task)
+uint64_t task_vma_data_limit(const struct task_struct *task)
 {
     const struct linux_rlimit64 *limit = &sched_task_limits(task)->data;
     /* Linux uses the hard limit when the soft limit is zero (Valgrind). */
@@ -502,11 +502,11 @@ uint64_t task_vma_data_limit(const struct task *task)
 /** @brief Count private writable VMA bytes outside a replacement interval.
  * @param task Execution-owned MM. @param start Excluded start or zero.
  * @param end Excluded end or zero. @return Virtual data size in bytes. */
-uint64_t task_vma_data_bytes(const struct task *task, uint64_t start, uint64_t end)
+uint64_t task_vma_data_bytes(const struct task_struct *task, uint64_t start, uint64_t end)
 {
     uint64_t bytes = 0;
     for (uint32_t i = 0; i < sched_task_vma_capacity(task); ++i) {
-        const struct task_vma *vma = sched_task_vma_at((struct task *)task, i);
+        const struct task_vma *vma = sched_task_vma_at((struct task_struct *)task, i);
         if (!vma || !vma->used || !task_vma_is_data(vma->prot, vma->flags)) continue;
         uint64_t first = start > vma->start ? start : vma->start;
         uint64_t last = end < vma->end ? end : vma->end;

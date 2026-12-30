@@ -1,7 +1,9 @@
 #include "internal.h"
 #include <reliefnt/net_ipv6.h>
-#include <reliefnt/net_namespace.h>
-#include <reliefnt/net_wlan.h>
+#include <net/net_namespace.h>
+#ifdef CONFIG_CFG80211
+#include "wireless/core.h"
+#endif
 
 #define NET_TCP_MAINTENANCE_POLL_BUDGET 4u
 #define NET_SYNC_POLL_BUDGET 32u
@@ -24,15 +26,15 @@ static uint32_t net_rx_reply_used_us;
  * @param udp_wait Value supplied by the caller.
  * @param tcp_wait Value supplied by the caller.
  */
-static void net_process_frame(struct net_namespace *ns, uint32_t ifindex, const uint8_t *frame, uint32_t len,
+static void net_process_frame(struct net *ns, uint32_t ifindex, const uint8_t *frame, uint32_t len,
                               struct net_arp_wait *arp_wait,
                               struct net_ping_wait *ping_wait,
                               struct net_udp_wait *udp_wait,
                               struct net_tcp_wait *tcp_wait)
 {
-#ifdef CONFIG_WLAN
+#ifdef CONFIG_CFG80211
     struct net_interface *iface = net_interface_get(ns, ifindex);
-    if (iface && !net_wlan_frame_allowed(iface->wlan, frame, len)) return;
+    if (iface && !cfg80211_frame_allowed(iface->wlan, frame, len)) return;
 #endif
     net_packet_input_on(ns, ifindex, frame, len);
     uint16_t type;
@@ -55,15 +57,15 @@ static bool net_poll_veth(struct net_arp_wait *arp_wait)
     struct net_veth_frame *frame = net_veth_receive();
     if (!frame) return false;
     struct net_interface *iface = frame->receiver;
-    struct net_namespace *ns = iface->net_ns;
+    struct net *ns = iface->net_ns;
     uint32_t index = iface->index;
-    if ((!ns || __atomic_load_n(&ns->references, __ATOMIC_ACQUIRE)) &&
+    if ((!ns || check_net(ns)) &&
         net_interface_is_ready(ns, index)) {
-        net_namespace_get(ns);
+        get_net(ns);
         ++iface->counters.rx_packets;
         iface->counters.rx_bytes += frame->length;
         net_process_frame(ns, index, frame->data, frame->length, arp_wait, NULL, NULL, NULL);
-        net_namespace_put(ns);
+        put_net(ns);
     } else {
         ++iface->counters.rx_drops;
     }
@@ -87,9 +89,9 @@ static uint32_t net_poll_next(uint32_t after)
 static bool net_can_receive(uint32_t ifindex)
 {
     if (!net_interface_is_up(NULL, ifindex)) return false;
-#ifdef CONFIG_WLAN
+#ifdef CONFIG_CFG80211
     struct net_interface *iface = net_interface_get(NULL, ifindex);
-    if (iface && iface->wlan) return iface->wlan->association != 0;
+    if (iface && iface->wlan) return iface->wlan->connected;
 #endif
     return true;
 }
@@ -124,7 +126,6 @@ static bool net_poll_frame(uint32_t ifindex, struct net_arp_wait *arp_wait,
 void net_poll_once(struct net_arp_wait *arp_wait, struct net_ping_wait *ping_wait,
                    struct net_udp_wait *udp_wait, struct net_tcp_wait *tcp_wait)
 {
-    net_device_retry_registration();
     (void)net_poll_frame(net_poll_next(net_poll_previous), arp_wait, ping_wait, udp_wait, tcp_wait);
     (void)net_poll_veth(arp_wait);
     (void)net_tcp_service_sockets();
@@ -134,7 +135,6 @@ void net_poll_once(struct net_arp_wait *arp_wait, struct net_ping_wait *ping_wai
 /** @copydoc net_poll_packets */
 void net_poll_packets(void)
 {
-    net_device_retry_registration();
     uint32_t first_idle = 0;
     uint32_t id = net_poll_next(net_poll_previous);
     for (unsigned turn = 0; turn < NET_SYNC_POLL_BUDGET; ++turn) {
@@ -223,10 +223,10 @@ void net_poll_rx_budget(uint32_t budget)
 bool net_tcp_maintenance_due(void)
 {
     bool station_pending = false;
-#ifdef CONFIG_WLAN
-    station_pending = net_wlan_present();
+#ifdef CONFIG_CFG80211
+    station_pending = cfg80211_has_devices();
 #endif
-    return (net_device_registration_pending() || net_tcp_maintenance_pending() ||
+    return (net_tcp_maintenance_pending() ||
             net_ipv6_maintenance_pending() || net_veth_pending() || station_pending) &&
         (!net_tcp_maintenance_tick_valid ||
          time_ticks() != net_tcp_maintenance_last_tick);
@@ -245,12 +245,12 @@ void net_tcp_maintenance(void)
     net_tcp_maintenance_last_tick = time_ticks();
 
     bool station_pending = false;
-#ifdef CONFIG_WLAN
-    station_pending = net_wlan_present();
-    if (station_pending) net_wlan_service();
+#ifdef CONFIG_CFG80211
+    station_pending = cfg80211_has_devices();
+    if (station_pending) cfg80211_process_rdev_events();
 #endif
     for (uint32_t i = 0; i < NET_TCP_MAINTENANCE_POLL_BUDGET &&
-         (net_device_registration_pending() || net_tcp_maintenance_pending() ||
+         (net_tcp_maintenance_pending() ||
           net_ipv6_maintenance_pending() || net_veth_pending() || station_pending); ++i) {
         net_poll_once(0, 0, 0, 0);
     }

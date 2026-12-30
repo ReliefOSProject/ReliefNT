@@ -267,7 +267,7 @@ struct storage_ext4_operations {
     int (*fiemap)(struct storage_volume *,uint64_t,uint64_t,uint64_t,struct storage_ext4_fiemap_extent *,uint32_t,uint32_t *);
     int (*getxattr)(struct storage_volume *,uint64_t,const char *,void *,uint32_t,uint32_t *);
     int (*setxattr)(struct storage_volume *,uint64_t,const char *,const void *,uint32_t,uint32_t);
-    int (*statfs)(struct storage_volume *,struct linux_statfs_abi *);
+    int (*statfs)(struct storage_volume *,struct kstatfs *);
 };
 extern const struct storage_ext4_operations storage_ext4_ops;
 /** @brief Commit/checkpoint native journal data before flushing its dirty cache.

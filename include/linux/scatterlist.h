@@ -5,7 +5,7 @@
 #include <linux/types.h>
 #include <reliefnt/mm.h>
 
-/* Tables are linear allocations. Page-backed entries borrow the supplied
+/* Tables may span chained chunks. Page-backed entries borrow the supplied
  * page. sg_set_buf embeds the direct-mapped page view in the stable entry. */
 struct scatterlist {
     unsigned long page_link;
@@ -27,11 +27,26 @@ struct sg_table {
 #define sg_dma_len(sg) ((sg)->dma_length)
 
 static inline bool sg_is_last(const struct scatterlist *sg) { return sg->page_link & SG_END; }
-static inline void sg_mark_end(struct scatterlist *sg) { sg->page_link |= SG_END; }
+static inline bool sg_is_chain(const struct scatterlist *sg) { return sg->page_link & SG_CHAIN; }
+static inline struct scatterlist *sg_chain_ptr(const struct scatterlist *sg)
+{
+    return (struct scatterlist *)(sg->page_link & ~SG_PAGE_LINK_MASK);
+}
+static inline void sg_chain(struct scatterlist *prev, unsigned int count, struct scatterlist *next)
+{
+    prev[count - 1] = (struct scatterlist){ .page_link = (unsigned long)next | SG_CHAIN };
+}
+static inline void sg_mark_end(struct scatterlist *sg)
+{
+    sg->page_link = (sg->page_link & ~SG_CHAIN) | SG_END;
+}
 static inline void sg_unmark_end(struct scatterlist *sg) { sg->page_link &= ~SG_END; }
 static inline struct scatterlist *sg_next(struct scatterlist *sg)
 {
-    return sg_is_last(sg) ? NULL : sg + 1;
+    if (sg_is_last(sg))
+        return NULL;
+    ++sg;
+    return sg_is_chain(sg) ? sg_chain_ptr(sg) : sg;
 }
 static inline struct page *sg_page(const struct scatterlist *sg)
 {
@@ -81,4 +96,7 @@ static inline int sg_alloc_table_from_pages(struct sg_table *sgt, struct page **
     return sg_alloc_table_from_pages_segment(sgt, pages, n_pages, offset, size, UINT32_MAX, gfp);
 }
 void sg_free_table(struct sg_table *table);
+int sg_alloc_table_chained(struct sg_table *table, int nents, struct scatterlist *first_chunk,
+                           unsigned int nents_first_chunk);
+void sg_free_table_chained(struct sg_table *table, unsigned int nents_first_chunk);
 #endif

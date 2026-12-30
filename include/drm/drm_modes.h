@@ -40,6 +40,15 @@ struct drm_display_mode {
 #define DRM_MODE_MATCH_FLAGS (1u << 2)
 #define DRM_MODE_MATCH_3D_FLAGS (1u << 3)
 #define DRM_MODE_MATCH_ASPECT_RATIO (1u << 4)
+#define DRM_MODE(n, t, clk, w, hs, he, ht, sk, h, vs, ve, vt, scan, f) \
+    .name = n, .type = (t), .clock = (clk), .flags = (f), \
+    .hdisplay = (w), .hsync_start = (hs), .hsync_end = (he), .htotal = (ht), .hskew = (sk), \
+    .vdisplay = (h), .vsync_start = (vs), .vsync_end = (ve), .vtotal = (vt), .vscan = (scan)
+
+void drm_mode_sort(struct list_head *mode_list);
+void drm_set_preferred_mode(struct drm_connector *connector, int hpref, int vpref);
+struct drm_display_mode *drm_cvt_mode(struct drm_device *dev, int hdisplay, int vdisplay,
+                                       int vrefresh, bool reduced, bool interlaced, bool margins);
 struct drm_display_mode *drm_mode_create(struct drm_device *dev);
 void drm_mode_destroy(struct drm_device *dev, struct drm_display_mode *mode);
 void drm_mode_copy(struct drm_display_mode *dst, const struct drm_display_mode *src);

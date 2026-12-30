@@ -3,6 +3,21 @@
 #define RELIEFNT_DRIVERS_NET_ETHERNET_H
 #include <linux/etherdevice.h>
 #include <linux/pci.h>
+#include <linux/printk.h>
+
+/* Never return direct-mapped pages to the allocator while an unresponsive
+ * function could still bus-master them. Failed devices cannot be rebound. */
+static inline bool net_dma_stopped(struct pci_dev *pdev)
+{
+    u16 command;
+    pci_clear_master(pdev);
+    if (!pci_read_config_word(pdev, PCI_COMMAND, &command) &&
+        !(command & PCI_COMMAND_MASTER) && pci_wait_for_pending_transaction(pdev))
+        return true;
+    __atomic_store_n(&pdev->error_state, pci_channel_io_perm_failure, __ATOMIC_RELEASE);
+    pr_err("%s DMA still active, keeping coherent buffers reserved\n", pci_name(pdev));
+    return false;
+}
 
 /** @brief Try one masked PCI message source. Zero selects polling. */
 static inline unsigned int ethernet_request_irq(struct pci_dev *pdev, unsigned int types,
@@ -23,30 +38,6 @@ static inline void ethernet_free_irq(struct pci_dev *pdev, unsigned int irq, voi
     pci_free_irq_vectors(pdev);
 }
 
-/* The remaining BAR and IRQ helpers still take a scalar PCI identity. */
-static inline struct reliefos_driver_pci_device ethernet_pci_identity(const struct pci_dev *pdev)
-{
-    return (struct reliefos_driver_pci_device){
-        .bus = pdev->bus->number, .slot = PCI_SLOT(pdev->devfn), .function = PCI_FUNC(pdev->devfn),
-        .vendor_id = pdev->vendor, .device_id = pdev->device, .header_type = pdev->hdr_type,
-        .class_code = pdev->class >> 16, .subclass = pdev->class >> 8, .prog_if = pdev->class,
-    };
-}
-
-static inline int ethernet_open(struct net_device *dev)
-{
-    napi_enable(dev->napi);
-    netif_start_queue(dev);
-    return 0;
-}
-
-static inline int ethernet_stop(struct net_device *dev)
-{
-    netif_stop_queue(dev);
-    napi_disable(dev->napi);
-    return 0;
-}
-
 /* These rings copy outgoing data to coherent buffers before returning.
  * A full ring is the one path on which the caller keeps the skb. */
 static inline netdev_tx_t ethernet_tx_complete(struct net_device *dev, struct sk_buff *skb,
@@ -54,7 +45,6 @@ static inline netdev_tx_t ethernet_tx_complete(struct net_device *dev, struct sk
 {
     if (result == -EAGAIN) return NETDEV_TX_BUSY;
     if (result) {
-        dev->tx_error = result;
         ++dev->stats.tx_dropped;
         ++dev->stats.tx_errors;
         dev_kfree_skb_any(skb);
@@ -70,7 +60,7 @@ static inline netdev_tx_t ethernet_tx_complete(struct net_device *dev, struct sk
 static inline struct sk_buff *ethernet_rx_buffer(struct napi_struct *napi, unsigned int size)
 {
     if (!napi->skb) napi->skb = napi_alloc_skb(napi, size);
-    if (!napi->skb) napi->poll_error = -ENOMEM;
+    if (!napi->skb) ++napi->dev->stats.rx_dropped;
     return napi->skb;
 }
 
@@ -80,7 +70,6 @@ static inline void ethernet_rx_complete(struct napi_struct *napi, int result, un
     struct sk_buff *skb = napi->skb;
     if (result < 0 || length < ETH_HLEN || length > (unsigned int)skb_tailroom(skb)) {
         ++dev->stats.rx_errors;
-        napi->poll_error = result < 0 ? result : -EBADMSG;
         return;
     }
     napi->skb = NULL;

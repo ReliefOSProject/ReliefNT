@@ -1,6 +1,8 @@
 /* SPDX-License-Identifier: Apache-2.0 */
-#ifndef RELIEFNT_LINUX_PCI_IDS_H
-#define RELIEFNT_LINUX_PCI_IDS_H
+#ifndef _LINUX_PCI_IDS_H
+#define _LINUX_PCI_IDS_H
+
+#define PCI_VENDOR_ID_INTEL          0x8086
 
 /* PCI-SIG storage class codes. The 24-bit forms include the programming interface. */
 #define PCI_BASE_CLASS_STORAGE       0x01
@@ -15,4 +17,22 @@
 #define PCI_CLASS_STORAGE_EXPRESS    0x010802
 #define PCI_CLASS_STORAGE_OTHER      0x0180
 
+#define PCI_BASE_CLASS_BRIDGE        0x06
+#define PCI_CLASS_BRIDGE_HOST        0x0600
+#define PCI_CLASS_BRIDGE_PCI         0x0604
+#define PCI_CLASS_BRIDGE_CARDBUS     0x0607
+#define PCI_CLASS_SYSTEM_PIC         0x0800
+#define PCI_BASE_CLASS_SERIAL        0x0c
+#define PCI_CLASS_SERIAL_USB         0x0c03
+#define PCI_CLASS_SERIAL_USB_UHCI    0x0c0300
+#define PCI_CLASS_SERIAL_USB_OHCI    0x0c0310
+#define PCI_CLASS_SERIAL_USB_EHCI    0x0c0320
+#define PCI_CLASS_SERIAL_USB_XHCI    0x0c0330
+#define PCI_CLASS_NETWORK_ETHERNET   0x0200
+#define PCI_CLASS_NETWORK_OTHER      0x0280
+#define PCI_CLASS_DISPLAY_VGA        0x0300
+#define PCI_CLASS_MULTIMEDIA_AUDIO   0x0401
+#define PCI_CLASS_MULTIMEDIA_HD_AUDIO 0x0403
+
+#define PCI_VENDOR_ID_REDHAT_QUMRANET 0x1af4
 #endif

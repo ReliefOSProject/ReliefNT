@@ -18,6 +18,19 @@ struct device_mmap_pages {
     struct mapped_page pages[];
 };
 
+/* Called after every alias has lost its PTE and the TLB shootdown finished.
+ * Forked views share this table, so releasing the same slot twice is harmless. */
+void device_vma_invalidate_pages(struct device_mmap_pages *backing,
+                                 unsigned long first, unsigned long count)
+{
+    if (!backing || first >= backing->count || count > backing->count - first) return;
+    for (unsigned long i = first; i < first + count; ++i) {
+        struct page *page = backing->pages[i].page;
+        backing->pages[i] = (struct mapped_page){0};
+        if (page) put_page(page);
+    }
+}
+
 static int allocate_backing(struct vm_area_struct *vma)
 {
     if (vma->native_pages) return 0;
@@ -226,7 +239,6 @@ int device_vma_fault(struct task_vma *vma, uint64_t address, bool write)
     if (view.native_pages) {
         if (index >= view.native_pages->count) return -EFAULT;
         entry = &view.native_pages->pages[index];
-        if (entry->phys) return 0;
     }
     struct vm_fault vmf = {
         .vma = &view, .address = page, .real_address = address, .gfp_mask = GFP_KERNEL,
@@ -246,6 +258,7 @@ int device_vma_fault(struct task_vma *vma, uint64_t address, bool write)
             if (phys && phys == device_mapping_physical(view.native_mapping, index << PAGE_SHIFT))
                 ret = 0;
         } else if (phys && !(phys & (PAGE_SIZE - 1))) {
+            if (entry->page) put_page(entry->page);
             *entry = (struct mapped_page){.page = vmf.page, .phys = phys};
             return 0;
         }

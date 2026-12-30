@@ -2,7 +2,7 @@
 #ifndef RELIEFNT_RECLAIM_INTERNAL_H
 #define RELIEFNT_RECLAIM_INTERNAL_H
 #include <reliefnt/types.h>
-struct task;
+struct task_struct;
 /** @brief Advance the serialized OOM selector or victim-retirement scan.
  * @param budget Maximum inspected slots or PTE steps, capped at 32.
  * @return -EAGAIN for further progress, -EINPROGRESS while a victim remains,
@@ -17,12 +17,12 @@ int memory_oom_advance(uint32_t budget);
 /** @brief Publish one optional refill wait; bounded separately from faults.
  * @param task Current admitted task. @return -EAGAIN if blocked, else errno.
  */
-int memory_headroom_wait(struct task *task);
+int memory_headroom_wait(struct task_struct *task);
 /** @brief Detach only this task's headroom/fault-owned pressure queue link.
  * @param task Execution-owned task, nullable. No cursor or stall reset; an
  * unrelated wait on the common pressure queue is not detached.
  */
-void memory_headroom_unlink(struct task *task);
+void memory_headroom_unlink(struct task_struct *task);
 #endif
 enum pressure_stall_cause { PRESSURE_STALL_NONE, PRESSURE_STALL_STORAGE, PRESSURE_STALL_VICTIM };
 /** @brief Reclaim a real frame for a low-free fault, permitting OOM selection.

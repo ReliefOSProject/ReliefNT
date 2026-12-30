@@ -19,9 +19,7 @@ EXPORT_SYMBOL(get_file);
  */
 long file_count(const struct file *file)
 {
-    const struct task_file *backing =
-        (const struct task_file *)((const char *)file - offsetof(struct task_file, filp));
-    return backing->references;
+    return atomic_long_read(&file->f_count);
 }
 EXPORT_SYMBOL(file_count);
 
@@ -40,9 +38,9 @@ EXPORT_SYMBOL(fput);
  * @param fd Native unsigned descriptor. @param raw Include O_PATH.
  * @return One pinned file, or NULL on absent descriptor or failed promotion.
  */
-static struct file *get_fd_file(struct task *task, unsigned int fd, bool raw)
+static struct file *get_fd_file(struct task_struct *task, unsigned int fd, bool raw)
 {
-    if (!task || fd >= SCHED_NR_OPEN)
+    if (!task || fd >= sysctl_nr_open_max)
         return NULL;
     struct task_file *file = task_file_for_fd(task, (int)fd);
     if (!file || (!raw && (file->flags & TASK_FILE_FLAG_PATH)))
@@ -58,7 +56,7 @@ static struct file *get_fd_file(struct task *task, unsigned int fd, bool raw)
 /** @brief Pin a descriptor, including O_PATH, from a live borrowed task.
  * @param task Borrowed task. @param fd Descriptor. @return File for fput or NULL.
  */
-struct file *fget_task(struct task *task, unsigned int fd)
+struct file *fget_task(struct task_struct *task, unsigned int fd)
 {
     return get_fd_file(task, fd, true);
 }

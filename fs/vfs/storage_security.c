@@ -3,7 +3,7 @@
 #include "storage_backend.h"
 #include "../../block/core/storage_internal.h"
 
-int storage_backend_permissions(void *context, const struct vfs_path *path,
+int storage_backend_permissions(void *context, const struct path *path,
                                 struct reliefos_permissions *value, bool write)
 {
     struct storage_volume *volume = context;

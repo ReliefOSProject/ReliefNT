@@ -28,7 +28,7 @@
 
 #define ISO9660_PVD_LBA 16u
 #define EXT2_SUPERBLOCK_OFFSET 1024u
-#define EXT2_SUPER_MAGIC 0xef53u
+#include <uapi/linux/magic.h>
 #define EXT2_ROOT_INO 2u
 #define EXT2_GOOD_OLD_REV 0u
 #define EXT2_DYNAMIC_REV 1u

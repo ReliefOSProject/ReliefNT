@@ -14,7 +14,7 @@
  * bytes in abstract names survive unchanged; user bytes belong to the scope
  * or are freed before provider I/O. Caller puts out->object. No locks span I/O.
  */
-int syscall_unix_address(struct vfs_namespace *ns,struct task *task,uint64_t address,
+int syscall_unix_address(struct mnt_namespace *ns,struct task_struct *task,uint64_t address,
                              uint32_t length,int mode,struct unix_address *out)
 {
     if(!out)return -RELIEFOS_EINVAL;*out=(struct unix_address){0};

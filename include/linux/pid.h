@@ -3,6 +3,10 @@
 #define RELIEFNT_LINUX_PID_H
 #include <linux/sched.h>
 #include <linux/refcount.h>
+#include <linux/threads.h>
+
+#define RESERVED_PIDS 300
+extern int pid_max, pid_max_min, pid_max_max;
 
 enum pid_type { PIDTYPE_PID, PIDTYPE_TGID, PIDTYPE_PGID, PIDTYPE_SID, PIDTYPE_MAX };
 struct upid {

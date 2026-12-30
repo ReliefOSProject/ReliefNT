@@ -1,7 +1,8 @@
 /* SPDX-License-Identifier: Apache-2.0 */
+#include <reliefnt/lock.h>
 #include "../user/memory_internal.h"
 #include "internal.h"
-#include <reliefnt/futex.h>
+#include <linux/futex.h>
 #include <reliefnt/memcg.h>
 #include <reliefnt/shmem_page.h>
 
@@ -69,14 +70,14 @@ uint64_t swap_shmem_resident_count(void)
  * synchronize its TLB before handing the frame to the block provider. On a
  * write error an absent PTE simply faults from the still-resident backing. */
 static bool visit_aliases(struct shmem_page *backing, bool unmap,
-                         bool (*exclude)(const struct address_space *, uint64_t),
-                         const struct address_space *exclude_mm)
+                         bool (*exclude)(const struct mm_struct *, uint64_t),
+                         const struct mm_struct *exclude_mm)
 {
     for (uint32_t i = 0;; ++i) {
-        struct task *task = sched_task_at(i);
+        struct task_struct *task = sched_task_at(i);
         if (!task) break;
         if (task->kind != TASK_KIND_USER || (task->flags & TASK_FLAG_RESOURCES_RELEASED)) continue;
-        struct address_space *as = sched_task_as(task);
+        struct mm_struct *as = sched_task_as(task);
         for (uint32_t j = 0; j < sched_task_vma_capacity(task); ++j) {
             const struct task_vma *vma = sched_task_vma_at(task, j);
             if (!vma || vma->used != 1) continue;
@@ -94,8 +95,8 @@ static bool visit_aliases(struct shmem_page *backing, bool unmap,
     return true;
 }
 
-int swap_shmem_reclaim(bool (*exclude)(const struct address_space *, uint64_t),
-                       const struct address_space *exclude_mm, const struct cgroup *group)
+int swap_shmem_reclaim(bool (*exclude)(const struct mm_struct *, uint64_t),
+                       const struct mm_struct *exclude_mm, const struct cgroup *group)
 {
     struct shmem_page *page = resident_pages;
     if (!page) return 0;
@@ -144,7 +145,7 @@ int swap_shmem_drain(struct swap_area *area)
     return result ? result : 1;
 }
 
-static struct shmem_page *lookup_page(struct task *task, const struct task_vma *vma, uint64_t page)
+static struct shmem_page *lookup_page(struct task_struct *task, const struct task_vma *vma, uint64_t page)
 {
     if (vma->flags & TASK_VMA_FLAG_SYSV_SHM) return sysv_shm_backing_page(vma, page);
     if ((vma->flags & (TASK_VMA_FLAG_ANON | TASK_VMA_FLAG_SHARED)) ==
@@ -156,7 +157,7 @@ static struct shmem_page *lookup_page(struct task *task, const struct task_vma *
     return NULL;
 }
 
-int swap_shmem_fault(struct task *task, uint64_t page, uint64_t error, bool prefault)
+int swap_shmem_fault(struct task_struct *task, uint64_t page, uint64_t error, bool prefault)
 {
     struct task_vma *vma = task_vma_containing(task, page, page + PAGE_SIZE);
     if (!vma) return 0;
@@ -171,7 +172,7 @@ int swap_shmem_fault(struct task *task, uint64_t page, uint64_t error, bool pref
     bool shared = (vma->flags & TASK_VMA_FLAG_SHARED) != 0;
     if (shared) flags |= RELIEFNT_PAGE_SHARED;
     if (vma->prot & LINUX_PROT_WRITE) flags |= shared ? RELIEFNT_PAGE_WRITABLE : RELIEFNT_PAGE_COW;
-    struct address_space *as = sched_task_as(task);
+    struct mm_struct *as = sched_task_as(task);
     mm_retain_page(backing->physical);
     if (!address_space_map_user_page(as, page, backing->physical, flags)) {
         mm_free_page(backing->physical);

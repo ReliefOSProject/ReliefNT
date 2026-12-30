@@ -1,8 +1,12 @@
 /* SPDX-License-Identifier: Apache-2.0 */
+#include <linux/irqflags.h>
+#include <asm/processor.h>
 #include "internal.h"
 #include <reliefnt/export.h>
 #include <reliefnt/kmsg.h>
-#include <reliefnt/serial.h>
+#include <linux/console.h>
+#include <linux/printk.h>
+#include <linux/sprintf.h>
 
 #define CONSOLE_LOG_MESSAGE_BYTES 768u
 #define CONSOLE_LOG_RECORD_BYTES (CONSOLE_LOG_MESSAGE_BYTES + 96u)
@@ -273,25 +277,25 @@ static void publish_line(enum console_log_level level, uint64_t uptime,
         log_store_bytes(record, line.length);
         if (log_screen || level == CONSOLE_LOG_FATAL) console_emit_display(record, line.length);
     }
-    if (level == CONSOLE_LOG_FATAL) serial_write_emergency(record, line.length);
-    else if (log_serial) {
-        if (console_service_logs_only) serial_tx_record(record, line.length, level >= CONSOLE_LOG_WARN);
-        else serial_write(record);
-    }
+    if (level == CONSOLE_LOG_FATAL || log_serial)
+        call_console_drivers(record, line.length, !console_service_logs_only || level >= CONSOLE_LOG_WARN);
 }
 
 /** @brief Publish formatted lines to the kernel log and enabled display sinks.
  * @param level Native log severity. @param text Borrowed formatted bytes.
- * @param length Number of formatted bytes. @param kernel_record Retain native
- * records in kmsg even when quiet. Userspace writes already have a record.
+ * @param length Number of formatted bytes. @param priority Linux syslog priority,
+ * or a negative value for output already recorded in the kernel log.
  */
 static void console_publish(enum console_log_level level, const char *text, size_t length,
-                            bool kernel_record)
+                            int priority)
 {
     uint64_t uptime = time_uptime_us();
-    bool display = console_log_enabled(level);
+    bool kernel_record = priority >= 0;
+    bool display = kernel_record ? (!priority || (((unsigned)priority & 7) < loglevel &&
+                   (log_screen || log_serial))) : console_log_enabled(level);
     if (!display && !kernel_record) return;
-    uint64_t flags = kernel_irq_save();
+    unsigned long flags;
+    local_irq_save(flags);
     uint32_t cpu = smp_current_cpu();
     bool acquired = false;
     bool owned = __atomic_load_n(&console_log_owner, __ATOMIC_RELAXED) == cpu;
@@ -304,7 +308,7 @@ static void console_publish(enum console_log_level level, const char *text, size
             }
             if (acquired || level == CONSOLE_LOG_FATAL) break;
             smp_membarrier_poll();
-            __asm__ volatile("pause" ::: "memory");
+            cpu_relax();
         } while (!acquired);
         owned = acquired;
     }
@@ -313,12 +317,12 @@ static void console_publish(enum console_log_level level, const char *text, size
         while (end < length && text[end] != '\n') ++end;
         size_t line_length = end - from;
         if (line_length && text[end - 1u] == '\r') --line_length;
-        if (kernel_record && owned) kmsg_append(priorities[level], uptime, text + from, line_length);
+        if (kernel_record && owned) kmsg_append(priority, uptime, text + from, line_length);
         if (display) publish_line(level, uptime, text + from, line_length, owned);
         from = end + 1u;
     }
     if (acquired) __atomic_store_n(&console_log_owner, UINT32_MAX, __ATOMIC_RELEASE);
-    kernel_irq_restore(flags);
+    local_irq_restore(flags);
 }
 
 void console_vlog(enum console_log_level level, const char *fmt, va_list arguments)
@@ -327,7 +331,7 @@ void console_vlog(enum console_log_level level, const char *fmt, va_list argumen
     char message[CONSOLE_LOG_MESSAGE_BYTES];
     struct log_format output = {.data = message, .capacity = sizeof(message)};
     format_message(&output, fmt, arguments);
-    console_publish(normalize_level(level), message, output.length, true);
+    console_publish(normalize_level(level), message, output.length, priorities[normalize_level(level)]);
 }
 
 void console_log(enum console_log_level level, const char *fmt, ...)
@@ -372,8 +376,45 @@ void console_write_len(const char *text, size_t length)
     while (length) {
         size_t chunk = length < sizeof(data) ? length : sizeof(data);
         __builtin_memcpy(data, text, chunk);
-        console_publish(CONSOLE_LOG_INFO, data, chunk, false);
+        console_publish(CONSOLE_LOG_INFO, data, chunk, -1);
         text += chunk;
         length -= chunk;
     }
 }
+
+/** @brief Format a printk record with the original Linux facility and severity. */
+int vprintk_emit(int facility, int level, const struct dev_printk_info *info,
+                 const char *fmt, va_list args)
+{
+    (void)info;
+    int prefix;
+    while ((prefix = printk_get_level(fmt))) {
+        if (level == LOGLEVEL_DEFAULT && prefix != 'c') level = prefix - '0';
+        fmt += 2;
+    }
+    if (level < 0 || level > 7) level = LOGLEVEL_WARNING;
+    enum console_log_level severity = level == LOGLEVEL_EMERG ? CONSOLE_LOG_FATAL :
+        level <= LOGLEVEL_ERR ? CONSOLE_LOG_ERROR : level == LOGLEVEL_WARNING ? CONSOLE_LOG_WARN :
+        level == LOGLEVEL_DEBUG ? CONSOLE_LOG_DEBUG : CONSOLE_LOG_INFO;
+    char message[CONSOLE_LOG_MESSAGE_BYTES];
+    int length = vscnprintf(message, sizeof(message), fmt, args);
+    if (length > 0) console_publish(severity, message, length, ((facility & 0x1f) << 3) | level);
+    return length;
+}
+EXPORT_SYMBOL(vprintk_emit);
+
+int vprintk(const char *fmt, va_list args)
+{
+    return vprintk_emit(0, LOGLEVEL_DEFAULT, NULL, fmt, args);
+}
+EXPORT_SYMBOL(vprintk);
+
+int _printk(const char *fmt, ...)
+{
+    va_list args;
+    va_start(args, fmt);
+    int length = vprintk(fmt, args);
+    va_end(args);
+    return length;
+}
+EXPORT_SYMBOL(_printk);

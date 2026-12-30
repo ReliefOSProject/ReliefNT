@@ -1,3 +1,4 @@
+#include <linux/spinlock.h>
 #include "pcm_internal.h"
 #include "pcm_formats.h"
 #include <reliefnt/mm.h>
@@ -93,8 +94,15 @@ void audio_pcm_runtime_init(struct audio_pcm *pcm)
         for (unsigned j = 0; j <= AUDIO_SUBFORMAT_MSBITS_MAX; ++j)
             if (ext->subformats[i] & (1u << j)) hw.subformats |= 1u << pcm_subformat(j);
     }
+    struct snd_pcm_hw_constraints constraints = pcm->runtime.hw_constraints;
+    if (!pcm->substream.pstr) {
+        __builtin_memset(constraints.masks, 0xff, sizeof(constraints.masks));
+        for (unsigned int i = 0; i < sizeof(constraints.intervals) / sizeof(*constraints.intervals); ++i)
+            constraints.intervals[i].max = UINT_MAX;
+    } else hw = pcm->runtime.hw;
     void *driver = pcm->runtime.private_data;
     pcm->runtime = (struct snd_pcm_runtime){
+        .hw_constraints = constraints,
         .state = SNDRV_PCM_STATE_OPEN, .hw = hw, .status = &pcm->status,
         .control = &pcm->control, .boundary = 1, .private_data = driver,
     };
@@ -127,6 +135,14 @@ void audio_pcm_apply_hw(struct audio_pcm *pcm)
     if (!caps->buffer_bytes_max || hw->buffer_bytes_max < caps->buffer_bytes_max)
         caps->buffer_bytes_max = hw->buffer_bytes_max > AUDIO_PCM_BUFFER_BYTES ?
                                  AUDIO_PCM_BUFFER_BYTES : hw->buffer_bytes_max;
+    if (hw->subformats) {
+        for (unsigned int i = 0; i < 6; ++i) {
+            if (ext->format_bits[i] != AUDIO_FORMAT_S32_LE) continue;
+            ext->subformats[i] = 0;
+            for (unsigned int j = 0; j <= AUDIO_SUBFORMAT_MSBITS_MAX; ++j)
+                if (hw->subformats & (1U << pcm_subformat(j))) ext->subformats[i] |= 1U << j;
+        }
+    }
     ext->period_count_min = hw->periods_min;
     ext->period_count_max = hw->periods_max;
     pcm->caps = *caps;
@@ -162,7 +178,8 @@ static int configure_substream(struct audio_pcm *pcm, const struct audio_params_
     pcm_set_interval(&hw, SNDRV_PCM_HW_PARAM_BUFFER_BYTES, p->buffer_frames * p->frame_bytes);
     pcm_set_interval(&hw, SNDRV_PCM_HW_PARAM_PERIOD_TIME, (uint64_t)p->period_frames * 1000000 / p->rate);
     pcm_set_interval(&hw, SNDRV_PCM_HW_PARAM_BUFFER_TIME, (uint64_t)p->buffer_frames * 1000000 / p->rate);
-    return audio_stream_hw_params(pcm->stream, &hw);
+    int err = snd_pcm_hw_apply_rules(&pcm->runtime, &hw);
+    return err < 0 ? err : audio_stream_hw_params(pcm->stream, &hw);
 }
 
 static int audio_pcm_validate(const struct audio_pcm *pcm, const struct audio_params *params,
@@ -206,9 +223,9 @@ static int audio_pcm_hw_params_selected(struct audio_pcm *pcm,
     int ret = audio_pcm_live_state(pcm, &state);
     if (ret) return ret;
     uint64_t mapping_flags;
-    kernel_spin_lock_irqsave(&pcm->lock, &mapping_flags);
+    raw_spin_lock_irqsave(&pcm->lock, mapping_flags);
     uint32_t mapping_refs = pcm->data_refs;
-    kernel_spin_unlock_irqrestore(&pcm->lock, mapping_flags);
+    raw_spin_unlock_irqrestore(&pcm->lock, mapping_flags);
     if (mapping_refs) return -EBADFD;
     if (state != AUDIO_PCM_OPEN && state != AUDIO_PCM_SETUP && state != AUDIO_PCM_PREPARED)
         return -EBADFD;
@@ -232,18 +249,18 @@ static int audio_pcm_hw_params_selected(struct audio_pcm *pcm,
     if (ret) return ret;
     uint64_t dma_bus = mm_virt_to_phys(buffer);
     uint64_t flags;
-    kernel_spin_lock_irqsave(&pcm->lock, &flags);
+    raw_spin_lock_irqsave(&pcm->lock, flags);
     /* A device may have installed an IOMMU/bus address for this same backing.
      * Keep it across format renegotiation; mmap still translates the CPU alias
      * independently to the physical pages that user page tables must map. */
     if (pcm->dma.kernel == buffer && pcm->dma.bus) dma_bus = pcm->dma.bus;
     if (!dma_bus) {
-        kernel_spin_unlock_irqrestore(&pcm->lock, flags);
+        raw_spin_unlock_irqrestore(&pcm->lock, flags);
         kernel_free(new_storage);
         return -EFAULT;
     }
     if (!audio_pcm_connected_locked(pcm)) {
-        kernel_spin_unlock_irqrestore(&pcm->lock, flags);
+        raw_spin_unlock_irqrestore(&pcm->lock, flags);
         kernel_free(new_storage);
         return -ENODEV;
     }
@@ -255,14 +272,14 @@ static int audio_pcm_hw_params_selected(struct audio_pcm *pcm,
         rt->dma_area = buffer;
         rt->dma_addr = dma_bus;
         rt->dma_bytes = bytes;
-        kernel_spin_unlock_irqrestore(&pcm->lock, flags);
+        raw_spin_unlock_irqrestore(&pcm->lock, flags);
         ret = configure_substream(pcm, selection, access, format);
-        kernel_spin_lock_irqsave(&pcm->lock, &flags);
+        raw_spin_lock_irqsave(&pcm->lock, flags);
         if (ret) {
             rt->dma_area = old_area;
             rt->dma_addr = old_addr;
             rt->dma_bytes = old_bytes;
-            kernel_spin_unlock_irqrestore(&pcm->lock, flags);
+            raw_spin_unlock_irqrestore(&pcm->lock, flags);
             kernel_free(new_storage);
             return ret;
         }
@@ -272,7 +289,7 @@ static int audio_pcm_hw_params_selected(struct audio_pcm *pcm,
                 pcm->extended_storage = new_storage;
                 pcm->extended_buffer = buffer;
             }
-            kernel_spin_unlock_irqrestore(&pcm->lock, flags);
+            raw_spin_unlock_irqrestore(&pcm->lock, flags);
             return -ENODEV;
         }
     }
@@ -316,7 +333,7 @@ static int audio_pcm_hw_params_selected(struct audio_pcm *pcm,
     audio_pcm_reset_locked(pcm);
     pcm->runtime.state = AUDIO_PCM_SETUP;
     audio_pcm_publish_locked(pcm);
-    kernel_spin_unlock_irqrestore(&pcm->lock, flags);
+    raw_spin_unlock_irqrestore(&pcm->lock, flags);
     return 0;
 }
 
@@ -343,10 +360,10 @@ int audio_pcm_format_caps(struct audio_pcm *pcm, struct audio_format_caps *caps)
 {
     if (!pcm || !caps) return -EINVAL;
     uint64_t flags;
-    kernel_spin_lock_irqsave(&pcm->lock, &flags);
+    raw_spin_lock_irqsave(&pcm->lock, flags);
     int ret = pcm->live ? 0 : -ENODEV;
     if (!ret) *caps = pcm->format_caps;
-    kernel_spin_unlock_irqrestore(&pcm->lock, flags);
+    raw_spin_unlock_irqrestore(&pcm->lock, flags);
     return ret;
 }
 
@@ -384,31 +401,31 @@ int audio_pcm_hw_free(struct audio_pcm *pcm)
 {
     if (!pcm) return -EINVAL;
     uint64_t flags;
-    kernel_spin_lock_irqsave(&pcm->lock, &flags);
+    raw_spin_lock_irqsave(&pcm->lock, flags);
     if (!audio_pcm_connected_locked(pcm)) {
         audio_pcm_publish_locked(pcm);
-        kernel_spin_unlock_irqrestore(&pcm->lock, flags);
+        raw_spin_unlock_irqrestore(&pcm->lock, flags);
         return -ENODEV;
     }
     if (pcm->data_refs || (pcm->runtime.state != AUDIO_PCM_SETUP &&
                               pcm->runtime.state != AUDIO_PCM_PREPARED)) {
         audio_pcm_publish_locked(pcm);
-        kernel_spin_unlock_irqrestore(&pcm->lock, flags);
+        raw_spin_unlock_irqrestore(&pcm->lock, flags);
         return -EBADFD;
     }
     enum audio_pcm_state state = pcm->runtime.state;
     audio_pcm_publish_locked(pcm);
-    kernel_spin_unlock_irqrestore(&pcm->lock, flags);
+    raw_spin_unlock_irqrestore(&pcm->lock, flags);
     int ret = state == AUDIO_PCM_PREPARED
         ? audio_stream_trigger(pcm->stream, AUDIO_STOP) : 0;
     if (!ret && pcm->substream.ops) ret = audio_stream_hw_free(pcm->stream);
-    kernel_spin_lock_irqsave(&pcm->lock, &flags);
+    raw_spin_lock_irqsave(&pcm->lock, flags);
     if (!audio_pcm_connected_locked(pcm)) {
-        kernel_spin_unlock_irqrestore(&pcm->lock, flags);
+        raw_spin_unlock_irqrestore(&pcm->lock, flags);
         return -ENODEV;
     }
     if (ret) {
-        kernel_spin_unlock_irqrestore(&pcm->lock, flags);
+        raw_spin_unlock_irqrestore(&pcm->lock, flags);
         return ret;
     }
     audio_pcm_reset_locked(pcm);
@@ -419,7 +436,7 @@ int audio_pcm_hw_free(struct audio_pcm *pcm)
     audio_pcm_publish_control_locked(pcm);
     ++pcm->generation;
     audio_pcm_publish_locked(pcm);
-    kernel_spin_unlock_irqrestore(&pcm->lock, flags);
+    raw_spin_unlock_irqrestore(&pcm->lock, flags);
     return 0;
 }
 
@@ -445,7 +462,7 @@ int audio_pcm_sw_params(struct audio_pcm *pcm, struct snd_pcm_sw_params *params)
 {
     if (!pcm || !params) return -EINVAL;
     uint64_t flags;
-    kernel_spin_lock_irqsave(&pcm->lock, &flags);
+    raw_spin_lock_irqsave(&pcm->lock, flags);
     int ret = !pcm->live || pcm->runtime.state == AUDIO_PCM_DISCONNECTED ? -ENODEV :
               pcm->runtime.state == AUDIO_PCM_OPEN ? -EBADFD : 0;
     if (!ret && (params->tstamp_mode < 0 || params->tstamp_mode > SNDRV_PCM_TSTAMP_LAST ||
@@ -470,7 +487,7 @@ int audio_pcm_sw_params(struct audio_pcm *pcm, struct snd_pcm_sw_params *params)
         audio_pcm_publish_control_locked(pcm);
         audio_pcm_publish_locked(pcm);
     }
-    kernel_spin_unlock_irqrestore(&pcm->lock, flags);
+    raw_spin_unlock_irqrestore(&pcm->lock, flags);
     return ret;
 }
 
@@ -483,10 +500,10 @@ int audio_pcm_tstamp(struct audio_pcm *pcm, int type)
 {
     if (!pcm || type < 0 || type > SNDRV_PCM_TSTAMP_TYPE_LAST) return -EINVAL;
     uint64_t flags;
-    kernel_spin_lock_irqsave(&pcm->lock, &flags);
+    raw_spin_lock_irqsave(&pcm->lock, flags);
     int ret = pcm->live ? 0 : -ENODEV;
     if (!ret) pcm->runtime.tstamp_type = type;
-    kernel_spin_unlock_irqrestore(&pcm->lock, flags);
+    raw_spin_unlock_irqrestore(&pcm->lock, flags);
     return ret;
 }
 
@@ -499,7 +516,7 @@ int audio_pcm_channel_info(struct audio_pcm *pcm, struct snd_pcm_channel_info *i
 {
     if (!pcm || !info) return -EINVAL;
     uint64_t flags;
-    kernel_spin_lock_irqsave(&pcm->lock, &flags);
+    raw_spin_lock_irqsave(&pcm->lock, flags);
     int ret = !pcm->live ? -ENODEV : !pcm->params.frame_bytes ? -EBADFD :
               info->channel >= pcm->params.channels ? -EINVAL : 0;
     if (!ret) {
@@ -507,6 +524,6 @@ int audio_pcm_channel_info(struct audio_pcm *pcm, struct snd_pcm_channel_info *i
         info->first = info->channel * (pcm->params.frame_bytes / pcm->params.channels) * 8u;
         info->step = pcm->params.frame_bytes * 8u;
     }
-    kernel_spin_unlock_irqrestore(&pcm->lock, flags);
+    raw_spin_unlock_irqrestore(&pcm->lock, flags);
     return ret;
 }

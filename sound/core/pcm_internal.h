@@ -1,6 +1,7 @@
 #ifndef RELIEFNT_SOUND_CORE_PCM_C_INTERNAL_H
 #define RELIEFNT_SOUND_CORE_PCM_C_INTERNAL_H
 
+#include <linux/spinlock.h>
 #include <limits.h>
 #include <sound/pcm.h>
 #include <stddef.h>
@@ -8,8 +9,7 @@
 #include <linux/errno.h>
 #include <linux/time.h>
 #include <reliefnt/time.h>
-#include <reliefnt/audio.h>
-#include <reliefnt/lock.h>
+#include "audio.h"
 #include <reliefnt/heap.h>
 
 #define AUDIO_PCM_MAX 32u
@@ -34,7 +34,6 @@ struct audio_pcm {
     struct audio_params params;
     struct audio_params_ext selected;
     struct audio_format_caps format_caps;
-    uint32_t explicit_format;
     struct audio_dma dma;
     uint8_t *extended_buffer;
     void *extended_storage;
@@ -56,7 +55,7 @@ struct audio_pcm {
     uint32_t close_pending;
     int error;
     struct audio_pcm *link;
-    struct kernel_spinlock lock;
+    raw_spinlock_t lock;
 };
 
 
@@ -67,6 +66,7 @@ int audio_stream_open_pcm(uint32_t card, struct snd_pcm_substream *substream, ui
 int audio_stream_hw_params(uint32_t id, struct snd_pcm_hw_params *params);
 int audio_stream_hw_free(uint32_t id);
 void audio_pcm_runtime_init(struct audio_pcm *pcm);
+int snd_pcm_hw_apply_rules(struct snd_pcm_runtime *runtime, struct snd_pcm_hw_params *params);
 void audio_pcm_apply_hw(struct audio_pcm *pcm);
 
 /** @brief Borrow the allocated PCM ring's CPU alias.

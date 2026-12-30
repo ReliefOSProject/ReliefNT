@@ -4,8 +4,9 @@
 #ifndef RELIEFOS_STORAGE_NVME_H
 #define RELIEFOS_STORAGE_NVME_H
 
+#include <linux/spinlock.h>
 #include <stdint.h>
-#include <reliefnt/lock.h>
+#include <linux/types.h>
 #include "../ata.h"
 #include "hardware.h"
 
@@ -42,14 +43,14 @@ struct nvme_controller {
     uint32_t max_bytes;
     uint64_t cap;
     volatile uint8_t *mmio;
-    uint64_t admin_sq_phys;
-    uint64_t admin_cq_phys;
-    uint64_t io_sq_phys;
-    uint64_t io_cq_phys;
-    uint64_t identify_phys;
-    uint64_t namespace_list_phys;
-    uint64_t io_buffer_phys;
-    uint64_t prp_list_phys;
+    dma_addr_t admin_sq_dma;
+    dma_addr_t admin_cq_dma;
+    dma_addr_t io_sq_dma;
+    dma_addr_t io_cq_dma;
+    dma_addr_t identify_dma;
+    dma_addr_t namespace_list_dma;
+    dma_addr_t io_buffer_dma;
+    dma_addr_t prp_list_dma;
     struct nvme_command *admin_sq;
     struct nvme_completion *admin_cq;
     struct nvme_command *io_sq;
@@ -60,9 +61,9 @@ struct nvme_controller {
     uint64_t *prp_list;
     uint32_t io_buffer_pages;
     char model[41];
-    struct kernel_spinlock lock;
+    raw_spinlock_t lock;
     /* IRQ never takes lock or any filesystem/transport execution lock. */
-    struct kernel_spinlock completion_lock;
+    raw_spinlock_t completion_lock;
     uint32_t irq_handle;
     uint8_t irq_mode;
     bool queues_live,completion_active,completion_done,queue_fault;

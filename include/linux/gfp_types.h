@@ -16,6 +16,8 @@
 #define __GFP_KSWAPD_RECLAIM  (1u << 11)
 #define __GFP_RECLAIM         (__GFP_DIRECT_RECLAIM | __GFP_KSWAPD_RECLAIM)
 #define __GFP_ACCOUNT         (1u << 22)
+#define GFP_NOIO              __GFP_RECLAIM
+#define GFP_NOFS              (__GFP_RECLAIM | __GFP_IO)
 #define GFP_KERNEL            (__GFP_RECLAIM | __GFP_IO | __GFP_FS)
 #define GFP_KERNEL_ACCOUNT   (GFP_KERNEL | __GFP_ACCOUNT)
 #define GFP_ATOMIC            (__GFP_HIGH | __GFP_KSWAPD_RECLAIM)

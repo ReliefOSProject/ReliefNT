@@ -36,8 +36,8 @@ static struct reliefos_flock_entry *syscall_flock_find(const struct task_file *f
         if (!owner && entry->shared_count) owner = entry->shared_owners[0];
         if ((file->node.type == RELIEFOS_FS_TYPE_DEVICE || (file->node.flags & STORAGE_NODE_FLAG_FUSE)) &&
             owner &&
-            (vfs_path_node(&file->path_ref) || vfs_path_node(&owner->path_ref)) &&
-            !vfs_path_same_inode(&file->path_ref, &owner->path_ref))
+            (vfs_path_node(&file->filp.f_path) || vfs_path_node(&owner->filp.f_path)) &&
+            !vfs_path_same_inode(&file->filp.f_path, &owner->filp.f_path))
             continue;
         return entry;
     }
@@ -112,7 +112,7 @@ static bool syscall_flock_conflicts(const struct reliefos_flock_entry *entry,
  */
 int64_t syscall_flock(uint64_t fd_arg, uint32_t operation)
 {
-    struct task *task = sched_current_task();
+    struct task_struct *task = sched_current_task();
     struct task_file *file;
     struct reliefos_flock_entry *entry;
     uint32_t requested;

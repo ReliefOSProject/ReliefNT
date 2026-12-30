@@ -1,11 +1,11 @@
+#include <linux/fs.h>
 #include <linux/errno.h>
 #include <linux/poll.h>
 #include <linux/soundcard.h>
 #include <stdint.h>
 
-#include <reliefnt/audio.h>
-#include <reliefnt/futex.h>
-#include <reliefnt/driver_manager.h>
+#include "audio.h"
+#include <linux/futex.h>
 #include <reliefnt/sched.h>
 #include <reliefnt/usercopy.h>
 #include "usercopy.h"
@@ -24,7 +24,6 @@
 struct audio_oss_file {
     uint32_t used;
     uint32_t card;
-    uint32_t legacy_generation;
     uint32_t devices[2];
     uint32_t rate;
     uint32_t channels;
@@ -80,11 +79,6 @@ static int audio_oss_caps(struct audio_oss_file *state, enum audio_direction dir
     if (!card && audio_default_card(&card) < 0) return -ENODEV;
     for (uint32_t device = 0; device < 8; ++device) {
         if (audio_card_pcm_caps(card, device, direction, caps) < 0) continue;
-        struct audio_format_caps format;
-        int ret = audio_stream_format_caps(card, device, direction, &format);
-        if (!ret) caps->formats &= format.pcm.formats;
-        else if (ret == -EOPNOTSUPP) caps->formats &= ~AUDIO_FORMAT_U8;
-        else return ret;
         state->card = card;
         state->devices[direction] = device;
         return 0;
@@ -145,24 +139,12 @@ static uint64_t audio_oss_core_formats(struct audio_oss_file *state)
 /** @brief Convert core format capability bits into OSS format bits. */
 static int audio_oss_core_oss_formats(struct audio_oss_file *state)
 {
-    if (state && state->legacy_generation) return AFMT_S16_LE;
     uint64_t formats = audio_oss_core_formats(state);
     int result = 0;
     if (formats & AUDIO_FORMAT_S8) result |= AFMT_S8;
     if (formats & AUDIO_FORMAT_S16_LE) result |= AFMT_S16_LE;
     if (formats & AUDIO_FORMAT_U8) result |= AFMT_U8;
     return result;
-}
-
-/** @brief Return the queue of the exact leased legacy backend.
- * @param file Borrowed OSS description. @return Real queued bytes or zero on absence.
- * Task context; the manager pins the generation through hardware get_state.
- */
-static uint32_t audio_oss_driver_queue(const struct audio_oss_file *file)
-{
-    struct reliefos_audio_state state = {0};
-    return file && file->legacy_generation &&
-        !driver_manager_audio_state_bound(file->legacy_generation,&state) ? state.queued_bytes : 0U;
 }
 
 /** @brief Return the configured software queue capacity. */
@@ -291,7 +273,7 @@ static uint32_t audio_oss_pcm_bytes(struct audio_pcm *pcm, int capture)
 static uint32_t audio_oss_queue(const struct audio_oss_file *state)
 {
     if (state && state->playback_pcm) return audio_oss_pcm_bytes(state->playback_pcm, 0);
-    return audio_oss_driver_queue(state);
+    return 0;
 }
 
 /** @brief Snapshot OSS count_info from a core PCM hardware position.
@@ -327,10 +309,6 @@ static int audio_oss_pcm_count(struct audio_pcm *pcm, uint32_t fragment_bytes,
 static int audio_oss_backend_ready(const struct audio_oss_file *state)
 {
     if (!state) return 0;
-    if (state->legacy_generation) {
-        struct reliefos_audio_state hardware;
-        return !driver_manager_audio_state_bound(state->legacy_generation,&hardware);
-    }
     return state->playback_pcm || state->capture_pcm;
 }
 
@@ -350,8 +328,6 @@ static int audio_oss_drop_pcm(struct audio_pcm *pcm)
  */
 static int audio_oss_reconfigure(struct audio_oss_file *state)
 {
-    if (state->legacy_generation)
-        return audio_oss_driver_queue(state) || state->tail_bytes ? -EBUSY : 0;
     int ret = audio_oss_drop_pcm(state->playback_pcm);
     if (!ret) ret = audio_oss_drop_pcm(state->capture_pcm);
     if (ret) return ret;
@@ -369,7 +345,7 @@ static int audio_oss_reconfigure(struct audio_oss_file *state)
  * @return Zero when a racing event requires rechecking, otherwise the parked
  * syscall marker. IRQ notifications cannot be lost between query and sleep.
  */
-static int audio_oss_wait_retry(struct task *task, uint32_t epoch)
+static int audio_oss_wait_retry(struct task_struct *task, uint32_t epoch)
 {
     audio_pcm_wait_current();
     if (audio_pcm_event_epoch() != epoch) {
@@ -387,7 +363,7 @@ static int audio_oss_wait_retry(struct task *task, uint32_t epoch)
  * @param pcm Playback PCM lease retained by the caller.
  * @return Zero, EAGAIN, KERNEL_SYSCALL_BLOCKED, or a core errno.
  */
-static int audio_oss_drain_wait(struct task *task, struct task_file *file,
+static int audio_oss_drain_wait(struct task_struct *task, struct file *file,
                                 struct audio_pcm *pcm)
 {
     (void)file;
@@ -412,121 +388,104 @@ static int audio_oss_drain_wait(struct task *task, struct task_file *file,
     }
 }
 
-/** @brief Bind an OSS description to core PCM or one exclusive v1 generation.
+/** @brief Bind an OSS description to the PCM streams on the selected card.
  * @param task Current task, unused by admission. @param file Owned description.
- * @return Zero or errno. Task context; v1 permits S16 stereo playback only;
- * core PCM retains its direction-specific leases until final close.
+ * @return Zero or errno. PCM retains each direction until final close.
  */
-int audio_oss_open(struct task *task, struct task_file *file)
+int audio_oss_open(struct task_struct *task, struct file *file, uint32_t card)
 {
     (void)task;
-    if (!file || file->audio_oss_file) return -EBADF;
+    if (!file || file->private_data) return -EBADF;
     for (uint32_t i = 0; i < AUDIO_OSS_FILE_MAX; ++i) {
         if (audio_oss_files[i].used) continue;
         audio_oss_files[i] = (struct audio_oss_file){
-            .used = 1,
+            .used = 1, .card = card,
             .rate = AUDIO_OSS_DEFAULT_RATE,
             .channels = AUDIO_OSS_DEFAULT_CHANNELS,
             .format = AUDIO_OSS_DEFAULT_FORMAT,
             .fragment_bytes = AUDIO_OSS_DEFAULT_FRAGMENT,
             .fragment_count = AUDIO_OSS_DEFAULT_FRAGMENTS,
-            .trigger = (file->flags & RELIEFOS_O_ACCMODE) == RELIEFOS_O_RDONLY
+            .trigger = (file->f_flags & LINUX_O_ACCMODE) == LINUX_O_RDONLY
                 ? PCM_ENABLE_INPUT
-                : (file->flags & RELIEFOS_O_ACCMODE) == RELIEFOS_O_WRONLY
+                : (file->f_flags & LINUX_O_ACCMODE) == LINUX_O_WRONLY
                     ? PCM_ENABLE_OUTPUT
                     : PCM_ENABLE_INPUT | PCM_ENABLE_OUTPUT,
-            .direction_flags = (file->flags & RELIEFOS_O_ACCMODE) == RELIEFOS_O_RDONLY
+            .direction_flags = (file->f_flags & LINUX_O_ACCMODE) == LINUX_O_RDONLY
                 ? PCM_ENABLE_INPUT
-                : (file->flags & RELIEFOS_O_ACCMODE) == RELIEFOS_O_WRONLY
+                : (file->f_flags & LINUX_O_ACCMODE) == LINUX_O_WRONLY
                     ? PCM_ENABLE_OUTPUT
                     : PCM_ENABLE_INPUT | PCM_ENABLE_OUTPUT,
         };
-        file->audio_oss_file = &audio_oss_files[i];
-        struct audio_oss_file *state = file->audio_oss_file;
-        struct reliefos_audio_state hardware;
-        int legacy=driver_manager_audio_acquire(&state->legacy_generation,&hardware);
-        if (!legacy && (state->direction_flags != PCM_ENABLE_OUTPUT ||
-            hardware.channels != 2 || hardware.bits_per_sample != 16)) {
-            driver_manager_audio_release(state->legacy_generation);
-            *state=(struct audio_oss_file){0};file->audio_oss_file=NULL;return -ENODEV;
+        file->private_data = &audio_oss_files[i];
+        struct audio_oss_file *state = file->private_data;
+        uint32_t wanted = state->direction_flags;
+        uint32_t available = 0;
+        uint64_t formats = UINT64_MAX, rates = UINT64_MAX;
+        uint32_t minimum = 1, maximum = 128;
+        int error = 0;
+        for (enum audio_direction direction = AUDIO_PLAYBACK; direction <= AUDIO_CAPTURE; ++direction) {
+            uint32_t flag = direction == AUDIO_PLAYBACK ? PCM_ENABLE_OUTPUT : PCM_ENABLE_INPUT;
+            struct audio_caps caps;
+            if (!(wanted & flag) || audio_oss_caps(state, direction, &caps) < 0) continue;
+            struct audio_pcm *pcm = audio_pcm_open(state->card, state->devices[direction],
+                                                   direction, &error);
+            if (!pcm) break;
+            if (direction == AUDIO_PLAYBACK) state->playback_pcm = pcm;
+            else state->capture_pcm = pcm;
+            available |= flag;
+            formats &= caps.formats;
+            rates &= caps.rates;
+            if (minimum < caps.channels_min) minimum = caps.channels_min;
+            if (maximum > caps.channels_max) maximum = caps.channels_max;
         }
-        if (legacy && legacy != -ENODEV) {
-            *state=(struct audio_oss_file){0};file->audio_oss_file=NULL;return legacy;
+        if (!error && !available) error = -ENODEV;
+        if (!error && (!(formats & (AUDIO_FORMAT_S16_LE | AUDIO_FORMAT_S8 | AUDIO_FORMAT_U8)) ||
+                       !rates || minimum > maximum)) error = -EINVAL;
+        if (error) {
+            audio_oss_pcm_release(state);
+            *state = (struct audio_oss_file){0};
+            file->private_data = NULL;
+            return error;
         }
-        if (!legacy) state->rate=hardware.sample_rate;
-        if (!state->legacy_generation) {
-            uint32_t wanted = state->direction_flags;
-            uint32_t available = 0;
-            uint64_t formats = UINT64_MAX, rates = UINT64_MAX;
-            uint32_t minimum = 1, maximum = 128;
-            int error = 0;
-            for (enum audio_direction direction = AUDIO_PLAYBACK; direction <= AUDIO_CAPTURE; ++direction) {
-                uint32_t flag = direction == AUDIO_PLAYBACK ? PCM_ENABLE_OUTPUT : PCM_ENABLE_INPUT;
-                struct audio_caps caps;
-                if (!(wanted & flag) || audio_oss_caps(state, direction, &caps) < 0) continue;
-                struct audio_pcm *pcm = audio_pcm_open(state->card, state->devices[direction],
-                                                       direction, &error);
-                if (!pcm) break;
-                if (direction == AUDIO_PLAYBACK) state->playback_pcm = pcm;
-                else state->capture_pcm = pcm;
-                available |= flag;
-                formats &= caps.formats;
-                rates &= caps.rates;
-                if (minimum < caps.channels_min) minimum = caps.channels_min;
-                if (maximum > caps.channels_max) maximum = caps.channels_max;
-            }
-            if (!error && !available) error = -ENODEV;
-            if (!error && (!(formats & (AUDIO_FORMAT_S16_LE | AUDIO_FORMAT_S8 | AUDIO_FORMAT_U8)) ||
-                           !rates || minimum > maximum)) error = -EINVAL;
-            if (error) {
-                audio_oss_pcm_release(state);
-                *state = (struct audio_oss_file){0};
-                file->audio_oss_file = NULL;
-                return error;
-            }
-            state->direction_flags = state->trigger = available;
-            state->rate = audio_oss_nearest_rate(state->rate, rates);
-            if (!(formats & AUDIO_FORMAT_S16_LE))
-                state->format = formats & AUDIO_FORMAT_U8 ? AFMT_U8 : AFMT_S8;
-            if (state->channels < minimum) state->channels = minimum;
-            if (state->channels > maximum) state->channels = maximum;
-            if (state->channels * audio_oss_sample_bytes(state->format) > sizeof(state->tail)) {
-                audio_oss_pcm_release(state); *state = (struct audio_oss_file){0};
-                file->audio_oss_file = NULL;
-                return -EINVAL;
-            }
+        state->direction_flags = state->trigger = available;
+        state->rate = audio_oss_nearest_rate(state->rate, rates);
+        if (!(formats & AUDIO_FORMAT_S16_LE))
+            state->format = formats & AUDIO_FORMAT_U8 ? AFMT_U8 : AFMT_S8;
+        if (state->channels < minimum) state->channels = minimum;
+        if (state->channels > maximum) state->channels = maximum;
+        if (state->channels * audio_oss_sample_bytes(state->format) > sizeof(state->tail)) {
+            audio_oss_pcm_release(state); *state = (struct audio_oss_file){0};
+            file->private_data = NULL;
+            return -EINVAL;
         }
         return 0;
     }
     return -ENFILE;
 }
 
-/** @brief Release one OSS description's core streams or exact legacy lease.
+/** @brief Release one OSS description's PCM streams.
  * @param file Final owned description. @return Zero or -EBADF.
- * Task context; a stale legacy close cannot release a newer backend's lease.
  */
-int audio_oss_close(struct task_file *file)
+int audio_oss_close(struct file *file)
 {
-    if (!file || !file->audio_oss_file || !file->audio_oss_file->used)
+    if (!file || !file->private_data || !((struct audio_oss_file *)file->private_data)->used)
         return -EBADF;
-    audio_oss_pcm_release(file->audio_oss_file);
-    if (file->audio_oss_file->legacy_generation)
-        driver_manager_audio_release(file->audio_oss_file->legacy_generation);
-    *file->audio_oss_file = (struct audio_oss_file){0};
-    file->audio_oss_file = NULL;
+    audio_oss_pcm_release(file->private_data);
+    *(struct audio_oss_file *)file->private_data = (struct audio_oss_file){0};
+    file->private_data = NULL;
     return 0;
 }
 
 /** @brief Read capture bytes from the core PCM ring with byte-stream tails. */
-int audio_oss_read(struct task *task, struct task_file *file,
+int audio_oss_read(struct task_struct *task, struct file *file,
                    void *buffer, uint32_t count)
 {
     if (task) audio_pcm_wait_remove(task);
-    if (!file || !file->audio_oss_file || !file->audio_oss_file->used)
+    if (!file || !file->private_data || !((struct audio_oss_file *)file->private_data)->used)
         return -EBADF;
     if (count && !buffer) return -EFAULT;
     if (!count) return 0;
-    struct audio_oss_file *state = file->audio_oss_file;
+    struct audio_oss_file *state = file->private_data;
     if (!(state->direction_flags & PCM_ENABLE_INPUT)) return -EBADF;
     if (!(state->trigger & PCM_ENABLE_INPUT)) return -EAGAIN;
     int ret = audio_oss_pcm_prepare(state, AUDIO_CAPTURE);
@@ -561,7 +520,7 @@ int audio_oss_read(struct task *task, struct task_file *file,
         }
         if (audio_oss_pcm_bytes(state->capture_pcm, 1) < frame_bytes) {
             if (consumed) break;
-            if (!task || !task->pid || (file->flags & RELIEFOS_O_NONBLOCK))
+            if (!task || !task->pid || (file->f_flags & LINUX_O_NONBLOCK))
                 return -EAGAIN;
             int wait = audio_oss_wait_retry(task, epoch);
             if (wait) return wait;
@@ -569,7 +528,7 @@ int audio_oss_read(struct task *task, struct task_file *file,
         }
         long frames = audio_pcm_transfer(state->capture_pcm, state->capture_tail, 1);
         if (frames < 0) {
-            if (!consumed && frames == -EAGAIN && (file->flags & RELIEFOS_O_NONBLOCK))
+            if (!consumed && frames == -EAGAIN && (file->f_flags & LINUX_O_NONBLOCK))
                 return -EAGAIN;
             return consumed ? (int)consumed : (int)frames;
         }
@@ -587,120 +546,57 @@ int audio_oss_read(struct task *task, struct task_file *file,
  * @return Accepted bytes or errno. Task context; partial frame tails remain
  * owned by this description, and v1 backpressure uses finite timer retries.
  */
-static int audio_oss_write_buffer(struct task *task, struct task_file *file,
+static int audio_oss_write_buffer(struct task_struct *task, struct file *file,
                                   const void *buffer, uint32_t count, bool user_buffer)
 {
 #ifndef CONFIG_SWAP
     (void)user_buffer;
 #endif
     if (task) audio_pcm_wait_remove(task);
-    if (!file || !file->audio_oss_file || !file->audio_oss_file->used)
+    if (!file || !file->private_data || !((struct audio_oss_file *)file->private_data)->used)
         return -EBADF;
     if (count && !buffer) return -EFAULT;
     if (!count) return 0;
-    struct audio_oss_file *state = file->audio_oss_file;
+    struct audio_oss_file *state = file->private_data;
     if (!(state->direction_flags & PCM_ENABLE_OUTPUT)) return -EBADF;
     if (!audio_oss_backend_ready(state)) return -ENODEV;
     if (!(state->trigger & PCM_ENABLE_OUTPUT)) return -EAGAIN;
-    if (!state->legacy_generation) {
-        int ret = audio_oss_pcm_prepare(state, AUDIO_PLAYBACK);
-        if (ret < 0) return ret;
-    }
+    int ret = audio_oss_pcm_prepare(state, AUDIO_PLAYBACK);
+    if (ret < 0) return ret;
     uint32_t frame_bytes = audio_oss_sample_bytes(state->format) * state->channels;
-    if (state->playback_pcm) {
-        if (!frame_bytes || frame_bytes > sizeof(state->tail)) return -EINVAL;
-        const uint8_t *input = buffer;
-        uint32_t consumed = 0;
-        uint8_t chunk[RELIEFOS_AUDIO_IO_SLICE_BYTES];
-        while (consumed < count) {
-            uint32_t epoch = audio_pcm_event_epoch();
-            if (!state->tail_bytes && count - consumed >= frame_bytes) {
-                uint32_t chunk_bytes = count - consumed;
-                if (chunk_bytes > sizeof(chunk)) chunk_bytes = sizeof(chunk);
-                chunk_bytes -= chunk_bytes % frame_bytes;
-                uint32_t chunk_frames = chunk_bytes / frame_bytes;
+    if (!frame_bytes || frame_bytes > sizeof(state->tail)) return -EINVAL;
+    const uint8_t *input = buffer;
+    uint32_t consumed = 0;
+    uint8_t chunk[4096];
+    while (consumed < count) {
+        uint32_t epoch = audio_pcm_event_epoch();
+        if (!state->tail_bytes && count - consumed >= frame_bytes) {
+            uint32_t chunk_bytes = count - consumed;
+            if (chunk_bytes > sizeof(chunk)) chunk_bytes = sizeof(chunk);
+            chunk_bytes -= chunk_bytes % frame_bytes;
+            uint32_t chunk_frames = chunk_bytes / frame_bytes;
 #ifdef CONFIG_SWAP
-                int prep = audio_user_prepare(user_buffer ? task : NULL, (uintptr_t)(input + consumed), chunk_bytes, false);
-                if (prep) return consumed ? (int)consumed : prep;
+            int prep = audio_user_prepare(user_buffer ? task : NULL, (uintptr_t)(input + consumed), chunk_bytes, false);
+            if (prep) return consumed ? (int)consumed : prep;
 #endif
-                __builtin_memcpy(chunk, input + consumed, chunk_bytes);
-                long frames = audio_pcm_transfer(state->playback_pcm, chunk,
-                                                 chunk_frames);
-                if (frames < 0) {
-                    if (consumed) return (int)consumed;
-                    if (frames != -EAGAIN || !task || !task->pid ||
-                        (file->flags & RELIEFOS_O_NONBLOCK)) return (int)frames;
-                    int wait = audio_oss_wait_retry(task, epoch);
-                    if (wait) return wait;
-                    continue;
-                }
-                if ((uint64_t)frames > chunk_frames) return consumed ?
-                    (int)consumed : -EIO;
-                if (!frames) break;
-                uint32_t accepted = (uint32_t)frames * frame_bytes;
-                consumed += accepted;
-                state->queued_bytes = audio_oss_pcm_bytes(state->playback_pcm, 0);
-                state->written_bytes += accepted;
-                state->blocks = (uint32_t)(state->written_bytes / state->fragment_bytes);
-                if (state->fragment_bytes &&
-                    !(state->written_bytes % state->fragment_bytes)) {
-                    int start_ret = audio_oss_start_playback(state, 0);
-                    if (start_ret < 0)
-                        return consumed ? (int)consumed : start_ret;
-                }
-                continue;
-            }
-            uint8_t frame[AUDIO_OSS_FRAME_MAX];
-            uint32_t frame_from_input = 0;
-            uint32_t frame_from_tail = 0;
-            if (state->tail_bytes) {
-                frame_from_tail = 1;
-                uint32_t need = frame_bytes - state->tail_bytes;
-                uint32_t take = count - consumed < need ? count - consumed : need;
-#ifdef CONFIG_SWAP
-                int prep = audio_user_prepare(user_buffer ? task : NULL, (uintptr_t)(input + consumed), take, false);
-                if (prep) return consumed ? (int)consumed : prep;
-#endif
-                __builtin_memcpy(state->tail + state->tail_bytes, input + consumed, take);
-                state->tail_bytes += take;
-                consumed += take;
-                if (state->tail_bytes < frame_bytes) break;
-                __builtin_memcpy(frame, state->tail, frame_bytes);
-                state->tail_bytes = 0;
-            } else if (count - consumed < frame_bytes) {
-#ifdef CONFIG_SWAP
-                int prep = audio_user_prepare(user_buffer ? task : NULL, (uintptr_t)(input + consumed), count - consumed, false);
-                if (prep) return consumed ? (int)consumed : prep;
-#endif
-                __builtin_memcpy(state->tail, input + consumed, count - consumed);
-                state->tail_bytes = count - consumed;
-                consumed = count;
-                break;
-            } else {
-#ifdef CONFIG_SWAP
-                int prep = audio_user_prepare(user_buffer ? task : NULL, (uintptr_t)(input + consumed), frame_bytes, false);
-                if (prep) return consumed ? (int)consumed : prep;
-#endif
-                __builtin_memcpy(frame, input + consumed, frame_bytes);
-                frame_from_input = frame_bytes;
-            }
-            long frames = audio_pcm_transfer(state->playback_pcm, frame, 1);
+            __builtin_memcpy(chunk, input + consumed, chunk_bytes);
+            long frames = audio_pcm_transfer(state->playback_pcm, chunk,
+                                             chunk_frames);
             if (frames < 0) {
-                if (frame_from_tail && !state->tail_bytes) {
-                    __builtin_memcpy(state->tail, frame, frame_bytes);
-                    state->tail_bytes = frame_bytes;
-                }
                 if (consumed) return (int)consumed;
                 if (frames != -EAGAIN || !task || !task->pid ||
-                    (file->flags & RELIEFOS_O_NONBLOCK)) return (int)frames;
+                    (file->f_flags & LINUX_O_NONBLOCK)) return (int)frames;
                 int wait = audio_oss_wait_retry(task, epoch);
                 if (wait) return wait;
                 continue;
             }
-            if (frames != 1) break;
-            if (frame_from_input) consumed += frame_from_input;
+            if ((uint64_t)frames > chunk_frames) return consumed ?
+                (int)consumed : -EIO;
+            if (!frames) break;
+            uint32_t accepted = (uint32_t)frames * frame_bytes;
+            consumed += accepted;
             state->queued_bytes = audio_oss_pcm_bytes(state->playback_pcm, 0);
-            state->written_bytes += frame_bytes;
+            state->written_bytes += accepted;
             state->blocks = (uint32_t)(state->written_bytes / state->fragment_bytes);
             if (state->fragment_bytes &&
                 !(state->written_bytes % state->fragment_bytes)) {
@@ -708,45 +604,13 @@ static int audio_oss_write_buffer(struct task *task, struct task_file *file,
                 if (start_ret < 0)
                     return consumed ? (int)consumed : start_ret;
             }
-        }
-        return (int)consumed;
-    }
-    uint32_t capacity = audio_oss_capacity(state);
-    const uint8_t *input = buffer;
-    uint32_t consumed = 0;
-    while (consumed < count) {
-        uint32_t queued = audio_oss_driver_queue(state);
-        if (queued > capacity) queued = capacity;
-        if (queued > capacity - frame_bytes) {
-            if (consumed) break;
-            /* v1 exposes no period notifications. The syscall's EAGAIN
-             * retry sleeps for a timer tick instead of a PCM event wait. */
-            return -EAGAIN;
-        }
-        if (!state->tail_bytes && count-consumed >= frame_bytes) {
-            uint32_t chunk=count-consumed;
-            if(chunk>RELIEFOS_AUDIO_IO_SLICE_BYTES)chunk=RELIEFOS_AUDIO_IO_SLICE_BYTES;
-            if(chunk>capacity-queued)chunk=capacity-queued;
-            chunk-=chunk%frame_bytes;
-#ifdef CONFIG_SWAP
-            int prep = audio_user_prepare(user_buffer ? task : NULL, (uintptr_t)(input + consumed), chunk, false);
-            if (prep) return consumed ? (int)consumed : prep;
-#endif
-            uint32_t status;
-            long written=driver_manager_audio_write_bound(state->legacy_generation,
-                input+consumed,chunk,&status);
-            if(written<0)return consumed?(int)consumed:(int)written;
-            if(!written)return consumed?(int)consumed:-EAGAIN;
-            if((uint64_t)written>chunk || written%frame_bytes)return consumed?(int)consumed:-EIO;
-            consumed+=(uint32_t)written;state->written_bytes+=(uint32_t)written;
-            state->blocks=(uint32_t)(state->written_bytes/state->fragment_bytes);
-            state->queued_bytes=queued+(uint32_t)written;
-            if((uint32_t)written<chunk)break;
             continue;
         }
         uint8_t frame[AUDIO_OSS_FRAME_MAX];
         uint32_t frame_from_input = 0;
+        uint32_t frame_from_tail = 0;
         if (state->tail_bytes) {
+            frame_from_tail = 1;
             uint32_t need = frame_bytes - state->tail_bytes;
             uint32_t take = count - consumed < need ? count - consumed : need;
 #ifdef CONFIG_SWAP
@@ -776,39 +640,35 @@ static int audio_oss_write_buffer(struct task *task, struct task_file *file,
             __builtin_memcpy(frame, input + consumed, frame_bytes);
             frame_from_input = frame_bytes;
         }
-        uint32_t status = RELIEFOS_AUDIO_STATUS_OK;
-        long written = driver_manager_audio_write_bound(state->legacy_generation,frame,frame_bytes,&status);
-        if (written < 0) {
-            if (!state->tail_bytes) {
+        long frames = audio_pcm_transfer(state->playback_pcm, frame, 1);
+        if (frames < 0) {
+            if (frame_from_tail && !state->tail_bytes) {
                 __builtin_memcpy(state->tail, frame, frame_bytes);
                 state->tail_bytes = frame_bytes;
             }
-            if (!consumed && status == RELIEFOS_AUDIO_STATUS_WOULD_BLOCK &&
-                (file->flags & RELIEFOS_O_NONBLOCK)) return -EAGAIN;
-            if (!consumed) return (int)written;
-            break;
+            if (consumed) return (int)consumed;
+            if (frames != -EAGAIN || !task || !task->pid ||
+                (file->f_flags & LINUX_O_NONBLOCK)) return (int)frames;
+            int wait = audio_oss_wait_retry(task, epoch);
+            if (wait) return wait;
+            continue;
         }
-        if (written == 0 && status == RELIEFOS_AUDIO_STATUS_WOULD_BLOCK) {
-            __builtin_memcpy(state->tail, frame, frame_bytes);
-            state->tail_bytes = frame_bytes;
-            if (!consumed && (file->flags & RELIEFOS_O_NONBLOCK)) return -EAGAIN;
-            break;
-        }
-        if ((uint32_t)written < frame_bytes) {
-            __builtin_memcpy(state->tail, frame + written, frame_bytes - (uint32_t)written);
-            state->tail_bytes = frame_bytes - (uint32_t)written;
-        }
+        if (frames != 1) break;
         if (frame_from_input) consumed += frame_from_input;
-        state->queued_bytes = queued + (uint32_t)written;
-        state->written_bytes += (uint32_t)written;
-        state->blocks += (state->written_bytes / state->fragment_bytes) !=
-                         ((state->written_bytes - (uint32_t)written) / state->fragment_bytes);
-        if ((uint32_t)written < frame_bytes) break;
+        state->queued_bytes = audio_oss_pcm_bytes(state->playback_pcm, 0);
+        state->written_bytes += frame_bytes;
+        state->blocks = (uint32_t)(state->written_bytes / state->fragment_bytes);
+        if (state->fragment_bytes &&
+            !(state->written_bytes % state->fragment_bytes)) {
+            int start_ret = audio_oss_start_playback(state, 0);
+            if (start_ret < 0)
+                return consumed ? (int)consumed : start_ret;
+        }
     }
     return (int)consumed;
 }
 
-int audio_oss_write(struct task *task, struct task_file *file,
+int audio_oss_write(struct task_struct *task, struct file *file,
                     const void *buffer, uint32_t count)
 {
     return audio_oss_write_buffer(task, file, buffer, count, true);
@@ -820,7 +680,7 @@ int audio_oss_write(struct task *task, struct task_file *file,
  * @return Zero, EFAULT, or prerequisite contention. Execution writer held,
  * no provider or device spinlock held; this does not retain a user pointer.
  */
-static int audio_oss_output(struct task *task, uint64_t address, uint32_t length)
+static int audio_oss_output(struct task_struct *task, uint64_t address, uint32_t length)
 {
     if (!address) return -EFAULT;
     int prep = audio_user_prepare(task, address, length, true);
@@ -829,7 +689,7 @@ static int audio_oss_output(struct task *task, uint64_t address, uint32_t length
 }
 
 /** @brief Validate an OSS integer ioctl argument before reading or writing it. */
-static int audio_oss_arg(struct task *task, uint64_t address, int **out)
+static int audio_oss_arg(struct task_struct *task, uint64_t address, int **out)
 {
     int ret = audio_oss_output(task, address, sizeof(int));
     if (ret) return ret;
@@ -843,19 +703,18 @@ static int audio_oss_arg(struct task *task, uint64_t address, int **out)
  * @return Zero or errno. Task context; v1 never claims capture, reset, pause or
  * hardware pointer controls, and no ALSA card is fabricated for v1 callbacks.
  */
-int audio_oss_ioctl(struct task *task, struct task_file *file,
+int audio_oss_ioctl(struct task_struct *task, struct file *file,
                     uint64_t request, uint64_t address)
 {
-    if (!file || !file->audio_oss_file || !file->audio_oss_file->used)
+    if (!file || !file->private_data || !((struct audio_oss_file *)file->private_data)->used)
         return -EBADF;
-    struct audio_oss_file *state = file->audio_oss_file;
+    struct audio_oss_file *state = file->private_data;
     if (!audio_oss_backend_ready(state) && request != SNDCTL_DSP_NONBLOCK)
         return -ENODEV;
     int *value = NULL;
     int ret;
     switch (request) {
     case SNDCTL_DSP_RESET:
-        if (state->legacy_generation) return -ENOTTY;
         ret = audio_oss_reconfigure(state);
         if (ret < 0) return ret;
         state->queued_bytes = 0;
@@ -870,14 +729,6 @@ int audio_oss_ioctl(struct task *task, struct task_file *file,
         return 0;
     case SNDCTL_DSP_SYNC: {
         uint32_t frame_bytes = audio_oss_sample_bytes(state->format) * state->channels;
-        if (state->legacy_generation && state->tail_bytes == frame_bytes) {
-            uint32_t status;
-            long written=driver_manager_audio_write_bound(state->legacy_generation,
-                state->tail,frame_bytes,&status);
-            if (written<0) return (int)written;
-            if ((uint32_t)written != frame_bytes) return -EAGAIN;
-            state->tail_bytes=0;state->written_bytes+=frame_bytes;
-        }
         while (state->tail_bytes == frame_bytes && state->playback_pcm) {
             uint32_t epoch = audio_pcm_event_epoch();
             long frames = audio_pcm_transfer(state->playback_pcm, state->tail, 1);
@@ -897,8 +748,8 @@ int audio_oss_ioctl(struct task *task, struct task_file *file,
             uint64_t accepted = state->written_bytes + state->tail_bytes;
             uint32_t padding = (state->fragment_bytes -
                 accepted % state->fragment_bytes) % state->fragment_bytes;
-            struct task_file blocking = *file;
-            blocking.flags &= ~RELIEFOS_O_NONBLOCK;
+            struct file blocking = *file;
+            blocking.f_flags &= ~LINUX_O_NONBLOCK;
             uint8_t silence[256];
             __builtin_memset(silence, state->format == AFMT_U8 ? 0x80 : 0, sizeof(silence));
             while (padding) {
@@ -930,8 +781,7 @@ int audio_oss_ioctl(struct task *task, struct task_file *file,
         return 0;
     }
     case SNDCTL_DSP_NONBLOCK:
-        file->flags |= RELIEFOS_O_NONBLOCK;
-        file->filp.f_flags |= LINUX_O_NONBLOCK;
+        file->f_flags |= LINUX_O_NONBLOCK;
         return 0;
     case SNDCTL_DSP_GETFMTS:
         ret = audio_oss_arg(task, address, &value);
@@ -941,7 +791,7 @@ int audio_oss_ioctl(struct task *task, struct task_file *file,
     case SNDCTL_DSP_GETCAPS:
         ret = audio_oss_arg(task, address, &value);
         if (ret) return ret;
-        *value = state->legacy_generation ? 0 : DSP_CAP_TRIGGER;
+        *value = DSP_CAP_TRIGGER;
         if ((state->direction_flags & (PCM_ENABLE_INPUT | PCM_ENABLE_OUTPUT)) ==
             (PCM_ENABLE_INPUT | PCM_ENABLE_OUTPUT)) {
             struct audio_caps playback, capture;
@@ -983,36 +833,16 @@ int audio_oss_ioctl(struct task *task, struct task_file *file,
             *value = (int)state->rate;
             return 0;
         }
-        if (!state->legacy_generation && !state->playback_pcm &&
+        if (!state->playback_pcm &&
             !state->capture_pcm && audio_default_card(NULL) < 0)
             return -ENODEV;
-        if (!state->legacy_generation) {
-            struct audio_caps caps;
-            ret = audio_oss_active_caps(state, &caps);
-            if (ret < 0) return ret;
-            uint32_t selected = audio_oss_nearest_rate((uint32_t)*value, caps.rates);
-            if (!selected) return -EINVAL;
-            if (selected != state->rate && (ret = audio_oss_reconfigure(state)) < 0) return ret;
-            state->rate = selected;
-            *value = (int)state->rate;
-            return 0;
-        }
-        struct reliefos_audio_format format = {
-            .sample_rate = (uint32_t)*value,
-            .channels = (uint16_t)state->channels,
-            .bits_per_sample = (uint16_t)(audio_oss_sample_bytes(state->format) * 8U),
-        };
-        /* An unchanged v1 rate is a negotiation query, not a hardware reset.
-         * In particular, a new description can inherit undrained PCM from
-         * the preceding player without needing to reprogram the converter. */
-        if (format.sample_rate == state->rate) return 0;
-        if (audio_oss_driver_queue(state) || state->tail_bytes) return -EBUSY;
-        ret = driver_manager_audio_configure_bound(state->legacy_generation,&format);
+        struct audio_caps caps;
+        ret = audio_oss_active_caps(state, &caps);
         if (ret < 0) return ret;
-        struct reliefos_audio_state actual;
-        ret=driver_manager_audio_state_bound(state->legacy_generation,&actual);
-        if(ret)return ret;
-        state->rate = actual.sample_rate;
+        uint32_t selected = audio_oss_nearest_rate((uint32_t)*value, caps.rates);
+        if (!selected) return -EINVAL;
+        if (selected != state->rate && (ret = audio_oss_reconfigure(state)) < 0) return ret;
+        state->rate = selected;
         *value = (int)state->rate;
         return 0;
     }
@@ -1028,14 +858,11 @@ int audio_oss_ioctl(struct task *task, struct task_file *file,
             (request == SNDCTL_DSP_CHANNELS && *value > 128)) return -EINVAL;
         uint32_t channels = request == SNDCTL_DSP_STEREO ? (uint32_t)*value + 1u
             : *value ? (uint32_t)*value : 1u;
-        if (state->legacy_generation) channels=2;
-        else {
-            struct audio_caps caps;
-            ret = audio_oss_active_caps(state, &caps);
-            if (ret < 0) return ret;
-            if (channels < caps.channels_min) channels = caps.channels_min;
-            if (channels > caps.channels_max) channels = caps.channels_max;
-        }
+        struct audio_caps caps;
+        ret = audio_oss_active_caps(state, &caps);
+        if (ret < 0) return ret;
+        if (channels < caps.channels_min) channels = caps.channels_min;
+        if (channels > caps.channels_max) channels = caps.channels_max;
         if (!channels || channels * audio_oss_sample_bytes(state->format) > sizeof(state->tail))
             return -EINVAL;
         if (channels != state->channels && (ret = audio_oss_reconfigure(state)) < 0) return ret;
@@ -1062,16 +889,14 @@ int audio_oss_ioctl(struct task *task, struct task_file *file,
         if (exponent < 8U || exponent > 16U || fragments < 2U || fragments > AUDIO_OSS_MAX_FRAGMENTS)
             return -EINVAL;
         uint32_t period_bytes = 1U << exponent;
-        if (!state->legacy_generation) {
-            struct audio_caps caps;
-            ret = audio_oss_active_caps(state, &caps);
-            if (ret < 0) return ret;
-            if ((caps.period_bytes_min && period_bytes < caps.period_bytes_min) ||
-                (caps.period_bytes_max && period_bytes > caps.period_bytes_max) ||
-                (caps.buffer_bytes_max &&
-                 (uint64_t)period_bytes * fragments > caps.buffer_bytes_max))
-                return -EINVAL;
-        }
+        struct audio_caps caps;
+        ret = audio_oss_active_caps(state, &caps);
+        if (ret < 0) return ret;
+        if ((caps.period_bytes_min && period_bytes < caps.period_bytes_min) ||
+            (caps.period_bytes_max && period_bytes > caps.period_bytes_max) ||
+            (caps.buffer_bytes_max &&
+             (uint64_t)period_bytes * fragments > caps.buffer_bytes_max))
+            return -EINVAL;
         ret = audio_oss_reconfigure(state);
         if (ret < 0) return ret;
         state->fragment_bytes = 1U << exponent;
@@ -1081,8 +906,7 @@ int audio_oss_ioctl(struct task *task, struct task_file *file,
     case SNDCTL_DSP_GETOSPACE: {
         ret = audio_oss_output(task, address, sizeof(struct audio_buf_info));
         if (ret) return ret;
-        if ((state->trigger & PCM_ENABLE_OUTPUT) &&
-            !state->legacy_generation) {
+        if ((state->trigger & PCM_ENABLE_OUTPUT)) {
             ret = audio_oss_pcm_prepare(state, AUDIO_PLAYBACK);
             if (ret < 0) return ret;
         }
@@ -1100,11 +924,9 @@ int audio_oss_ioctl(struct task *task, struct task_file *file,
         return 0;
     }
     case SNDCTL_DSP_GETISPACE: {
-        if (state->legacy_generation) return -ENOTTY;
         ret = audio_oss_output(task, address, sizeof(struct audio_buf_info));
         if (ret) return ret;
-        if ((state->trigger & PCM_ENABLE_INPUT) &&
-            !state->legacy_generation) {
+        if ((state->trigger & PCM_ENABLE_INPUT)) {
             ret = audio_oss_pcm_prepare(state, AUDIO_CAPTURE);
             if (ret < 0) return ret;
         }
@@ -1123,10 +945,6 @@ int audio_oss_ioctl(struct task *task, struct task_file *file,
         *value = (int)state->trigger;
         return 0;
     case SNDCTL_DSP_SETTRIGGER:
-        if (state->legacy_generation) {
-            ret=audio_oss_arg(task, address,&value);if(ret)return ret;
-            return *value==PCM_ENABLE_OUTPUT?0:-ENOTTY;
-        }
         ret = audio_oss_arg(task, address, &value);
         if (ret) return ret;
         if (*value & ~(PCM_ENABLE_INPUT | PCM_ENABLE_OUTPUT)) return -EINVAL;
@@ -1180,7 +998,6 @@ int audio_oss_ioctl(struct task *task, struct task_file *file,
         *value = (int)audio_oss_queue(state);
         return 0;
     case SNDCTL_DSP_GETOPTR: {
-        if (state->legacy_generation) return -ENOTTY;
         ret = audio_oss_output(task, address, sizeof(count_info));
         if (ret) return ret;
         count_info *info = (count_info *)(uintptr_t)address;
@@ -1200,7 +1017,6 @@ int audio_oss_ioctl(struct task *task, struct task_file *file,
         return 0;
     }
     case SNDCTL_DSP_GETIPTR:
-        if (state->legacy_generation) return -ENOTTY;
         ret = audio_oss_output(task, address, sizeof(count_info));
         if (ret) return ret;
         count_info *info = (count_info *)(uintptr_t)address;
@@ -1222,11 +1038,11 @@ int audio_oss_ioctl(struct task *task, struct task_file *file,
 }
 
 /** @brief Return OSS output readiness and hardware error status. */
-short audio_oss_poll(const struct task_file *file, short events)
+short audio_oss_poll(const struct file *file, short events)
 {
-    if (!file || !file->audio_oss_file || !file->audio_oss_file->used)
+    if (!file || !file->private_data || !((struct audio_oss_file *)file->private_data)->used)
         return POLLNVAL;
-    const struct audio_oss_file *state = file->audio_oss_file;
+    const struct audio_oss_file *state = file->private_data;
     if (!audio_oss_backend_ready(state)) return POLLERR;
     short ready = 0;
     struct audio_pcm *directions[] = {state->playback_pcm, state->capture_pcm};

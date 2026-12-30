@@ -13,7 +13,7 @@
 int64_t syscall_openat2(uint64_t dirfd, uint64_t pathname,
                                uint64_t how_ptr, uint64_t size)
 {
-    struct task *task = sched_current_task();
+    struct task_struct *task = sched_current_task();
     if (!task) return -LINUX_ESRCH;
     if (task->fifo_open_file)
         return syscall_open_object(task_lookup_namespace(task), task, (int32_t)dirfd, pathname, 0, 0);
@@ -84,7 +84,7 @@ int64_t syscall_openat2(uint64_t dirfd, uint64_t pathname,
  * filesystem applies its native range and granularity to the requested times.
  * CAP_FOWNER is checked in the initial user namespace.
  */
-int64_t syscall_update_path_times(struct task *task, int32_t dirfd, uint64_t path_ptr,
+int64_t syscall_update_path_times(struct task_struct *task, int32_t dirfd, uint64_t path_ptr,
                                          const struct linux_timespec times[2], uint32_t flags,
                                          bool times_supplied)
 {

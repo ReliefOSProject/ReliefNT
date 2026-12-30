@@ -55,13 +55,6 @@ static inline int storage_disk_add(struct storage_disk *media, struct device *pa
         text_unsigned(&name, info->controller);
         text_string(&name, "n");
         text_unsigned(&name, info->namespace_id);
-    } else if (info->flags & BLOCK_DEVICE_OPTICAL) {
-        text_string(&name, "sr");
-        text_unsigned(&name, MINOR(new_decode_dev(info->device)));
-    } else {
-        /* The inventory assigns the public sd/vd suffix on first discovery. */
-        text_string(&name, info->transport == BLOCK_TRANSPORT_VIRTIO ? "vd" : "sd");
-        text_unsigned(&name, MINOR(new_decode_dev(info->device)) / 256u);
     }
     disk->disk_name[name.written] = 0;
     set_capacity(disk, info->blocks * ratio);

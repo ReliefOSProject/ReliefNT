@@ -1,4 +1,5 @@
 /* Memory locking is virtual-range policy, shared by threads using one MM. */
+#include <reliefnt/lock.h>
 #include "memory_internal.h"
 #include <reliefnt/swap.h>
 
@@ -19,7 +20,7 @@ static int mm_lock_population_error(int error)
  * @return Zero for resident/empty or resolved swap, otherwise a terminal error
  * or SWAP_STORAGE_CONTENDED; no spin/loader lock is held and nothing queues.
  */
-static int mm_lock_prepare_swap(struct task *task, uint64_t page)
+static int mm_lock_prepare_swap(struct task_struct *task, uint64_t page)
 {
     enum paging_user_entry_kind kind = paging_user_entry_kind(sched_task_as(task), page);
     if (kind != PAGING_USER_ENTRY_SWAP && kind != PAGING_USER_ENTRY_EMPTY) return 0;
@@ -43,7 +44,7 @@ static int mm_lock_prepare_swap(struct task *task, uint64_t page)
 static int mm_populate_lock_walk(uint64_t start, uint64_t end, bool checked,
                                  bool require_locked)
 {
-    struct task *task = sched_current_task();
+    struct task_struct *task = sched_current_task();
     struct mm_identity identity;
     if (!task || mm_context_identity(sched_task_as(task), &identity) < 0)
         return checked ? -RELIEFOS_EAGAIN : 0;
@@ -159,7 +160,7 @@ int mm_populate_locked_range(uint64_t start, uint64_t end, bool checked)
  * @param task Borrowed user task; NULL has no locked bytes.
  * @return Number of distinct locked virtual bytes.
  */
-uint64_t mm_locked_bytes(struct task *task)
+uint64_t mm_locked_bytes(struct task_struct *task)
 {
     uint64_t total = 0;
     if (!task) return 0;
@@ -174,7 +175,7 @@ uint64_t mm_locked_bytes(struct task *task)
 /** @brief Admit Linux lock operations by initial-scope capability and memlock limit.
  * @param task Borrowed current user task. @return True when locking is permitted.
  */
-static bool mm_can_lock(const struct task *task)
+static bool mm_can_lock(const struct task_struct *task)
 {
     return task && ((task_initial_capabilities(task) & (1ULL << CAP_IPC_LOCK)) ||
                     sched_task_limits(task)->memlock.rlim_cur != 0);
@@ -212,8 +213,6 @@ static void mm_lock_slice_offset(struct task_vma *slice, const struct task_vma *
     if (slice->flags & TASK_VMA_FLAG_FILE) slice->file_offset += delta;
     if (slice->device_mapping) {
         slice->device_map_offset = original->device_map_offset + delta;
-        slice->device_physical = device_mapping_physical(slice->device_mapping,
-                                                          slice->device_map_offset);
     }
 }
 
@@ -233,7 +232,7 @@ static void mm_lock_drop_slices(struct task_vma slices[2], unsigned count)
  * An interval can split at most its first and last VMA. SysV attachment pins
  * are infallible and are taken only when each staged slice is published.
  */
-static int mm_lock_prepare_slices(struct task *task, uint64_t start, uint64_t end,
+static int mm_lock_prepare_slices(struct task_struct *task, uint64_t start, uint64_t end,
                                   struct task_vma slices[2], unsigned *count)
 {
     *count = 0;
@@ -263,7 +262,7 @@ static int mm_lock_prepare_slices(struct task *task, uint64_t start, uint64_t en
  * @return Zero or negative ENOMEM; new metadata and pages roll back on failure.
  * A memlock quota override requires initial user namespace CAP_IPC_LOCK.
  */
-int mm_lock_future_stack(struct task *task, uint64_t low, uint64_t old_low, uint32_t mode)
+int mm_lock_future_stack(struct task_struct *task, uint64_t low, uint64_t old_low, uint32_t mode)
 {
     uint64_t length = old_low - low;
     if (!(task_initial_capabilities(task) & (1ULL << CAP_IPC_LOCK))) {
@@ -301,7 +300,7 @@ int mm_lock_future_stack(struct task *task, uint64_t low, uint64_t old_low, uint
  *         VMA mutation; checked eager population precedes policy publication.
  * A memlock quota override requires initial user namespace CAP_IPC_LOCK.
  */
-static int mm_lock_range(struct task *task, uint64_t addr, uint64_t len,
+static int mm_lock_range(struct task_struct *task, uint64_t addr, uint64_t len,
                          bool lock, bool onfault, bool check_quota, bool populate)
 {
     uint64_t offset = addr & (PAGE_SIZE - 1ULL);
@@ -460,7 +459,7 @@ static int mm_lock_range(struct task *task, uint64_t addr, uint64_t len,
  * @param onfault Preserve deferred population. @return Zero or metadata errno;
  *         the caller performs best-effort population after the move commits.
  */
-int mm_lock_remap(struct task *task, uint64_t start, uint64_t end, bool onfault)
+int mm_lock_remap(struct task_struct *task, uint64_t start, uint64_t end, bool onfault)
 {
     return mm_lock_range(task, start, end - start, true, onfault, false, false);
 }
@@ -473,7 +472,7 @@ int64_t syscall_mm_mlock(uint64_t addr, uint64_t len, uint64_t flags)
 {
     uint32_t mode = (uint32_t)flags;
     if (mode & ~LINUX_MLOCK_ONFAULT) return -RELIEFOS_EINVAL;
-    struct task *task = sched_current_task();
+    struct task_struct *task = sched_current_task();
     if (!mm_can_lock(task)) return -RELIEFOS_EPERM;
     return mm_lock_range(task, addr, len, true, mode & LINUX_MLOCK_ONFAULT, true, true);
 }
@@ -483,7 +482,7 @@ int64_t syscall_mm_mlock(uint64_t addr, uint64_t len, uint64_t flags)
  */
 int64_t syscall_mm_munlock(uint64_t addr, uint64_t len)
 {
-    struct task *task = sched_current_task();
+    struct task_struct *task = sched_current_task();
     if (!task) return -RELIEFOS_EINVAL;
     return mm_lock_range(task, addr, len, false, false, true, false);
 }
@@ -494,7 +493,7 @@ int64_t syscall_mm_munlock(uint64_t addr, uint64_t len)
  */
 int64_t syscall_mm_mlockall(uint64_t flags)
 {
-    struct task *task = sched_current_task();
+    struct task_struct *task = sched_current_task();
     uint32_t mode = (uint32_t)flags;
     if ((mode & ~(LINUX_MCL_CURRENT | LINUX_MCL_FUTURE | LINUX_MCL_ONFAULT)) ||
         !(mode & (LINUX_MCL_CURRENT | LINUX_MCL_FUTURE))) return -RELIEFOS_EINVAL;
@@ -546,7 +545,7 @@ int64_t syscall_mm_mlockall(uint64_t flags)
  */
 int64_t syscall_mm_munlockall(void)
 {
-    struct task *task = sched_current_task();
+    struct task_struct *task = sched_current_task();
     if (!task) return -RELIEFOS_EINVAL;
     bool changed = false;
     for (uint32_t i = 0; i < sched_task_vma_capacity(task); ++i) {

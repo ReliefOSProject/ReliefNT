@@ -2,24 +2,23 @@
 #include "../../block/core/storage_internal.h"
 #include "internal.h"
 #include <reliefnt/module.h>
-#include <reliefnt/fs_type.h>
+#include "../operations.h"
 
-/** @brief Construct the registered vfat backend from a resolved block node.
- * @param request Borrowed validated kernel operands. @param out Owned mount output.
- * @return Zero or negative provider errno. Execution ownership and factory pin
- * required; common block construction retains its independent instance owner.
- */
-static int vfat_get_tree(const struct fs_mount_request *request,struct vfs_mount **out)
-{ return storage_block_get_tree("vfat",request,out); }
-static const struct file_system_type vfat_filesystem={.name="vfat",.owner=THIS_MODULE,
-    .flags=FS_REQUIRES_DEV,.get_tree=vfat_get_tree,.format=install_format_fat32,.storage=&storage_fat_ops};
+static struct block_filesystem vfat_filesystem = {
+    .type = {
+        .name = "vfat", .owner = THIS_MODULE,
+        .fs_flags = FS_REQUIRES_DEV | FS_ALLOW_IDMAP,
+        .init_fs_context = storage_init_fs_context,
+    },
+    .storage = &storage_fat_ops,
+};
 /** @brief Register this native family in the early filesystem phase or module init.
  * @return Zero or registration errno. Init context; failed registration rolls
  * back earlier names, while the module ledger owns final automatic removal.
  */
 static int fat_register_filesystem(void)
 {
-    return register_filesystem(&vfat_filesystem);
+    return register_filesystem(&vfat_filesystem.type);
 }
 fs_initcall(fat_register_filesystem);
 /** @brief Close family name admission after all instance users have retired.
@@ -28,7 +27,7 @@ fs_initcall(fat_register_filesystem);
  */
 static void fat_unregister_filesystem(void)
 {
-    (void)unregister_filesystem(&vfat_filesystem);
+    (void)unregister_filesystem(&vfat_filesystem.type);
 }
 module_exit(fat_unregister_filesystem);
 MODULE_LICENSE("Apache-2.0");

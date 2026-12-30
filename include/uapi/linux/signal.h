@@ -2,6 +2,8 @@
 #define RELIEFOS_UAPI_LINUX_SIGNAL_H
 #include <stdint.h>
 
+#define SIGHUP 1
+#define SIGINT 2
 #define LINUX_NSIG 65
 #define LINUX_SIGRTMIN 32
 #define LINUX_SIGTRAP 5

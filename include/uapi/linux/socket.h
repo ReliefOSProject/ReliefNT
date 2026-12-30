@@ -4,7 +4,8 @@
 #include <linux/types.h>
 #include <linux/uio.h>
 
-typedef unsigned short sa_family_t;
+typedef unsigned short __kernel_sa_family_t;
+typedef __kernel_sa_family_t sa_family_t;
 typedef unsigned int socklen_t;
 
 struct sockaddr {
@@ -35,6 +36,7 @@ struct sockaddr_un {
 #define AF_BRIDGE 7
 #define AF_INET6 10
 #define AF_NETLINK 16
+#define SOL_NETLINK 270
 #define AF_PACKET 17
 
 #define SOCK_STREAM 1

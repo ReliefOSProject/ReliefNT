@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #ifndef RELIEFNT_SOUND_MAPPING_H
 #define RELIEFNT_SOUND_MAPPING_H
-#include <reliefnt/audio.h>
+#include "audio.h"
 #include <reliefnt/device_mapping.h>
 /** @brief Transfer one acquired PCM backing lease to a generic VMA object.
  * @param backing Valid acquired PCM mapping, caller-owned through failure.

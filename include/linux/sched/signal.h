@@ -2,6 +2,31 @@
 #ifndef RELIEFNT_LINUX_SCHED_SIGNAL_H
 #define RELIEFNT_LINUX_SCHED_SIGNAL_H
 #include <linux/sched.h>
+#include <linux/pid.h>
+
+struct tty_struct;
+
+/** @brief Signal and terminal state shared by a thread group. */
+struct signal_struct {
+    refcount_t sigcnt;
+    struct pid *pids[PIDTYPE_MAX];
+    struct pid *tty_old_pgrp;
+    struct tty_struct *tty;
+};
+
+static inline struct pid *task_pgrp(const struct task_struct *task)
+{
+    return task && task->signal ? task->signal->pids[PIDTYPE_PGID] : NULL;
+}
+static inline struct pid *task_session(const struct task_struct *task)
+{
+    return task && task->signal ? task->signal->pids[PIDTYPE_SID] : NULL;
+}
+void put_signal_struct(struct signal_struct *sig);
+struct signal_struct *copy_signal(struct task_struct *parent, bool thread);
+void session_clear_tty(struct tty_struct *tty);
+void tty_exit_session(struct task_struct *task);
+
 
 /* Internal syscall restart results must never be exported in the user errno ABI. */
 #ifndef ERESTARTSYS

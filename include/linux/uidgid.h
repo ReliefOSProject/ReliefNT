@@ -4,6 +4,9 @@
 #include <linux/types.h>
 
 struct user_namespace;
+struct uid_gid_map;
+u32 map_id_down(struct uid_gid_map *map, u32 id);
+u32 map_id_up(struct uid_gid_map *map, u32 id);
 typedef struct { uid_t val; } kuid_t;
 typedef struct { gid_t val; } kgid_t;
 #define KUIDT_INIT(value) ((kuid_t){ (value) })

@@ -1,9 +1,13 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #ifndef RELIEFNT_VMXNET3_INTERNAL_H
 #define RELIEFNT_VMXNET3_INTERNAL_H
-#include <reliefos/driver.h>
+#include <linux/module.h>
+#include <linux/delay.h>
+#include <linux/jiffies.h>
+#include <linux/printk.h>
+#include <linux/pci.h>
 #include <linux/netdevice.h>
-#include <reliefnt/lock.h>
+#include <linux/spinlock.h>
 
 /* VMXNET3 revision 1 / UPT 1: x86_64 little-endian wire fields. */
 #define VMX_BAR_BYTES 4096u
@@ -59,12 +63,10 @@ _Static_assert(VMX_RX_BODY_OFFSET + VMX_RX_BODY_COUNT * sizeof(struct vmx_desc) 
 _Static_assert(VMX_RXC_OFFSET + VMX_RXC_COUNT * 16 <= VMX_RING_PAGES * 4096, "ring allocation");
 
 struct vmx_device {
-    struct vmx_device *next;
     struct net_device *netdev;
     struct pci_dev *pdev;
     struct napi_struct napi;
-    const struct reliefos_driver_kernel_api *api;
-    struct reliefos_driver_pci_device pci;
+    bool regions_requested;
     void *bar[2];
     uint16_t original_command;
     bool command_saved, exposed, active;
@@ -78,7 +80,7 @@ struct vmx_device {
     volatile struct vmx_desc *tx, *txc, *rx, *rxc;
     unsigned tx_next, tx_clean, txc_next, tx_gen, txc_gen;
     unsigned rx_next, rx_fill, rxc_next, rx_gen, rxc_gen;
-    struct kernel_spinlock command_lock, tx_lock, rx_lock, irq_lock;
+    spinlock_t command_lock, tx_lock, rx_lock, irq_lock;
 };
 
 /** @brief Read a 32-bit device register from one retained MMIO lease.

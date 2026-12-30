@@ -1,4 +1,4 @@
 # SPDX-License-Identifier: Apache-2.0
-obj-y := core.o dispatch.o
+obj-y := core.o dispatch.o worker.o
 
 include $(srctree)/scripts/Makefile.module

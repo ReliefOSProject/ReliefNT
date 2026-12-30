@@ -2,6 +2,7 @@
  * ReliefOS x86_64 entry assembly: establishes the kernel execution environment.
  * Handles early boot, interrupt stubs, register frames, and user returns.
  */
+#include <asm/irq_vectors.h>
 .section .multiboot, "a"
 .align 8
 multiboot2_header:
@@ -57,7 +58,7 @@ boot_stack_bottom:
     .skip 65536
 boot_stack_top:
 
-.section .text, "ax"
+.section .head.text, "ax"
 /*
  * Kernel entry point: stash the multiboot magic and info pointer, set up the
  * boot stack, then hand control to kernel_main.
@@ -81,45 +82,47 @@ _start:
     hlt
     jmp .halt
 
+.section .text, "ax"
+
 /** @brief Writes one byte to the x86 I/O port in `dx`. */
-.global x86_64_outb
-.type x86_64_outb, @function
-x86_64_outb:
+.global outb
+.type outb, @function
+outb:
     mov %dil, %al
     mov %si, %dx
     out %al, %dx
     ret
 
 /** @brief Reads one byte from the x86 I/O port in `dx`. */
-.global x86_64_inb
-.type x86_64_inb, @function
-x86_64_inb:
+.global inb
+.type inb, @function
+inb:
     mov %di, %dx
     in %dx, %al
     ret
 
 /** @brief Writes a 16-bit value to the x86 I/O port in `dx`. */
-.global x86_64_outw
-.type x86_64_outw, @function
-x86_64_outw:
+.global outw
+.type outw, @function
+outw:
     mov %di, %ax
     mov %si, %dx
     out %ax, %dx
     ret
 
 /** @brief Writes a 32-bit value to the x86 I/O port in `dx`. */
-.global x86_64_outl
-.type x86_64_outl, @function
-x86_64_outl:
+.global outl
+.type outl, @function
+outl:
     mov %edi, %eax
     mov %si, %dx
     out %eax, %dx
     ret
 
 /** @brief Reads a 16-bit value from the x86 I/O port in `dx`. */
-.global x86_64_inw
-.type x86_64_inw, @function
-x86_64_inw:
+.global inw
+.type inw, @function
+inw:
     mov %di, %dx
     xor %eax, %eax
     in %dx, %ax
@@ -133,9 +136,9 @@ x86_64_inw:
  * Synchronous privileged PIO; no DMA or saved pointer. Leaves DF clear and
  * preserves callee-saved registers; IRQ/protocol ownership belongs to the caller.
  */
-.global x86_64_insw
-.type x86_64_insw, @function
-x86_64_insw:
+.global insw
+.type insw, @function
+insw:
     mov %rdi, %r8
     mov %rdx, %rcx
     mov %rsi, %rdi
@@ -152,9 +155,9 @@ x86_64_insw:
  * Synchronous privileged PIO; no DMA or saved pointer. Leaves DF clear and
  * preserves callee-saved registers; IRQ/protocol ownership belongs to the caller.
  */
-.global x86_64_outsw
-.type x86_64_outsw, @function
-x86_64_outsw:
+.global outsw
+.type outsw, @function
+outsw:
     mov %rdx, %rcx
     mov %di, %dx
     cld
@@ -162,9 +165,9 @@ x86_64_outsw:
     ret
 
 /** @brief Reads a 32-bit value from the x86 I/O port in `dx`. */
-.global x86_64_inl
-.type x86_64_inl, @function
-x86_64_inl:
+.global inl
+.type inl, @function
+inl:
     mov %di, %dx
     in %dx, %eax
     ret
@@ -427,6 +430,10 @@ isr14_stub:
 .macro PUSH_TRAP_FRAME vector error
     pushq $\error
     pushq $\vector
+    PUSH_IRQ_REGS
+.endm
+
+.macro PUSH_IRQ_REGS
     pushq %rax
     pushq %rbx
     pushq %rcx
@@ -538,7 +545,14 @@ isr13_stub:
 .global \name
 .type \name, @function
 \name:
-    PUSH_TRAP_FRAME \vector 0
+    pushq $0
+    pushq $\vector
+    jmp common_interrupt
+.endm
+
+.type common_interrupt, @function
+common_interrupt:
+    PUSH_IRQ_REGS
     mov %rsp, %rdi
     call irq_dispatch
     test %rax, %rax
@@ -562,7 +576,7 @@ isr13_stub:
 1:
     RESTORE_USER_DEBUG %rsp
     jmp trap_restore_frame
-.endm
+.size common_interrupt, .-common_interrupt
 
 IRQ_STUB irq0_stub 0x20
 IRQ_STUB irq1_stub 0x21
@@ -585,25 +599,23 @@ IRQ_STUB irq14_stub 0x2e
 IRQ_STUB irq15_stub 0x2f
 IRQ_STUB irq32_stub 0x40
 IRQ_STUB irq_membarrier_stub 0x41
-IRQ_STUB irq_acpi_sci_stub 0x49
-IRQ_STUB irq_platform_gsi_stub 0x4a
 IRQ_STUB irq_reschedule_stub 0x42
-IRQ_STUB irq_msi_50_stub 0x50
-IRQ_STUB irq_msi_51_stub 0x51
-IRQ_STUB irq_msi_52_stub 0x52
-IRQ_STUB irq_msi_53_stub 0x53
-IRQ_STUB irq_msi_54_stub 0x54
-IRQ_STUB irq_msi_55_stub 0x55
-IRQ_STUB irq_msi_56_stub 0x56
-IRQ_STUB irq_msi_57_stub 0x57
-IRQ_STUB irq_msi_58_stub 0x58
-IRQ_STUB irq_msi_59_stub 0x59
-IRQ_STUB irq_msi_5a_stub 0x5a
-IRQ_STUB irq_msi_5b_stub 0x5b
-IRQ_STUB irq_msi_5c_stub 0x5c
-IRQ_STUB irq_msi_5d_stub 0x5d
-IRQ_STUB irq_msi_5e_stub 0x5e
-IRQ_STUB irq_msi_5f_stub 0x5f
+IRQ_STUB irq_work_stub 0xf6
+IRQ_STUB irq_reboot_stub 0xf8
+/* Keep each IDT target at a fixed stride across both immediate widths. */
+.balign IRQENTRY_ALIGN
+.global irq_entries_start
+.type irq_entries_start, @function
+irq_entries_start:
+.set vector_nr, FIRST_DEVICE_VECTOR
+.rept FIRST_SYSTEM_VECTOR - FIRST_DEVICE_VECTOR
+    pushq $0
+    pushq $vector_nr
+    jmp common_interrupt
+    .balign IRQENTRY_ALIGN, 0xcc
+    .set vector_nr, vector_nr + 1
+.endr
+.size irq_entries_start, .-irq_entries_start
 IRQ_STUB irqff_stub 0xff
 
 /* int 0x80 entry: push a trap frame, dispatch the syscall, then switch tasks or resume. */

@@ -18,4 +18,6 @@ static inline struct vm_area_struct device_vma_view(const struct task_vma *vma)
     view.native_mapping = vma->device_mapping;
     return view;
 }
+void device_vma_invalidate_pages(struct device_mmap_pages *backing,
+                                 unsigned long first, unsigned long count);
 #endif

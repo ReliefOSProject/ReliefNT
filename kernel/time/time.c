@@ -1,4 +1,6 @@
-#include <reliefnt/sound_service.h>
+#include <linux/spinlock.h>
+#include <linux/delay.h>
+#include <asm/processor.h>
 /*
  * ReliefOS kernel timekeeping: provides ticks, clocks, and timer services.
  * Coordinates scheduler wakeups, elapsed time, and periodic device polling.
@@ -10,41 +12,34 @@
 #include <reliefnt/proc_stats.h>
 #include <reliefnt/pvclock.h>
 #include <reliefnt/time.h>
-#include <reliefnt/usb.h>
-#include <reliefnt/workqueue.h>
+#include <linux/timer.h>
+#include <linux/hrtimer.h>
 #include <reliefnt/kthread.h>
 #include <linux/time.h>
 #include <linux/timex.h>
 #include <reliefnt/time_discipline.h>
 #include <reliefnt/smp.h>
 #include <reliefnt/vdso_data.h>
-#include <reliefnt/lock.h>
 #include <reliefnt/wait.h>
 #include <linux/errno.h>
 
-#include "../../arch/x86_64/port.h"
+#include <linux/io.h>
 
-#define CMOS_ADDRESS 0x70u
-#define CMOS_DATA 0x71u
-#define CMOS_NMI_DISABLE 0x80u
-#define CMOS_SECONDS 0x00u
-#define CMOS_MINUTES 0x02u
-#define CMOS_HOURS 0x04u
-#define CMOS_DAY 0x07u
-#define CMOS_MONTH 0x08u
-#define CMOS_YEAR 0x09u
-#define CMOS_STATUS_A 0x0au
-#define CMOS_STATUS_B 0x0bu
-#define CMOS_CENTURY 0x32u
+#include <linux/rtc.h>
+
 #define PIT_CHANNEL0 0x40u
 #define PIT_COMMAND 0x43u
 #define PIT_LATCH_CHANNEL0 0x00u
 
 static volatile uint64_t ticks;
 static uint64_t wall_unix_seconds;
+#include "timekeeping_internal.h"
+#include <linux/acpi_pmtmr.h>
+
 static uint64_t monotonic_seconds, monotonic_ns;
-static struct kernel_spinlock clock_lock = KERNEL_SPINLOCK_INIT;
-static struct kernel_spinlock pit_lock = KERNEL_SPINLOCK_INIT;
+static u64 clocksource_tick_ns;
+static DEFINE_RAW_SPINLOCK(clock_lock);
+static DEFINE_RAW_SPINLOCK(pit_lock);
 static uint64_t wall_fraction_ns;
 static uint64_t realtime_sequence;
 static uint8_t wall_clock_valid;
@@ -85,183 +80,16 @@ extern uint64_t time_test_rdtsc(void);
 extern bool time_test_tsc_safe(void);
 #endif
 
-/**
- * @brief Short I/O delay between CMOS register select and read.
- */
-static void cmos_wait(void)
-{
-    x86_64_outb(0, 0x80);
-}
-
-/**
- * @brief Read one CMOS register with NMI disabled.
- */
-static uint8_t cmos_read(uint8_t reg)
-{
-    x86_64_outb((uint8_t)(CMOS_NMI_DISABLE | reg), CMOS_ADDRESS);
-    cmos_wait();
-    return x86_64_inb(CMOS_DATA);
-}
-
-/**
- * @brief Return 1 while the RTC is mid-update (status A update flag set).
- */
-static int rtc_update_in_progress(void)
-{
-    return (cmos_read(CMOS_STATUS_A) & 0x80u) != 0;
-}
-
-/**
- * @brief Convert a packed BCD byte to its binary value.
- */
-static uint32_t bcd_to_binary(uint8_t value)
-{
-    return (uint32_t)((value & 0x0fu) + ((value >> 4) * 10u));
-}
-
-/**
- * @brief Return 1 if year is a leap year.
- */
-static int is_leap_year(uint32_t year)
-{
-    return (year % 4u == 0 && year % 100u != 0) || (year % 400u == 0);
-}
-
-/**
- * @brief Return the number of days in month of year (Feb 29 on leap years; 31 for out-of-range months).
- */
-static uint32_t days_in_month(uint32_t year, uint32_t month)
-{
-    static const uint8_t days[] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
-    if (month == 2 && is_leap_year(year)) {
-        return 29;
-    }
-    if (month < 1 || month > 12) {
-        return 31;
-    }
-    return days[month - 1];
-}
-
-/**
- * @brief Return 1 if the date/time fields form a plausible calendar value.
- */
-static int rtc_datetime_valid(uint32_t year, uint32_t month, uint32_t day,
-                              uint32_t hour, uint32_t minute, uint32_t second)
-{
-    return year >= 1970 && year <= 9999 &&
-           month >= 1 && month <= 12 &&
-           day >= 1 && day <= days_in_month(year, month) &&
-           hour < 24 && minute < 60 && second < 60;
-}
-
-/**
- * @brief Convert a Gregorian date/time to Unix seconds since 1970.
- */
-static uint64_t datetime_to_unix(uint32_t year, uint32_t month, uint32_t day,
-                                 uint32_t hour, uint32_t minute, uint32_t second)
-{
-    uint64_t days = 0;
-    for (uint32_t y = 1970; y < year; ++y) {
-        days += is_leap_year(y) ? 366ULL : 365ULL;
-    }
-    for (uint32_t m = 1; m < month; ++m) {
-        days += days_in_month(year, m);
-    }
-    days += day - 1;
-    return days * 86400ULL + (uint64_t)hour * 3600ULL +
-           (uint64_t)minute * 60ULL + second;
-}
-
-/**
- * @brief Split unix_seconds into year/month/day/hour/minute/second in info.
- */
 static void unix_to_datetime(uint64_t unix_seconds, struct reliefos_time_info *info)
 {
-    uint64_t days = unix_seconds / 86400ULL;
-    uint32_t rem = (uint32_t)(unix_seconds % 86400ULL);
-    uint32_t year = 1970;
-    while (1) {
-        uint32_t year_days = is_leap_year(year) ? 366u : 365u;
-        if (days < year_days) {
-            break;
-        }
-        days -= year_days;
-        ++year;
-    }
-    uint32_t month = 1;
-    while (1) {
-        uint32_t month_days = days_in_month(year, month);
-        if (days < month_days) {
-            break;
-        }
-        days -= month_days;
-        ++month;
-    }
-    info->year = year;
-    info->month = month;
-    info->day = (uint32_t)days + 1;
-    info->hour = rem / 3600u;
-    rem %= 3600u;
-    info->minute = rem / 60u;
-    info->second = rem % 60u;
-}
-
-/**
- * @brief Read the RTC (BCD or binary, 12/24h) into Unix seconds; returns 0, or -1 if invalid.
- */
-static int rtc_read_unix_seconds(uint64_t *out)
-{
-    uint8_t second;
-    uint8_t minute;
-    uint8_t hour_raw;
-    uint8_t day;
-    uint8_t month;
-    uint8_t year;
-    uint8_t century;
-    uint8_t status_b;
-    for (uint32_t attempt = 0; attempt < 100000; ++attempt) {
-        if (!rtc_update_in_progress()) {
-            break;
-        }
-    }
-    second = cmos_read(CMOS_SECONDS);
-    minute = cmos_read(CMOS_MINUTES);
-    hour_raw = cmos_read(CMOS_HOURS);
-    day = cmos_read(CMOS_DAY);
-    month = cmos_read(CMOS_MONTH);
-    year = cmos_read(CMOS_YEAR);
-    century = cmos_read(CMOS_CENTURY);
-    status_b = cmos_read(CMOS_STATUS_B);
-
-    uint8_t pm = hour_raw & 0x80u;
-    uint32_t hour = hour_raw & 0x7fu;
-    uint32_t full_year;
-    if ((status_b & 0x04u) == 0) {
-        second = (uint8_t)bcd_to_binary(second);
-        minute = (uint8_t)bcd_to_binary(minute);
-        hour = bcd_to_binary((uint8_t)hour);
-        day = (uint8_t)bcd_to_binary(day);
-        month = (uint8_t)bcd_to_binary(month);
-        year = (uint8_t)bcd_to_binary(year);
-        century = (uint8_t)bcd_to_binary(century);
-    }
-    if ((status_b & 0x02u) == 0) {
-        if (pm && hour < 12) {
-            hour += 12;
-        } else if (!pm && hour == 12) {
-            hour = 0;
-        }
-    }
-    if (century) {
-        full_year = (uint32_t)century * 100u + year;
-    } else {
-        full_year = year >= 70 ? 1900u + year : 2000u + year;
-    }
-    if (!rtc_datetime_valid(full_year, month, day, hour, minute, second)) {
-        return -1;
-    }
-    *out = datetime_to_unix(full_year, month, day, hour, minute, second);
-    return 0;
+    struct rtc_time tm;
+    rtc_time64_to_tm(unix_seconds, &tm);
+    info->year = tm.tm_year + 1900;
+    info->month = tm.tm_mon + 1;
+    info->day = tm.tm_mday;
+    info->hour = tm.tm_hour;
+    info->minute = tm.tm_min;
+    info->second = tm.tm_sec;
 }
 
 /**
@@ -271,7 +99,7 @@ void time_init(void)
 {
     ticks = 0;
     wall_unix_seconds = 0;
-    monotonic_seconds = monotonic_ns = 0;
+    monotonic_seconds = monotonic_ns = clocksource_tick_ns = 0;
     wall_fraction_ns = 0;
     wall_clock_valid = 0;
     pit_divisor = 0;
@@ -294,7 +122,10 @@ void time_init(void)
     monotonic_floor = (struct reliefnt_vdso_timestamp){0, 0};
     monotonic_floor_valid = 0;
     vdso_data = 0;
-    if (rtc_read_unix_seconds(&wall_unix_seconds) == 0) {
+    struct timespec64 persistent;
+    read_persistent_clock64(&persistent);
+    if (persistent.tv_sec > 0 && persistent.tv_sec <= RTC_TIMESTAMP_END_9999) {
+        wall_unix_seconds = persistent.tv_sec;
         struct reliefos_time_info info;
         wall_clock_valid = 1;
         unix_to_datetime(wall_unix_seconds, &info);
@@ -435,7 +266,10 @@ static void time_monotonic_floor_advance_locked(struct reliefnt_vdso_timestamp *
 
 static uint64_t time_legacy_fraction_at(uint64_t sample)
 {
-    if (!tsc_ready || !tsc_per_us || sample < tsc_anchor) return 0;
+    if (!tsc_ready || !tsc_per_us || sample < tsc_anchor) {
+        u64 elapsed = clocksource_read_ns() - clocksource_tick_ns;
+        return ticks && elapsed > TIME_NOMINAL_TICK_NS ? TIME_NOMINAL_TICK_NS : elapsed;
+    }
     uint64_t fraction = ((sample - tsc_anchor) / tsc_per_us) * 1000ULL;
     return fraction > TIME_NOMINAL_TICK_NS ? TIME_NOMINAL_TICK_NS : fraction;
 }
@@ -743,12 +577,12 @@ static void time_pvclock_update_coarse_locked(void)
 
 /**
  * @brief Advance clock and service devices with no clock lock held.
- * @return None. IRQ context; audio consumes at most 32 completions, no waiting.
+ * @return None. IRQ context. Local timers service device deadlines.
  */
 void time_on_tick(void)
 {
     uint64_t flags;
-    kernel_spin_lock_irqsave(&clock_lock, &flags);
+    raw_spin_lock_irqsave(&clock_lock, flags);
     uint64_t anchor = time_rdtsc();
     bool was_pvclock = hres_mode == RELIEFNT_VDSO_MODE_PVCLOCK;
     uint64_t sample = time_hres_sample_locked(anchor);
@@ -767,15 +601,21 @@ void time_on_tick(void)
         time_tsc_calibration_sample(tsc_anchor);
     }
     uint64_t elapsed = time_discipline_tick_ns();
+    clocksource_tick_ns = clocksource_read_ns();
+    if (ticks == 1 && !hres_mode && clocksource_tick_ns > elapsed)
+        elapsed = clocksource_tick_ns;
     if (hres_mode == RELIEFNT_VDSO_MODE_PVCLOCK) {
         time_pvclock_update_coarse_locked();
     } else if (!was_pvclock) {
         /* Demotion on this tick already settled and advanced both clocks. */
         monotonic_ns += elapsed;
-        if (monotonic_ns >= 1000000000) { monotonic_ns -= 1000000000; ++monotonic_seconds; }
+        if (monotonic_ns >= NSEC_PER_SEC) {
+            monotonic_seconds += monotonic_ns / NSEC_PER_SEC;
+            monotonic_ns %= NSEC_PER_SEC;
+        }
         if (wall_clock_valid) {
             wall_fraction_ns += elapsed;
-            if (wall_fraction_ns >= 1000000000) {
+            while (wall_fraction_ns >= 1000000000) {
                 wall_fraction_ns -= 1000000000;
                 ++wall_unix_seconds;
                 leap_correction = time_discipline_second(wall_unix_seconds);
@@ -789,13 +629,12 @@ void time_on_tick(void)
     if (hres_mode) time_hres_configure_locked(sample, time_discipline_peek_tick_ns());
     time_hres_refresh_safety_locked(anchor);
     time_vdso_publish_locked();
-    kernel_spin_unlock_irqrestore(&clock_lock, flags);
-    sound_service_tick();
-    usb_poll();
+    raw_spin_unlock_irqrestore(&clock_lock, flags);
+    hrtimer_run_queues();
+    run_local_timers();
     sched_on_tick();
     kernel_poll_fallback_notify();
     kthread_tick();
-    kernel_workqueue_tick();
 }
 
 /**
@@ -899,9 +738,9 @@ int time_clock_get(int32_t clock, struct linux_timespec *value)
         clock == LINUX_CLOCK_THREAD_CPUTIME_ID)
         return sched_cpu_clock_get(clock, false, value);
     uint64_t flags;
-    kernel_spin_lock_irqsave(&clock_lock, &flags);
+    raw_spin_lock_irqsave(&clock_lock, flags);
     int result = time_clock_get_locked(clock, value);
-    kernel_spin_unlock_irqrestore(&clock_lock, flags);
+    raw_spin_unlock_irqrestore(&clock_lock, flags);
     return result;
 }
 
@@ -912,10 +751,10 @@ int time_clock_get(int32_t clock, struct linux_timespec *value)
 uint64_t time_realtime_snapshot(struct linux_timespec *value)
 {
     uint64_t flags;
-    kernel_spin_lock_irqsave(&clock_lock, &flags);
+    raw_spin_lock_irqsave(&clock_lock, flags);
     time_clock_get_locked(LINUX_CLOCK_REALTIME, value);
     uint64_t sequence = realtime_sequence;
-    kernel_spin_unlock_irqrestore(&clock_lock, flags);
+    raw_spin_unlock_irqrestore(&clock_lock, flags);
     return sequence;
 }
 
@@ -933,7 +772,7 @@ int time_clock_getres(int32_t clock, struct linux_timespec *value)
         clock == LINUX_CLOCK_THREAD_CPUTIME_ID)
         return sched_cpu_clock_get(clock, true, value);
     uint64_t flags;
-    kernel_spin_lock_irqsave(&clock_lock, &flags);
+    raw_spin_lock_irqsave(&clock_lock, flags);
     struct linux_timespec now;
     int result = time_clock_get_locked(clock, &now);
     if (result == 0) {
@@ -953,28 +792,28 @@ int time_clock_getres(int32_t clock, struct linux_timespec *value)
             value->tv_nsec = (int64_t)resolution;
         }
     }
-    kernel_spin_unlock_irqrestore(&clock_lock, flags);
+    raw_spin_unlock_irqrestore(&clock_lock, flags);
     return result;
 }
 
 void time_vdso_bind(struct reliefnt_vdso_data *data)
 {
     uint64_t flags;
-    kernel_spin_lock_irqsave(&clock_lock, &flags);
+    raw_spin_lock_irqsave(&clock_lock, flags);
     vdso_data = data;
     if (data) {
         uint64_t sample = time_rdtsc();
         time_hres_refresh_safety_locked(sample);
         time_vdso_publish_locked();
     }
-    kernel_spin_unlock_irqrestore(&clock_lock, flags);
+    raw_spin_unlock_irqrestore(&clock_lock, flags);
 }
 
 /** @brief Apply real oscillator/phase discipline and return its current state. */
 int time_adjust(struct linux_timex *value, bool privileged)
 {
     uint64_t flags;
-    kernel_spin_lock_irqsave(&clock_lock, &flags);
+    raw_spin_lock_irqsave(&clock_lock, flags);
     uint64_t sample = time_rdtsc();
     time_hres_refresh_safety_locked(sample);
     struct linux_timespec now;
@@ -990,7 +829,7 @@ int time_adjust(struct linux_timex *value, bool privileged)
         time_hres_refresh_safety_locked(tsc);
         time_vdso_publish_locked();
     }
-    kernel_spin_unlock_irqrestore(&clock_lock, flags);
+    raw_spin_unlock_irqrestore(&clock_lock, flags);
     return result;
 }
 
@@ -1011,11 +850,11 @@ static uint16_t pit_current_count(void)
 {
     uint64_t flags;
     /* The latch and its two-byte read are shared across all CPUs. */
-    kernel_spin_lock_irqsave(&pit_lock, &flags);
-    x86_64_outb(PIT_LATCH_CHANNEL0, PIT_COMMAND);
-    uint8_t low = x86_64_inb(PIT_CHANNEL0);
-    uint8_t high = x86_64_inb(PIT_CHANNEL0);
-    kernel_spin_unlock_irqrestore(&pit_lock, flags);
+    raw_spin_lock_irqsave(&pit_lock, flags);
+    outb(PIT_LATCH_CHANNEL0, PIT_COMMAND);
+    uint8_t low = inb(PIT_CHANNEL0);
+    uint8_t high = inb(PIT_CHANNEL0);
+    raw_spin_unlock_irqrestore(&pit_lock, flags);
     return (uint16_t)((uint16_t)low | ((uint16_t)high << 8));
 }
 
@@ -1108,13 +947,13 @@ int time_wall_clock(struct reliefos_time_info *info)
         return -1;
     }
     uint64_t flags;
-    kernel_spin_lock_irqsave(&clock_lock, &flags);
+    raw_spin_lock_irqsave(&clock_lock, flags);
     info->unix_seconds = wall_unix_seconds;
     info->uptime_ms = time_uptime_ms();
     info->valid = 1;
     info->reserved = 0;
     unix_to_datetime(wall_unix_seconds, info);
-    kernel_spin_unlock_irqrestore(&clock_lock, flags);
+    raw_spin_unlock_irqrestore(&clock_lock, flags);
     return 0;
 }
 
@@ -1134,12 +973,8 @@ int time_set_wall_clock_ns(uint64_t unix_seconds, uint32_t nanoseconds)
         return -1;
     }
     unix_to_datetime(unix_seconds, &info);
-    if (!rtc_datetime_valid(info.year, info.month, info.day, info.hour,
-                            info.minute, info.second)) {
-        return -1;
-    }
     uint64_t flags;
-    kernel_spin_lock_irqsave(&clock_lock, &flags);
+    raw_spin_lock_irqsave(&clock_lock, flags);
     struct linux_timespec previous;
     time_clock_get_locked(LINUX_CLOCK_REALTIME, &previous);
     bool stepped = (uint64_t)previous.tv_sec != unix_seconds ||
@@ -1157,27 +992,12 @@ int time_set_wall_clock_ns(uint64_t unix_seconds, uint32_t nanoseconds)
     if (hres_mode) time_hres_configure_locked(sample, time_discipline_peek_tick_ns());
     time_hres_refresh_safety_locked(tsc);
     time_vdso_publish_locked();
-    kernel_spin_unlock_irqrestore(&clock_lock, flags);
+    raw_spin_unlock_irqrestore(&clock_lock, flags);
     if (stepped) kernel_poll_readiness_notify();
     console_info("[reliefnt] wall clock set %u-%u-%u %u:%u:%u\n",
                    info.year, info.month, info.day, info.hour,
                    info.minute, info.second);
     return 0;
-}
-
-/**
- * @brief Busy-halt until at least ms milliseconds have elapsed.
- */
-void time_sleep_ms(uint64_t ms)
-{
-    uint64_t delta = (ms * RELIEFNT_TICK_HZ + 999ULL) / 1000ULL;
-    if (delta == 0) {
-        delta = 1;
-    }
-    uint64_t end = ticks + delta;
-    while (ticks < end) {
-        __asm__ volatile("sti; hlt; cli");
-    }
 }
 
 /* Native filesystem modules share this core-owned interface; CRC/release
@@ -1191,3 +1011,67 @@ EXPORT_SYMBOL(time_clock_get);
 EXPORT_SYMBOL(time_clock_getres);
 EXPORT_SYMBOL(time_uptime_us);
 EXPORT_SYMBOL(time_work_counter_us);
+
+void udelay(unsigned long usecs)
+{
+    /* Never depend on an interrupt-driven tick while the caller masks IRQs.
+     * Small chunks keep multiplication bounded and allow recalibration. */
+    while (usecs) {
+        unsigned long us = usecs > 1000 ? 1000 : usecs;
+        usecs -= us;
+        uint64_t rate = tsc_ready ? tsc_per_us : 0;
+        if (rate) {
+            uint64_t start = time_rdtsc();
+            while (time_rdtsc() - start < us * rate) cpu_relax();
+            continue;
+        }
+        if (pmtmr_ioport) {
+            u32 base = acpi_pm_read_early();
+            unsigned long cycles = (us * PMTMR_TICKS_PER_SEC + 999999UL) / 1000000UL + 1;
+            unsigned int retry = 0;
+            while (((acpi_pm_read_early() - base) & ACPI_PM_MASK) < cycles && retry < 65536) {
+                ++retry;
+                cpu_relax();
+            }
+            if (retry < 65536) continue;
+        }
+        uint16_t reload = pit_divisor;
+        if (reload) {
+            uint16_t last = pit_current_count();
+            unsigned long left = (us * 1193182UL + 999999UL) / 1000000UL + 1;
+            unsigned int stalled = 0;
+            while (left && stalled < 4096) {
+                uint16_t now = pit_current_count();
+                if (last > reload || now > reload || last == now) {
+                    ++stalled;
+                    last = now;
+                    continue;
+                }
+                unsigned long delta = last > now ? last - now : last + reload - now;
+                last = now;
+                left = delta < left ? left - delta : 0;
+                stalled = 0;
+            }
+            if (!left) continue;
+        }
+        /* Early boot or unavailable counter. Keep a finite fallback. */
+        for (unsigned long n = 0; n < us * 1024; ++n) cpu_relax();
+    }
+}
+EXPORT_SYMBOL(udelay);
+
+/** @brief Spin for a short device timing interval using the calibrated TSC. */
+void ndelay(unsigned long nsecs)
+{
+    if (nsecs >= 1000) {
+        udelay(nsecs / 1000);
+        nsecs %= 1000;
+    }
+    if (!nsecs) return;
+    uint64_t rate = tsc_ready ? tsc_per_us : 0;
+    if (!rate) { udelay(1); return; }
+    uint64_t cycles = (rate * nsecs + 999) / 1000;
+    uint64_t start = time_rdtsc();
+    while (time_rdtsc() - start < cycles) cpu_relax();
+}
+EXPORT_SYMBOL(ndelay);

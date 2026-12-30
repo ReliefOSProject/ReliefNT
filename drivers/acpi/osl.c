@@ -1,51 +1,59 @@
 /* SPDX-License-Identifier: Apache-2.0 */
-#include <reliefnt/acpi_platform.h>
+#include <asm/processor.h>
 #include <reliefnt/console.h>
-#include <reliefnt/heap.h>
-#include <reliefnt/kthread.h>
-#include <reliefnt/lock.h>
+#include <linux/semaphore.h>
+#include <linux/delay.h>
+#include <linux/ktime.h>
+#include <linux/jiffies.h>
+#include <linux/irqflags.h>
+#include <asm/pci_x86.h>
+#include <linux/workqueue.h>
+#include <linux/mutex.h>
+#include <linux/hardirq.h>
+#include <reliefnt/sched.h>
 #include <reliefnt/memory_topology.h>
 #include <reliefnt/paging.h>
-#include <reliefnt/pci.h>
-#include <reliefnt/power.h>
+#include <linux/pci.h>
+#include <linux/acpi.h>
+#include <acpi/uacpi.h>
+#include <linux/slab.h>
+#include <asm/io_apic.h>
+#include <asm/acpi.h>
 #include <reliefnt/time.h>
-#include <uacpi/acpi.h>
 #include <uacpi/kernel_api.h>
-#include "../../arch/x86_64/port.h"
+#include <linux/io.h>
 #include "internal.h"
 
-/* AML and deferred callbacks are serialized by the BSP power thread. The SCI
- * can signal a semaphore or enqueue work while that thread is asleep. */
-struct acpi_semaphore {
-    uint32_t units;
-    struct kthread *waiter;
-};
-
 struct acpi_work {
-    struct acpi_work *next;
+    struct work_struct work;
     uacpi_work_handler function;
     uacpi_handle context;
 };
-static struct acpi_work *work_head, **work_tail = &work_head;
+static struct workqueue_struct *kacpid_wq, *kacpi_notify_wq;
+static atomic_t acpi_active_work = ATOMIC_INIT(0);
+static LIST_HEAD(acpi_irqs);
+static DEFINE_MUTEX(acpi_irq_lock);
 static struct acpi_rsdp rsdp;
-static struct {
+struct acpi_irq {
+    struct list_head node;
     uacpi_interrupt_handler function;
     uacpi_handle context;
-    uacpi_u32 irq;
-} sci;
+    u32 gsi;
+    int irq;
+};
 
 uacpi_status uacpi_kernel_get_rsdp(uacpi_phys_addr *address)
 {
-    *address = power_acpi_rsdp_address();
-    return *address && power_acpi_copy_rsdp(&rsdp, sizeof(rsdp)) ? UACPI_STATUS_OK :
+    *address = acpi_os_get_root_pointer();
+    return *address && x86_acpi_copy_rsdp(&rsdp, sizeof(rsdp)) ? UACPI_STATUS_OK :
                                                                  UACPI_STATUS_NOT_FOUND;
 }
 
 static bool acpi_reserved_range(uint64_t base, uint64_t length)
 {
-    for (uint32_t i = 0; i < power_acpi_resource_count(); ++i) {
+    for (uint32_t i = 0; i < x86_acpi_reservation_count(); ++i) {
         uint64_t address, bytes;
-        if (power_acpi_resource(i, &address, &bytes) &&
+        if (x86_acpi_reservation(i, &address, &bytes) &&
             base >= address && base - address <= bytes && length <= bytes - (base - address))
             return true;
     }
@@ -69,7 +77,7 @@ void *uacpi_kernel_map(uacpi_phys_addr address, uacpi_size length)
 {
     /* uACPI asks for the extended descriptor even for ACPI 1.0. The boot
      * loader may have copied only the first 20 bytes of that descriptor. */
-    if (address && address == power_acpi_rsdp_address() && length == sizeof(rsdp))
+    if (address && address == acpi_os_get_root_pointer() && length == sizeof(rsdp))
         return &rsdp;
     if (!address || !length || length > 16u * 1024u * 1024u ||
         !paging_phys_addressable(address, length))
@@ -79,10 +87,8 @@ void *uacpi_kernel_map(uacpi_phys_addr address, uacpi_size length)
             return UACPI_MAP_FAILED;
         return paging_kernel_direct_map(address);
     }
-    const uint64_t offset = address & 4095u;
-    uint64_t mapped = (length + offset + 4095u) & ~4095ull;
-    uint8_t *memory = paging_ioremap_uc(address - offset, mapped);
-    return memory ? memory + offset : UACPI_MAP_FAILED;
+    void *memory = ioremap(address, length);
+    return memory ? memory : UACPI_MAP_FAILED;
 }
 
 void uacpi_kernel_unmap(void *address, uacpi_size length)
@@ -91,8 +97,8 @@ void uacpi_kernel_unmap(void *address, uacpi_size length)
     if (address == &rsdp ||
         base - RELIEFNT_KERNEL_DIRECT_MAP_BASE < RELIEFNT_KERNEL_DIRECT_MAP_SIZE)
         return;
-    uint64_t offset = base & 4095u;
-    (void)paging_iounmap((void *)(base - offset), (length + offset + 4095u) & ~4095ull);
+    (void)length;
+    iounmap(address);
 }
 
 void uacpi_kernel_log(uacpi_log_level level, const uacpi_char *message)
@@ -107,13 +113,13 @@ void uacpi_kernel_log(uacpi_log_level level, const uacpi_char *message)
 
 void *uacpi_kernel_alloc(uacpi_size size)
 {
-    return kernel_malloc(size);
+    return kmalloc(size, GFP_KERNEL);
 }
 
 void uacpi_kernel_free(void *address)
 {
     if (address)
-        kernel_free(address);
+        kfree(address);
 }
 
 struct acpi_io_range { uint32_t base, length; };
@@ -122,7 +128,7 @@ uacpi_status uacpi_kernel_io_map(uacpi_io_addr base, uacpi_size length, uacpi_ha
 {
     if (base > UINT16_MAX || !length || length > 0x10000u - base)
         return UACPI_STATUS_INVALID_ARGUMENT;
-    struct acpi_io_range *range = kernel_malloc(sizeof(*range));
+    struct acpi_io_range *range = kmalloc(sizeof(*range), GFP_KERNEL);
     if (!range)
         return UACPI_STATUS_OUT_OF_MEMORY;
     *range = (struct acpi_io_range){base, length};
@@ -142,7 +148,7 @@ uacpi_status uacpi_kernel_io_read##bits(uacpi_handle handle, uacpi_size offset, 
     const struct acpi_io_range *range = handle; \
     if (offset >= range->length || sizeof(*value) > range->length - offset) \
         return UACPI_STATUS_INVALID_ARGUMENT; \
-    *value = x86_64_in##suffix(range->base + offset); \
+    *value = in##suffix(range->base + offset); \
     return UACPI_STATUS_OK; \
 } \
 uacpi_status uacpi_kernel_io_write##bits(uacpi_handle handle, uacpi_size offset, \
@@ -151,7 +157,7 @@ uacpi_status uacpi_kernel_io_write##bits(uacpi_handle handle, uacpi_size offset,
     const struct acpi_io_range *range = handle; \
     if (offset >= range->length || sizeof(value) > range->length - offset) \
         return UACPI_STATUS_INVALID_ARGUMENT; \
-    x86_64_out##suffix(value, range->base + offset); \
+    out##suffix(value, range->base + offset); \
     return UACPI_STATUS_OK; \
 }
 ACPI_IO_ACCESS(8, b)
@@ -160,231 +166,171 @@ ACPI_IO_ACCESS(32, l)
 
 uacpi_status uacpi_kernel_pci_device_open(uacpi_pci_address address, uacpi_handle *out)
 {
-    if (address.segment || address.device > 31 || address.function > 7)
-        return UACPI_STATUS_INVALID_ARGUMENT;
-    if (pci_read_device(address.bus, address.device, address.function, NULL))
-        return UACPI_STATUS_NOT_FOUND;
-    uacpi_pci_address *identity = kernel_malloc(sizeof(*identity));
-    if (!identity)
-        return UACPI_STATUS_OUT_OF_MEMORY;
-    *identity = address;
-    *out = identity;
+    if (address.device > 31 || address.function > 7) return UACPI_STATUS_INVALID_ARGUMENT;
+    uacpi_pci_address *id = kmalloc(sizeof(*id), GFP_KERNEL);
+    if (!id) return UACPI_STATUS_OUT_OF_MEMORY;
+    *id = address;
+    *out = id;
     return UACPI_STATUS_OK;
 }
 
 void uacpi_kernel_pci_device_close(uacpi_handle handle)
 {
-    uacpi_kernel_free(handle);
-}
-
-uacpi_status uacpi_kernel_pci_read8(uacpi_handle handle, uacpi_size offset, uacpi_u8 *value)
-{
-    const uacpi_pci_address *pci = handle;
-    if (offset > UINT8_MAX)
-        return UACPI_STATUS_INVALID_ARGUMENT;
-    uint32_t dword = pci_config_read32(pci->bus, pci->device, pci->function, offset & ~3u);
-    *value = dword >> ((offset & 3u) * 8);
-    return UACPI_STATUS_OK;
+    kfree(handle);
 }
 
 #define ACPI_PCI_ACCESS(bits) \
 uacpi_status uacpi_kernel_pci_read##bits(uacpi_handle handle, uacpi_size offset, \
                                         uacpi_u##bits *value) \
 { \
-    const uacpi_pci_address *pci = handle; \
-    if (offset > UINT8_MAX || (offset & (sizeof(*value) - 1))) \
-        return UACPI_STATUS_INVALID_ARGUMENT; \
-    *value = pci_config_read##bits(pci->bus, pci->device, pci->function, offset); \
+    const uacpi_pci_address *id = handle; \
+    u32 data = 0; \
+    if (!id || offset > PCI_CFG_SPACE_EXP_SIZE - sizeof(*value) || \
+        raw_pci_read(id->segment, id->bus, PCI_DEVFN(id->device, id->function), \
+                     offset, sizeof(*value), &data)) return UACPI_STATUS_INVALID_ARGUMENT; \
+    *value = data; \
     return UACPI_STATUS_OK; \
-}
-ACPI_PCI_ACCESS(16)
-ACPI_PCI_ACCESS(32)
-
-#define ACPI_PCI_WRITE(bits) \
+} \
 uacpi_status uacpi_kernel_pci_write##bits(uacpi_handle handle, uacpi_size offset, \
                                          uacpi_u##bits value) \
 { \
-    const uacpi_pci_address *pci = handle; \
-    if (offset > UINT8_MAX || (offset & (sizeof(value) - 1))) \
-        return UACPI_STATUS_INVALID_ARGUMENT; \
-    pci_config_write##bits(pci->bus, pci->device, pci->function, offset, value); \
+    const uacpi_pci_address *id = handle; \
+    if (!id || offset > PCI_CFG_SPACE_EXP_SIZE - sizeof(value) || \
+        raw_pci_write(id->segment, id->bus, PCI_DEVFN(id->device, id->function), \
+                      offset, sizeof(value), value)) return UACPI_STATUS_INVALID_ARGUMENT; \
     return UACPI_STATUS_OK; \
 }
-ACPI_PCI_WRITE(8)
-ACPI_PCI_WRITE(16)
-ACPI_PCI_WRITE(32)
+ACPI_PCI_ACCESS(8)
+ACPI_PCI_ACCESS(16)
+ACPI_PCI_ACCESS(32)
 
 uacpi_u64 uacpi_kernel_get_nanoseconds_since_boot(void)
 {
-    static uint64_t last;
-    uint64_t now = time_uptime_us() * 1000u;
-    if (now > last)
-        last = now;
-    return last;
-}
-
-void acpi_delay_us(uint32_t usec)
-{
-    uint32_t start, mask, counter, unused;
-    if (!usec)
-        return;
-    if (power_acpi_pm_timer_read(&start, &mask)) {
-        uint32_t needed = ((uint64_t)usec * ACPI_PM_TIMER_HZ + 999999u) / 1000000u;
-        for (uint32_t spin = 0; spin < usec * 4096u; ++spin) {
-            if (!power_acpi_pm_timer_read(&counter, &unused) ||
-                ((counter - start) & mask) >= needed)
-                break;
-            __asm__ volatile("pause");
-        }
-        return;
-    }
-    const uint64_t begin = time_work_counter_us();
-    for (uint32_t spin = 0; spin < usec * 4096u; ++spin) {
-        if (time_work_counter_us() - begin >= usec)
-            break;
-        __asm__ volatile("pause");
-    }
+    return ktime_get_boottime_ns();
 }
 
 void uacpi_kernel_stall(uacpi_u8 usec)
 {
-    acpi_delay_us(usec);
-}
-
-static uint64_t deadline_ms(uint64_t msec)
-{
-    return time_ticks() + msec / 10u + (msec % 10u != 0) + 1;
+    udelay(usec);
 }
 
 void uacpi_kernel_sleep(uacpi_u64 msec)
 {
-    if (!msec)
-        return;
-    uint64_t deadline = deadline_ms(msec);
-    while (time_ticks() < deadline)
-        if (kthread_sleep_until(deadline))
-            break;
+    while (msec) {
+        unsigned int slice = msec > 1000 ? 1000 : msec;
+        if (irqs_disabled() || !sched_current_task()) mdelay(slice);
+        else msleep(slice);
+        msec -= slice;
+    }
 }
 
 uacpi_handle uacpi_kernel_create_semaphore(uacpi_u32 units)
 {
-    struct acpi_semaphore *sem = kernel_malloc(sizeof(*sem));
-    if (sem)
-        *sem = (struct acpi_semaphore){.units = units};
+    struct semaphore *sem = kmalloc(sizeof(*sem), GFP_KERNEL);
+    if (sem) sema_init(sem, units);
     return sem;
 }
 
 void uacpi_kernel_free_semaphore(uacpi_handle handle)
 {
-    uacpi_kernel_free(handle);
+    kfree(handle);
 }
 
 uacpi_thread_id uacpi_kernel_get_thread_id(void)
 {
-    return (uacpi_thread_id)kthread_current();
+    static char boot_thread;
+    struct task_struct *task = sched_current_task();
+    return task ? (uacpi_thread_id)task : &boot_thread;
 }
 
 uacpi_status uacpi_kernel_wait_for_semaphore(uacpi_handle handle, uacpi_u16 timeout)
 {
-    struct acpi_semaphore *sem = handle;
-    const uint64_t deadline = timeout == UINT16_MAX ? UINT64_MAX : deadline_ms(timeout);
-    uint64_t flags = kernel_irq_save();
-    while (!sem->units) {
-        if (!timeout || time_ticks() >= deadline) {
-            kernel_irq_restore(flags);
-            return UACPI_STATUS_TIMEOUT;
-        }
-        sem->waiter = kthread_current();
-        kernel_irq_restore(flags);
-        int rc = kthread_sleep_until(deadline);
-        flags = kernel_irq_save();
-        sem->waiter = NULL;
-        if (rc) {
-            kernel_irq_restore(flags);
-            return UACPI_STATUS_INTERNAL_ERROR;
-        }
-    }
-    --sem->units;
-    kernel_irq_restore(flags);
-    return UACPI_STATUS_OK;
+    if (!down_trylock(handle)) return UACPI_STATUS_OK;
+    if (!timeout || irqs_disabled() || !sched_current_task()) return UACPI_STATUS_TIMEOUT;
+    long ticks = timeout == UINT16_MAX ? MAX_SCHEDULE_TIMEOUT : msecs_to_jiffies(timeout);
+    return down_timeout(handle, ticks) ? UACPI_STATUS_TIMEOUT : UACPI_STATUS_OK;
 }
 
-void uacpi_kernel_signal_semaphore(uacpi_handle handle)
-{
-    struct acpi_semaphore *sem = handle;
-    uint64_t flags = kernel_irq_save();
-    if (sem->units != UINT32_MAX)
-        ++sem->units;
-    if (sem->waiter)
-        kthread_wake(sem->waiter);
-    kernel_irq_restore(flags);
-}
+void uacpi_kernel_signal_semaphore(uacpi_handle handle) { up(handle); }
 
 uacpi_interrupt_state uacpi_kernel_disable_interrupts(void)
 {
-    return kernel_irq_save();
+    unsigned long flags;
+    local_irq_save(flags);
+    return flags;
 }
 
-void uacpi_kernel_restore_interrupts(uacpi_interrupt_state flags)
-{
-    kernel_irq_restore(flags);
-}
+void uacpi_kernel_restore_interrupts(uacpi_interrupt_state flags) { local_irq_restore(flags); }
 
 uacpi_handle uacpi_kernel_create_spinlock(void)
 {
-    struct kernel_spinlock *lock = kernel_malloc(sizeof(*lock));
-    if (lock)
-        kernel_spin_init(lock);
+    raw_spinlock_t *lock = kmalloc(sizeof(*lock), GFP_KERNEL);
+    if (lock) raw_spin_lock_init(lock);
     return lock;
 }
 
-void uacpi_kernel_free_spinlock(uacpi_handle handle)
-{
-    uacpi_kernel_free(handle);
-}
+void uacpi_kernel_free_spinlock(uacpi_handle handle) { kfree(handle); }
 
 uacpi_cpu_flags uacpi_kernel_lock_spinlock(uacpi_handle handle)
 {
-    uint64_t flags;
-    kernel_spin_lock_irqsave(handle, &flags);
+    unsigned long flags;
+    raw_spin_lock_irqsave(handle, flags);
     return flags;
 }
 
 void uacpi_kernel_unlock_spinlock(uacpi_handle handle, uacpi_cpu_flags flags)
 {
-    kernel_spin_unlock_irqrestore(handle, flags);
+    raw_spin_unlock_irqrestore(handle, flags);
 }
 
-static void sci_interrupt(void *unused)
+static irqreturn_t acpi_irq(int irq, void *data)
 {
-    (void)unused;
-    sci.function(sci.context);
+    (void)irq;
+    struct acpi_irq *entry = data;
+    return entry->function(entry->context) == UACPI_INTERRUPT_HANDLED ? IRQ_HANDLED : IRQ_NONE;
 }
 
 uacpi_status uacpi_kernel_install_interrupt_handler(uacpi_u32 irq, uacpi_interrupt_handler handler,
                                                    uacpi_handle context, uacpi_handle *out)
 {
-    if (sci.function)
-        return UACPI_STATUS_ALREADY_EXISTS;
-    sci.irq = irq;
-    sci.function = handler;
-    sci.context = context;
-    if (!irq_acpi_install(irq, sci_interrupt, NULL)) {
-        sci.function = NULL;
-        return UACPI_STATUS_NOT_FOUND;
+    if (!handler || !out) return UACPI_STATUS_INVALID_ARGUMENT;
+    struct acpi_irq *entry = kzalloc(sizeof(*entry), GFP_KERNEL);
+    if (!entry) return UACPI_STATUS_OUT_OF_MEMORY;
+    entry->function = handler;
+    entry->context = context;
+    entry->gsi = irq;
+    if (irq < 16 && acpi_isa_irq_to_gsi(irq, &entry->gsi)) goto fail;
+    int level = 1, low = 1;
+    acpi_get_override_irq(entry->gsi, &level, &low);
+    entry->irq = acpi_register_gsi(NULL, entry->gsi,
+                                  level ? ACPI_LEVEL_SENSITIVE : ACPI_EDGE_SENSITIVE,
+                                  low ? ACPI_ACTIVE_LOW : ACPI_ACTIVE_HIGH);
+    if (entry->irq < 0) goto fail;
+    if (request_irq(entry->irq, acpi_irq, IRQF_SHARED | IRQF_NO_SUSPEND, "acpi", entry)) {
+        acpi_unregister_gsi(entry->gsi);
+        goto fail;
     }
-    *out = &sci;
+    mutex_lock(&acpi_irq_lock);
+    list_add_tail(&entry->node, &acpi_irqs);
+    mutex_unlock(&acpi_irq_lock);
+    *out = entry;
     return UACPI_STATUS_OK;
+fail:
+    kfree(entry);
+    return UACPI_STATUS_NOT_FOUND;
 }
 
 uacpi_status uacpi_kernel_uninstall_interrupt_handler(uacpi_interrupt_handler handler,
                                                      uacpi_handle handle)
 {
-    if (handle != &sci || sci.function != handler)
-        return UACPI_STATUS_INVALID_ARGUMENT;
-    irq_acpi_remove(sci.irq);
-    sci.function = NULL;
-    sci.context = NULL;
+    struct acpi_irq *entry = handle;
+    if (!entry || entry->function != handler) return UACPI_STATUS_INVALID_ARGUMENT;
+    mutex_lock(&acpi_irq_lock);
+    list_del(&entry->node);
+    free_irq(entry->irq, entry);
+    mutex_unlock(&acpi_irq_lock);
+    acpi_unregister_gsi(entry->gsi);
+    kfree(entry);
     return UACPI_STATUS_OK;
 }
 
@@ -397,59 +343,65 @@ uacpi_status uacpi_kernel_handle_firmware_request(uacpi_firmware_request *reques
     return UACPI_STATUS_INTERNAL_ERROR;
 }
 
+int acpi_os_initialize(void)
+{
+    kacpid_wq = alloc_workqueue("kacpid", WQ_MEM_RECLAIM, 1);
+    if (!kacpid_wq) return -ENOMEM;
+    kacpi_notify_wq = alloc_workqueue("kacpi_notify", WQ_UNBOUND | WQ_MEM_RECLAIM, 0);
+    if (!kacpi_notify_wq) {
+        destroy_workqueue(kacpid_wq);
+        kacpid_wq = NULL;
+        return -ENOMEM;
+    }
+    return 0;
+}
+
+static void acpi_os_execute(struct work_struct *item)
+{
+    struct acpi_work *work = container_of(item, struct acpi_work, work);
+    uacpi_work_handler function = work->function;
+    uacpi_handle context = work->context;
+    /* The callback can requeue or free the work item. */
+    function(context);
+    atomic_dec(&acpi_active_work);
+}
+
 uacpi_handle uacpi_kernel_create_work_item(void)
 {
-    return kernel_malloc(sizeof(struct acpi_work));
+    struct acpi_work *work = kmalloc(sizeof(*work), GFP_KERNEL);
+    if (work) INIT_WORK(&work->work, acpi_os_execute);
+    return work;
 }
 
 void uacpi_kernel_free_work_item(uacpi_handle handle)
 {
-    uacpi_kernel_free(handle);
+    kfree(handle);
 }
 
 void uacpi_kernel_schedule_work(uacpi_work_type type, uacpi_handle handle,
                                 uacpi_work_handler function, uacpi_handle context)
 {
-    (void)type;
     struct acpi_work *work = handle;
-    uint64_t flags = kernel_irq_save();
-    *work = (struct acpi_work){.function = function, .context = context};
-    *work_tail = work;
-    work_tail = &work->next;
-    kernel_irq_restore(flags);
-    acpi_power_wake();
-}
-
-static bool run_one_work(void)
-{
-    uint64_t flags = kernel_irq_save();
-    struct acpi_work *work = work_head;
-    if (!work) {
-        kernel_irq_restore(flags);
-        return false;
-    }
-    uacpi_work_handler function = work->function;
-    uacpi_handle context = work->context;
-    work_head = work->next;
-    if (!work_head)
-        work_tail = &work_head;
-    kernel_irq_restore(flags);
-    function(context);
-    return true;
-}
-
-void acpi_run_deferred(void)
-{
-    for (unsigned i = 0; i < 32; ++i)
-        if (!run_one_work())
-            return;
-    acpi_power_wake();
+    work->function = function;
+    work->context = context;
+    atomic_inc(&acpi_active_work);
+    bool queued = type == UACPI_WORK_GPE_EXECUTION ?
+                  queue_work_on(0, kacpid_wq, &work->work) :
+                  queue_work(kacpi_notify_wq, &work->work);
+    if (!queued) atomic_dec(&acpi_active_work);
 }
 
 uacpi_status uacpi_kernel_wait_for_work_completion(void)
 {
-    /* SCI is bound to the current CPU, so any ISR has returned before this
-     * thread runs. A callback may queue more work during the drain. */
-    while (run_one_work()) {}
+    struct acpi_irq *entry;
+    mutex_lock(&acpi_irq_lock);
+    list_for_each_entry(entry, &acpi_irqs, node)
+        synchronize_irq(entry->irq);
+    mutex_unlock(&acpi_irq_lock);
+    /* An event can invoke Notify, and a notification can in turn queue a GPE. */
+    while (atomic_read(&acpi_active_work)) {
+        flush_workqueue(kacpid_wq);
+        flush_workqueue(kacpi_notify_wq);
+    }
     return UACPI_STATUS_OK;
 }

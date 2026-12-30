@@ -1,7 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include "../../block/core/storage_internal.h"
 #include <reliefnt/module.h>
-#include <reliefnt/fs_type.h>
 #include <reliefnt/storage_context.h>
 
 #define ISO9660_READAHEAD_BLOCKS 32u
@@ -152,12 +151,12 @@ static int iso_native_readdir(struct storage_volume *volume,const struct storage
  * @return Zero or native metadata/I/O errno. Execution ownership required;
  * no graph/module lock spans bitmap/group reads, output unspecified on error.
  */
-static int iso_native_statfs(struct storage_volume *volume,struct linux_statfs_abi *value)
+static int iso_native_statfs(struct storage_volume *volume,struct kstatfs *value)
 {
     value->f_type = 0x9660;
     value->f_bsize = volume->iso_block_size;
     value->f_blocks = volume->iso_sector_count;
-    value->f_flags |= LINUX_ST_RDONLY;
+    value->f_flags |= ST_RDONLY;
     return 0;
 }
 const struct storage_filesystem_ops storage_iso_ops={

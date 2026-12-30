@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #ifndef RELIEFNT_MODULE_INTERNAL_H
 #define RELIEFNT_MODULE_INTERNAL_H
+#include <linux/spinlock.h>
 #include <reliefnt/module.h>
 #include <reliefnt/module_memory.h>
 #include "../params/internal.h"
@@ -204,8 +205,7 @@ struct module_runtime {
     size_t modinfo_size;
     const char *license;
 };
-#include <reliefnt/lock.h>
-extern struct kernel_spinlock module_table_lock;
+extern raw_spinlock_t module_table_lock;
 extern struct module_runtime *module_list;
 
 /** @brief Validate an address interval within an allocated section.

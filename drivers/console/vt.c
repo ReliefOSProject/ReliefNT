@@ -265,6 +265,7 @@ void console_vt_write(uint32_t number, const char *s, size_t len)
         fb_console_hide_tty_cursor();
     else fb_console_write_background(number, s, len);
     struct console_vt_text *screen = &vt_text[number - 1u];
+    if (!screen->bytes) screen->bytes = kernel_malloc(CONSOLE_VT_TEXT_CAP);
     for (size_t i = 0; i < len; ++i) {
         if (screen->length == CONSOLE_VT_TEXT_CAP) {
             size_t drop = 4096u;
@@ -273,7 +274,7 @@ void console_vt_write(uint32_t number, const char *s, size_t len)
                 screen->bytes[j] = screen->bytes[j + drop];
             screen->length -= drop;
         }
-        screen->bytes[screen->length++] = s[i];
+        if (screen->bytes) screen->bytes[screen->length++] = s[i];
         if (number == console_active_vt && !console_vt_graphical)
             fb_console_ansi_feed(s[i]);
     }
@@ -355,4 +356,23 @@ int console_prepare_vt(bool graphical)
     if (!console_vga_text_mode) return 0;
     if (console_vt_graphical && !graphical) console_save_graphic_frame();
     return vga_console_switch(graphical);
+}
+
+void console_vt_deallocate(uint32_t number)
+{
+    if (!number || number > CONSOLE_VT_COUNT || number == console_active_vt) return;
+    struct console_vt_text *text = &vt_text[number - 1];
+    kernel_free(text->bytes);
+    *text = (struct console_vt_text){0};
+    for (unsigned int i = 0; i < 2; i++) {
+        struct console_vt_surface *surface = &console_vt_surfaces[number - 1][i];
+        kernel_free(surface->frame.pixels);
+        *surface = (struct console_vt_surface){0};
+    }
+}
+
+void console_vt_dimensions(unsigned int *cols, unsigned int *rows)
+{
+    *cols = !console_vga_text_mode && fb_cols ? fb_cols : 80;
+    *rows = !console_vga_text_mode && fb_rows ? fb_rows : 25;
 }

@@ -1,7 +1,7 @@
 /* Native Linux v6.12 ipc/msg.c and ipc/util.c. */
 #include <reliefnt/syscall_internal.h>
 #include <reliefnt/syscall.h>
-#include <reliefnt/futex.h>
+#include <linux/futex.h>
 #include <reliefnt/heap.h>
 #include <reliefnt/time.h>
 #include <reliefnt/usercopy.h>
@@ -34,9 +34,9 @@ struct sysv_msg_queue {
 /* All mutations and task cancellation use the existing kernel execution lock. */
 static struct sysv_msg_state initial_messages;
 
-static struct sysv_msg_state *msg_state(const struct task *task)
+static struct sysv_msg_state *msg_state(const struct task_struct *task)
 {
-    return task->ipc_ns ? task->ipc_ns->messages : &initial_messages;
+    return task->nsproxy->ipc_ns ? task->nsproxy->ipc_ns->messages : &initial_messages;
 }
 
 /** @brief Read the wall clock used by SysV status timestamps. */
@@ -81,7 +81,7 @@ static int msg_copy_in(void *destination, uint64_t address, uint64_t size)
  * @return Zero, the private prerequisite-wait marker, or EFAULT. No message
  * or queue ownership changes; callers preserve their existing fault order.
  */
-static int msg_prepare_output(struct task *task, uint64_t address, uint64_t size)
+static int msg_prepare_output(struct task_struct *task, uint64_t address, uint64_t size)
 {
     int result = swap_prepare_user_range(task, address, size, true);
     return result == SWAP_STORAGE_CONTENDED ? KERNEL_SYSCALL_SWAP_CONTENDED :
@@ -90,7 +90,7 @@ static int msg_prepare_output(struct task *task, uint64_t address, uint64_t size
 #endif
 
 /** @brief Match Linux in_group_p using fsgid and supplementary groups. */
-static bool msg_in_group(const struct task *task, uint32_t group)
+static bool msg_in_group(const struct task_struct *task, uint32_t group)
 {
     if (task->fsgid == group) return true;
     if (task->groups) for (int i = 0; i < task->groups->ngroups; ++i)
@@ -101,7 +101,7 @@ static bool msg_in_group(const struct task *task, uint32_t group)
 /** @brief Check ipcperms owner/creator, group and CAP_IPC_OWNER access.
  * The override is checked in the user namespace that owns the queue's IPC namespace.
  */
-static bool msg_permitted(struct task *task, struct sysv_msg_queue *queue, uint32_t requested)
+static bool msg_permitted(struct task_struct *task, struct sysv_msg_queue *queue, uint32_t requested)
 {
     struct linux_ipc64_perm *p = &queue->stat.msg_perm;
     uint32_t granted = p->mode;
@@ -109,7 +109,7 @@ static bool msg_permitted(struct task *task, struct sysv_msg_queue *queue, uint3
     if (task->euid == p->uid || task->euid == p->cuid) granted >>= 6;
     else if (msg_in_group(task, p->gid) || msg_in_group(task, p->cgid)) granted >>= 3;
     return !(requested & ~granted) ||
-        task_ns_capable(task, ipc_namespace_owner(task->ipc_ns), CAP_IPC_OWNER);
+        task_ns_capable(task, ipc_namespace_owner(task->nsproxy->ipc_ns), CAP_IPC_OWNER);
 }
 
 /** @brief Resolve an IPC ID with optional sequence validation for STAT index commands. */
@@ -157,7 +157,7 @@ static void msg_link_wait(struct task_sysv_msg_state *w)
 }
 
 /** @brief Free retained input or a directly delivered message on task cancellation. */
-void task_sysv_msg_cancel(struct task *task)
+void task_sysv_msg_cancel(struct task_struct *task)
 {
     if (!task || !task->sysv_msg.queue) return;
     struct task_sysv_msg_state *w = &task->sysv_msg;
@@ -204,7 +204,7 @@ static int64_t msg_park(struct task_sysv_msg_state *w)
 }
 
 /** @brief Pin an operation's arguments and queue across the parked syscall instruction. */
-static void msg_begin_wait(struct task *task, struct sysv_msg_queue *q, uint32_t number,
+static void msg_begin_wait(struct task_struct *task, struct sysv_msg_queue *q, uint32_t number,
                             struct sysv_message *message, uint64_t buffer, uint64_t size,
                             int64_t type, uint32_t flags)
 {
@@ -215,7 +215,7 @@ static void msg_begin_wait(struct task *task, struct sysv_msg_queue *q, uint32_t
 }
 
 /** @brief Create or look up a keyed queue using Linux's default ID cycling policy. */
-static int64_t msg_get(struct task *task, int32_t key, uint32_t flags)
+static int64_t msg_get(struct task_struct *task, int32_t key, uint32_t flags)
 {
     struct sysv_msg_state *state = msg_state(task);
     if (key) {
@@ -288,7 +288,7 @@ static struct sysv_message *msg_load(uint64_t address, uint64_t size, int *error
 }
 
 /** @brief Send, block with captured input, or return the real nonblocking EAGAIN. */
-static int64_t msg_send(struct task *task, int32_t id, uint64_t buffer, uint64_t size, uint32_t flags)
+static int64_t msg_send(struct task_struct *task, int32_t id, uint64_t buffer, uint64_t size, uint32_t flags)
 {
     struct sysv_msg_state *state = msg_state(task);
     struct task_sysv_msg_state *w = &task->sysv_msg;
@@ -337,7 +337,7 @@ static int64_t msg_send(struct task *task, int32_t id, uint64_t buffer, uint64_t
 }
 
 /** @brief Copy a consumed message, preserving consumption and partial output on EFAULT. */
-static int64_t msg_fill(struct task *task, struct sysv_message *m, uint64_t buffer, uint64_t size)
+static int64_t msg_fill(struct task_struct *task, struct sysv_message *m, uint64_t buffer, uint64_t size)
 {
     if (size > m->size) size = m->size;
     int error = user_copy_to_task(task, buffer, &m->type, 8);
@@ -347,7 +347,7 @@ static int64_t msg_fill(struct task *task, struct sysv_message *m, uint64_t buff
 }
 
 /** @brief Receive with type ordering, Linux MSG_COPY validation and retained wait state. */
-static int64_t msg_receive(struct task *task, int32_t id, uint64_t buffer, uint64_t size,
+static int64_t msg_receive(struct task_struct *task, int32_t id, uint64_t buffer, uint64_t size,
                             int64_t type, uint32_t flags)
 {
     struct sysv_msg_state *state = msg_state(task);
@@ -465,7 +465,7 @@ void sysv_msg_namespace_clear(struct sysv_msg_state *state)
  * @param buffer User control structure, ignored for IPC_RMID.
  * @return Native result, negative errno, or the swapped-page retry marker.
  */
-static int64_t msg_control(struct task *task, int32_t id, int32_t command, uint64_t buffer)
+static int64_t msg_control(struct task_struct *task, int32_t id, int32_t command, uint64_t buffer)
 {
     struct sysv_msg_state *state = msg_state(task);
     if (id < 0 || command < 0) return -LINUX_EINVAL;
@@ -509,7 +509,7 @@ static int64_t msg_control(struct task *task, int32_t id, int32_t command, uint6
     }
     struct linux_ipc64_perm *p = &q->stat.msg_perm;
     if (task->euid != p->uid && task->euid != p->cuid &&
-        !task_ns_capable(task, ipc_namespace_owner(task->ipc_ns), CAP_SYS_ADMIN)) return -LINUX_EPERM;
+        !task_ns_capable(task, ipc_namespace_owner(task->nsproxy->ipc_ns), CAP_SYS_ADMIN)) return -LINUX_EPERM;
     if (command == LINUX_IPC_RMID) { msg_remove(state, q); return 0; }
     /* msgctl_down takes int even though the native input field is unsigned long. */
     int32_t bytes = (int32_t)input.msg_qbytes;
@@ -535,7 +535,7 @@ static int64_t msg_control(struct task *task, int32_t id, int32_t command, uint6
 int64_t syscall_sysv_msg(uint64_t number, uint64_t a0, uint64_t a1,
                          uint64_t a2, uint64_t a3, uint64_t a4)
 {
-    struct task *task = sched_current_task();
+    struct task_struct *task = sched_current_task();
     if (!task) return -LINUX_ESRCH;
     if (task->sysv_msg.queue && task->sysv_msg.number != number) task_sysv_msg_cancel(task);
     switch (number) {

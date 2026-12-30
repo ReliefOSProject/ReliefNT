@@ -6,6 +6,7 @@
 #define RELIEFNT_PAGING_H
 
 #include <reliefnt/types.h>
+#include <linux/mm_types.h>
 
 struct mm_topology;
 
@@ -67,12 +68,6 @@ _Static_assert(RELIEFNT_KERNEL_HOLE_END < RELIEFNT_USER_TOP &&
 #define RELIEFNT_PAGE_TABLE_OWNED 0x200ULL
 #define RELIEFNT_PAGE_TABLE_STAGED 0x400ULL
 
-struct address_space {
-    uint64_t *pml4;
-    uint64_t cr3;
-    uint64_t user_page_count;
-};
-
 /** @brief Ownership state of one user leaf without resolving a fault. */
 enum paging_user_entry_kind {
     PAGING_USER_ENTRY_EMPTY,
@@ -87,7 +82,7 @@ enum paging_user_entry_kind {
  * @return EMPTY, RESIDENT, PROTNONE or SWAP; an invalid address is EMPTY.
  * Caller serializes page-table mutations. No reference or ownership changes.
  */
-enum paging_user_entry_kind paging_user_entry_kind(const struct address_space *as,
+enum paging_user_entry_kind paging_user_entry_kind(const struct mm_struct *as,
                                                    uint64_t va);
 /** @brief Inspect at most one user leaf or skip one absent page-table branch.
  * @param as Execution-owned root. @param cursor In/out aligned user cursor.
@@ -95,7 +90,7 @@ enum paging_user_entry_kind paging_user_entry_kind(const struct address_space *a
  * @return Two for a resident candidate, one for an empty branch or ineligible
  * leaf, zero at the user end or on invalid input. No pointer survives the call.
  */
-int paging_user_pressure_step(struct address_space *as, uint64_t *cursor, uint64_t *page);
+int paging_user_pressure_step(struct mm_struct *as, uint64_t *cursor, uint64_t *page);
 
 /**
  * @brief Query and cache the local CPU's architectural physical-address width.
@@ -358,14 +353,14 @@ uint64_t paging_module_unmap_page(uint64_t address, uint64_t original_alias);
  * @return True on construction; false on invalid output or allocation failure.
  * Even an unsuccessful attempt permanently seals the boot retyping phase.
  */
-bool address_space_create(struct address_space *as);
+bool address_space_create(struct mm_struct *as);
 /**
  * @brief Clones a user address space using copy-on-write mappings.
  * @param source Existing user address space; writable pages become read-only COW mappings.
  * @param destination Zeroed output address space that receives independent page tables.
  * @return True on success; false after rolling back every destination mapping on failure.
  */
-bool address_space_clone_cow(struct address_space *source, struct address_space *destination);
+bool address_space_clone_cow(struct mm_struct *source, struct mm_struct *destination);
 /** @brief Clone an unpublished fork MM and report ordinary allocation failures.
  * @param source Parent MM. @param destination Empty child MM.
  * @param allocation_exhausted Receives true only for a failed ordinary root,
@@ -375,19 +370,19 @@ bool address_space_clone_cow(struct address_space *source, struct address_space 
  * @param failure_free_pages Receives total free pages at that specific failure.
  * @return True on success.
  */
-bool address_space_clone_cow_fork(struct address_space *source, struct address_space *destination,
+bool address_space_clone_cow_fork(struct mm_struct *source, struct mm_struct *destination,
                                   bool *allocation_exhausted, uint64_t *failure_free_pages);
 /** @brief Count physical child-table and staging pages and swap leaves for fork.
  * @param source Writer-pinned parent. @param pages Required table/copy pages.
  * @param swapped Required count of child swap records. @return False for an
  * invalid or unrepresentable snapshot; no allocation or reference is taken.
  */
-bool address_space_fork_page_cost(const struct address_space *source,
+bool address_space_fork_page_cost(const struct mm_struct *source,
                                   uint32_t *pages, uint64_t *swapped);
 /**
  * @brief Free every page table and page owned by as.
  */
-void address_space_destroy(struct address_space *as);
+void address_space_destroy(struct mm_struct *as);
 /**
  * @brief Prepare missing page tables atomically for a pinned user address space.
  * @param as Address space held under execution ownership.
@@ -395,7 +390,7 @@ void address_space_destroy(struct address_space *as);
  * @return True after all tables are ready; false frees all newly allocated
  * tables without changing existing mappings.
  */
-bool address_space_prepare_user_range(struct address_space *as, uint64_t start,
+bool address_space_prepare_user_range(struct mm_struct *as, uint64_t start,
                                       uint64_t end);
 /**
  * @brief Map a user page with VMA-validated independent write/NX permissions.
@@ -406,7 +401,7 @@ bool address_space_prepare_user_range(struct address_space *as, uint64_t start,
  * @return True on success; false for invalid addresses, NX absence, allocation
  *         failure or an existing mapping, leaving backing ownership to caller.
  */
-bool address_space_map_user_page(struct address_space *as, uint64_t vaddr,
+bool address_space_map_user_page(struct mm_struct *as, uint64_t vaddr,
                                  uint64_t phys, uint64_t flags);
 /** @brief Install a nonresident leaf after its slot owner has been prepared.
  * @param as Execution-owned address space. @param vaddr User byte address.
@@ -414,40 +409,40 @@ bool address_space_map_user_page(struct address_space *as, uint64_t vaddr,
  * @return True when installed, false on invalid input, an occupied leaf or
  * table allocation failure. Caller owns and rolls back the slot record.
  */
-bool address_space_map_user_swap(struct address_space *as, uint64_t vaddr,
+bool address_space_map_user_swap(struct mm_struct *as, uint64_t vaddr,
                                  uint64_t flags);
 /** @brief Write-protect one resident leaf and synchronize user TLBs.
  * @param as Execution-owned root. @param vaddr User byte address.
  * @return Original complete PTE, or zero when it is not a resident user leaf.
  * Caller retains the frame and restores or commits it before releasing writer.
  */
-uint64_t paging_user_swap_freeze(struct address_space *as, uint64_t vaddr);
+uint64_t paging_user_swap_freeze(struct mm_struct *as, uint64_t vaddr);
 /** @brief Restore the permissions of an uncommitted swap snapshot.
  * @param as Execution-owned root. @param vaddr User byte address.
  * @param original PTE returned by paging_user_swap_freeze.
  * @return True when the same resident frame remains and was restored.
  */
-bool paging_user_swap_restore(struct address_space *as, uint64_t vaddr, uint64_t original);
+bool paging_user_swap_restore(struct mm_struct *as, uint64_t vaddr, uint64_t original);
 /** @brief Replace a frozen resident leaf with an already-owned slot marker.
  * @param as Execution-owned root. @param vaddr User byte address.
  * @param original PTE returned by paging_user_swap_freeze.
  * @return True after publication and TLB synchronization; caller then frees
  * the original frame. False leaves the resident mapping and its owner intact.
  */
-bool paging_user_swap_commit(struct address_space *as, uint64_t vaddr, uint64_t original);
+bool paging_user_swap_commit(struct mm_struct *as, uint64_t vaddr, uint64_t original);
 /** @brief Install a newly read page in place of a nonresident swap leaf.
  * @param as Execution-owned root. @param vaddr User byte address.
  * @param phys Owned aligned RAM page. @param writable Resolve a writable COW fault.
  * @return True on ownership transfer; false leaves the page with the caller.
  */
-bool paging_user_swap_in(struct address_space *as, uint64_t vaddr, uint64_t phys,
+bool paging_user_swap_in(struct mm_struct *as, uint64_t vaddr, uint64_t phys,
                          bool writable);
 /** @brief Materialize a swap leaf without changing its protection or COW state.
  * @param as Execution-owned root. @param vaddr User byte address.
  * @param phys Owned aligned RAM page. @return True on ownership transfer;
  * false leaves the page and the original swap marker with their callers.
  */
-bool paging_user_swap_materialize(struct address_space *as, uint64_t vaddr,
+bool paging_user_swap_materialize(struct mm_struct *as, uint64_t vaddr,
                                   uint64_t phys);
 /**
  * @brief Replace user protection flags while preserving backing ownership/COW.
@@ -456,16 +451,16 @@ bool paging_user_swap_materialize(struct address_space *as, uint64_t vaddr,
  * @param flags VMA-validated protection bits with independent write/NX state.
  * @return True on success; false for invalid or unbacked addresses.
  */
-bool address_space_protect_user_page(struct address_space *as, uint64_t vaddr,
+bool address_space_protect_user_page(struct mm_struct *as, uint64_t vaddr,
                                      uint64_t flags);
 /**
  * @brief Remove the user mapping at vaddr and return the physical page it held.
  */
-uint64_t address_space_unmap_user_page(struct address_space *as, uint64_t vaddr);
+uint64_t address_space_unmap_user_page(struct mm_struct *as, uint64_t vaddr);
 /**
  * @brief Return the physical address backing user vaddr, or 0 if unmapped.
  */
-uint64_t address_space_user_page_phys(const struct address_space *as, uint64_t vaddr);
+uint64_t address_space_user_page_phys(const struct mm_struct *as, uint64_t vaddr);
 
 /* Embedded in a private owner that will write an original physical page
  * after a wait. The execution writer serializes registration and fork. */
@@ -484,14 +479,14 @@ void paging_writable_alias_add(struct paging_writable_alias *alias,uint64_t phys
  * Execution writer required; removal performs no allocation, I/O or puts.
  */
 void paging_writable_alias_remove(struct paging_writable_alias *alias);
-bool address_space_user_page_readable(const struct address_space *as, uint64_t vaddr);
+bool address_space_user_page_readable(const struct mm_struct *as, uint64_t vaddr);
 /**
  * @brief Return the raw software and hardware flags for a user page mapping.
  * @param as Address space whose leaf page table is queried.
  * @param vaddr Address within the queried page.
  * @return Leaf flags, or zero if the address is unmapped or outside user range.
  */
-uint64_t address_space_user_page_flags(const struct address_space *as, uint64_t vaddr);
+uint64_t address_space_user_page_flags(const struct mm_struct *as, uint64_t vaddr);
 /** @brief Check present ordinary user RAM without faulting or allocating.
  * @param as Execution-pinned address space. @param vaddr User byte address.
  * @param writing True for copyout requiring hardware-writable branches/leaf.
@@ -499,7 +494,7 @@ uint64_t address_space_user_page_flags(const struct address_space *as, uint64_t 
  * copyout also rejects COW/first-write notification. Caller keeps MM/page
  * ownership stable through the copy; no page or mapping reference transfers.
  */
-bool address_space_user_page_copyable(const struct address_space *as, uint64_t vaddr, bool writing);
+bool address_space_user_page_copyable(const struct mm_struct *as, uint64_t vaddr, bool writing);
 /**
  * @brief Find the first backed user leaf in a sparse virtual range.
  * @param as Address space whose owned page tables are searched.
@@ -511,7 +506,7 @@ bool address_space_user_page_copyable(const struct address_space *as, uint64_t v
  * @return True when a backed user leaf exists; false for an empty or invalid range.
  * The walker visits only present owned table branches and backed leaves.
  */
-bool address_space_user_page_next(const struct address_space *as, uint64_t start,
+bool address_space_user_page_next(const struct mm_struct *as, uint64_t start,
                                   uint64_t end, uint64_t *out_page,
                                   uint64_t *out_phys, uint64_t *out_flags);
 /** @brief Find the first resident or swapped user leaf in a sparse interval.
@@ -523,14 +518,14 @@ bool address_space_user_page_next(const struct address_space *as, uint64_t start
  * @return True when any owned user leaf was found, false on absence or invalid
  * input. No references are acquired, and a swap marker is never used as a PFN.
  */
-bool address_space_user_entry_next(const struct address_space *as, uint64_t start,
+bool address_space_user_entry_next(const struct mm_struct *as, uint64_t start,
                                    uint64_t end, uint64_t *out_page,
                                    uint64_t *out_phys, uint64_t *out_flags);
 
 /** @brief Read the mapping mutation revision without allocation.
  * @param as Execution-owned address space. @return Revision, zero if absent.
  */
-uint64_t mm_context_vma_revision(struct address_space *as);
+uint64_t mm_context_vma_revision(struct mm_struct *as);
 /**
  * @brief Test whether a valid user interval has no backed page-table leaves.
  * @param as Address space whose owned page tables are searched.
@@ -538,13 +533,13 @@ uint64_t mm_context_vma_revision(struct address_space *as);
  * @param end Exclusive range end, no greater than RELIEFNT_USER_TOP.
  * @return True only for a valid interval with no backed user leaf.
  */
-bool address_space_user_range_free(const struct address_space *as, uint64_t start,
+bool address_space_user_range_free(const struct mm_struct *as, uint64_t start,
                                    uint64_t end);
 /**
  * Retry a non-present fault if another CPU has since installed a user PTE
  * with the permissions required by the faulting access.
  */
-bool address_space_retry_mapped_user_page(const struct address_space *as,
+bool address_space_retry_mapped_user_page(const struct mm_struct *as,
                                           uint64_t vaddr, uint64_t fault_error);
 /**
  * @brief Check a present user mapping's write permission without resolving COW.
@@ -554,7 +549,7 @@ bool address_space_retry_mapped_user_page(const struct address_space *as,
  * shared-cache first-write notification; the latter is hardware read-only.
  * Caller stabilizes the address space. No COW resolution or pin is performed.
  */
-bool address_space_user_page_writable(const struct address_space *as, uint64_t vaddr);
+bool address_space_user_page_writable(const struct mm_struct *as, uint64_t vaddr);
 
 /** @brief Complete an admitted shared-cache write or stale-translation retry.
  * @param as Address space stabilized by the execution writer, nullable.
@@ -565,28 +560,28 @@ bool address_space_user_page_writable(const struct address_space *as, uint64_t v
  * frame; cache lookup/notification uses its IRQ-safe lock. No allocation,
  * provider I/O, sleep, reference transfer or remote TLB flush is performed.
  */
-bool address_space_shared_write_fault(struct address_space *as, uint64_t vaddr);
+bool address_space_shared_write_fault(struct mm_struct *as, uint64_t vaddr);
 /** @brief Restore first-write notification on a writable shared cache leaf. */
-bool address_space_rearm_shared_write(struct address_space *as, uint64_t vaddr);
-bool address_space_user_page_is_device(const struct address_space *as, uint64_t vaddr);
+bool address_space_rearm_shared_write(struct mm_struct *as, uint64_t vaddr);
+bool address_space_user_page_is_device(const struct mm_struct *as, uint64_t vaddr);
 /**
  * @brief Report the address space's accounted user page mappings.
  * @param as Stable address space to inspect; may be NULL.
  * @return Mapped page count in KiB, or zero for NULL.
  */
-uint64_t address_space_user_memory_kib(const struct address_space *as);
+uint64_t address_space_user_memory_kib(const struct mm_struct *as);
 /**
  * @brief Count resident user RAM mappings, excluding borrowed device PFNs.
  * @param as Address space stable under the execution lock; may be NULL.
  * @return Backed user RAM mappings in KiB, including PROT_NONE backing; zero
  * for an absent address space. Shared pages count once per mapping.
  */
-uint64_t address_space_user_resident_kib(const struct address_space *as);
+uint64_t address_space_user_resident_kib(const struct mm_struct *as);
 /**
  * @brief Map the initial user stack pages ending at stack_top; true on success.
  */
-bool address_space_map_user_stack(struct address_space *as, uint64_t stack_top);
-bool address_space_map_user_stack_page(struct address_space *as, uint64_t page);
+bool address_space_map_user_stack(struct mm_struct *as, uint64_t stack_top);
+bool address_space_map_user_stack_page(struct mm_struct *as, uint64_t page);
 /**
  * @brief Resolves a write protection fault on a copy-on-write user page.
  * @param as Faulting process address space.
@@ -596,6 +591,6 @@ bool address_space_map_user_stack_page(struct address_space *as, uint64_t page);
  * On unchanged backing, a stale read-only translation can retry the write.
  * The caller serializes mutations of this address space.
  */
-bool address_space_handle_cow_fault(struct address_space *as, uint64_t vaddr);
+bool address_space_handle_cow_fault(struct mm_struct *as, uint64_t vaddr);
 
 #endif

@@ -14,7 +14,7 @@
  */
 static int wait_prepare_output(uint64_t address,uint64_t size)
 {
-    struct task *task=sched_current_task();
+    struct task_struct *task=sched_current_task();
     if(task && kernel_execution_is_outermost() &&
        swap_prepare_user_range(task,address,size,true)==SWAP_STORAGE_CONTENDED)
         return KERNEL_SYSCALL_SWAP_CONTENDED;
@@ -67,10 +67,10 @@ int64_t syscall_legacy_process(uint64_t number, uint64_t a0, uint64_t a1, uint64
         return syscall_process_vm((int32_t)a0, a1, a2, a3, a4, a5, number == LINUX_SYS_PROCESS_VM_WRITEV);
 
     if (number == LINUX_SYS_EXIT || number == LINUX_SYS_EXIT_GROUP) {
-        struct task *task = sched_current_task();
+        struct task_struct *task = sched_current_task();
         if (number == LINUX_SYS_EXIT_GROUP && task) {
             uint32_t tgid = sched_task_tgid(task);
-            struct task *leader = sched_find(tgid);
+            struct task_struct *leader = sched_find(tgid);
             /* A normal group exit overrides a previously retired leader's
              * private status, for example after a seccomp KILL_THREAD. */
             if (leader) leader->exit_signal = 0;
@@ -81,7 +81,7 @@ int64_t syscall_legacy_process(uint64_t number, uint64_t a0, uint64_t a1, uint64
     }
 
     if(number==LINUX_SYS_EXECVE || number==LINUX_SYS_EXECVEAT) {
-        struct task *task=sched_current_task();bool at=number==LINUX_SYS_EXECVEAT;
+        struct task_struct *task=sched_current_task();bool at=number==LINUX_SYS_EXECVEAT;
         uint32_t flags=at ? (uint32_t)a4 : 0;
         if(flags&~(LINUX_AT_EMPTY_PATH|LINUX_AT_SYMLINK_NOFOLLOW))return -RELIEFOS_EINVAL;
         int32_t dirfd=at ? (int32_t)a0 : LINUX_AT_FDCWD;
@@ -118,12 +118,12 @@ int64_t syscall_legacy_process(uint64_t number, uint64_t a0, uint64_t a1, uint64
     }
 
     if (number == LINUX_SYS_FORK) {
-        struct task *task = sched_current_task();
+        struct task_struct *task = sched_current_task();
         return sched_fork_current(task ? &task->frame : NULL);
     }
 
     if (number == LINUX_SYS_VFORK) {
-        struct task *task = sched_current_task();
+        struct task_struct *task = sched_current_task();
         return sched_vfork_current(task ? &task->frame : NULL);
     }
 

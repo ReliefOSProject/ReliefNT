@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: Apache-2.0
+obj-$(CONFIG_HID) += hid-core.o hid-input.o
+obj-$(CONFIG_HID_GENERIC) += hid-generic.o
+obj-$(CONFIG_HID_MULTITOUCH) += hid-multitouch.o
+obj-$(CONFIG_HIDRAW) += hidraw.o
+obj-$(CONFIG_I2C_HID) += i2c-hid/
+obj-y += usbhid/
+include $(srctree)/scripts/Makefile.module

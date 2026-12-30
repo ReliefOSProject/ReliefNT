@@ -2,12 +2,20 @@
 #ifndef RELIEFNT_LINUX_FILE_H
 #define RELIEFNT_LINUX_FILE_H
 #include <linux/fs.h>
-struct task;
+struct task_struct;
+struct vfsmount;
+struct file *alloc_file_pseudo(struct inode *inode, struct vfsmount *mnt, const char *name,
+                               int flags, const struct file_operations *ops);
+struct file *alloc_file_pseudo_noaccount(struct inode *inode, struct vfsmount *mnt, const char *name,
+                                         int flags, const struct file_operations *ops);
 
+int get_unused_fd_flags(unsigned int flags);
+void put_unused_fd(unsigned int fd);
+void fd_install(unsigned int fd, struct file *file);
 void fput(struct file *file);
 struct file *fget(unsigned int fd);
 struct file *fget_raw(unsigned int fd);
-struct file *fget_task(struct task *task, unsigned int fd);
+struct file *fget_task(struct task_struct *task, unsigned int fd);
 
 struct fd { unsigned long word; };
 #define FDPUT_FPUT 1UL

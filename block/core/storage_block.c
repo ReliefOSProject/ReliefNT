@@ -40,9 +40,9 @@ static int storage_transfer_blocks(const struct block_device_ref *ref, const str
     bool synchronous = kind != STORAGE_READ || count > info->max_blocks;
     struct storage_io_context saved;
     if (synchronous) storage_kernel_context_enter(&saved);
-    kernel_spin_lock(&storage_transport_lock);
+    mutex_lock(&storage_transport_lock);
     int rc = transfer_locked(ref, info, lba, count, buffer, kind);
-    kernel_spin_unlock(&storage_transport_lock);
+    mutex_unlock(&storage_transport_lock);
     if (synchronous) storage_kernel_context_leave(&saved);
     return rc;
 }
@@ -68,7 +68,7 @@ static int storage_transfer_sectors(const struct block_device_ref *ref, uint64_t
 
     struct storage_io_context saved;
     storage_kernel_context_enter(&saved);
-    kernel_spin_lock(&storage_transport_lock);
+    mutex_lock(&storage_transport_lock);
     uint8_t *data = buffer;
     while (count) {
         uint32_t offset = lba % factor;
@@ -92,7 +92,7 @@ static int storage_transfer_sectors(const struct block_device_ref *ref, uint64_t
         count -= sectors;
         data += (size_t)sectors * SECTOR_SIZE;
     }
-    kernel_spin_unlock(&storage_transport_lock);
+    mutex_unlock(&storage_transport_lock);
     storage_kernel_context_leave(&saved);
     return rc;
 }
@@ -218,24 +218,6 @@ int storage_write_sectors(uint64_t lba, uint32_t sector_count, const void *buffe
     while (sector_count) {
         uint32_t chunk = min_u32(sector_count,limit);
         int ret = storage_write_device(&g_storage, lba, chunk, src);
-        if (ret < 0 && chunk > 1u && g_storage.transport != STORAGE_TRANSPORT_VIRTIO) {
-            /* A few virtual AHCI implementations occasionally fail a
-             * multi-sector DMA command even though the media is healthy.
-             * Retry the same idempotent payload one sector at a time so a
-             * filesystem transaction is not abandoned after a transient
-             * controller error. */
-            console_warn("[reliefnt] storage write batch fallback lba=%llu sectors=%u ret=%d\n",
-                           (unsigned long long)lba, chunk, ret);
-            ret = 0;
-            for (uint32_t i = 0; i < chunk; ++i) {
-                int one = storage_write_device(&g_storage, lba + i, 1u,
-                                               src + (size_t)i * SECTOR_SIZE);
-                if (one < 0) {
-                    ret = one;
-                    break;
-                }
-            }
-        }
         if (ret < 0) {
             return ret;
         }

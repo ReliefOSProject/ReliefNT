@@ -21,8 +21,8 @@ int storage_optical_read(const struct block_device_ref *ref,uint64_t offset,void
     rc=storage_acquire_task_io();if(rc)return rc;
     uint32_t within=offset%2048,count=2048-within;
     if(count>length)count=length;
-    kernel_spin_lock(&storage_transport_lock);
+    mutex_lock(&storage_transport_lock);
     rc=block_device_read(ref,offset/2048,1,storage_scratch);
     if(!rc){storage_memcpy(buffer,storage_scratch+within,count);*out_read=count;}
-    kernel_spin_unlock(&storage_transport_lock);return rc;
+    mutex_unlock(&storage_transport_lock);return rc;
 }

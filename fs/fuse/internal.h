@@ -59,7 +59,7 @@ extern const struct vfs_backend_ops fuse_backend;
 /** @brief Test connection-wide FUSE access independently of inode mode bits.
  * @param connection Borrowed mounted endpoint. @param task Borrowed accessing task.
  * @return True if the mount's owner or allow_other admits this task. */
-bool fuse_allowed(const struct fuse_connection *connection,const struct task *task);
+bool fuse_allowed(const struct fuse_connection *connection,const struct task_struct *task);
 
 /** @brief Initialize the protocol's fixed root identity in this mount.
  * @param connection Borrowed new connection. @param out Caller-owned root metadata.
@@ -197,7 +197,7 @@ int fuse_write(void *context,struct storage_node *node,uint64_t offset,const voi
  * @param name Output basename. @param attributes Output inode number and file type.
  * @return One entry, zero at EOF, or negative errno. */
 int fuse_file_readdir(void *context,const struct storage_node *node,void *state,
-                      uint64_t *cursor,char *name,struct linux_stat_abi *attributes);
+                      uint64_t *cursor,char *name,struct kstat *attributes);
 
 /** @brief Read a basename using a temporary directory handle. @param context FUSE endpoint.
  * @param node Borrowed directory vnode. @param cursor Current/next protocol cookie.
@@ -267,7 +267,7 @@ void fuse_disconnect(struct fuse_connection *connection,int error);
 
 /** @brief Park this attempt on the next daemon or request state change.
  * @param task Current task. @return Internal EAGAIN, or EIO if there is no syscall. */
-int fuse_wait(struct task *task);
+int fuse_wait(struct task_struct *task);
 
 /** @brief Submit, resume, or reuse an exchange in the current syscall.
  * @param connection Borrowed connection. @param opcode FUSE operation.

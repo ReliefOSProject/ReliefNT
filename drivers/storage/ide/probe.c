@@ -73,14 +73,12 @@ static uint32_t ide_be32(const uint8_t *bytes)
  */
 static int ide_probe_disk(struct pci_dev *pdev,uint8_t channel,uint8_t drive,uint16_t command,uint16_t control)
 {
-    struct pci_device identity = pci_native_identity(pdev);
-    const struct pci_device *pci = &identity;
     struct ide_device_info device;ide_fill_device(&device,channel,drive,command,control);
     if(ide_identify_device(&device)<0)return 0;
     struct block_device_info info={.block_size=device.atapi ? 2048u : 512u,
         .max_blocks=device.atapi ? IDE_MAX_ATAPI_BLOCKS : IDE_MAX_PIO_SECTORS,
-        .transport=STORAGE_TRANSPORT_IDE_PIO,.bus=pci->bus,.slot=pci->slot,
-        .function=pci->function,.port=channel*2u+drive,.blocks=device.sector_count};
+        .transport=STORAGE_TRANSPORT_IDE_PIO,.bus=pdev->bus->number,.slot=PCI_SLOT(pdev->devfn),
+        .function=PCI_FUNC(pdev->devfn),.port=channel*2u+drive,.blocks=device.sector_count};
     storage_copy_text(info.model,sizeof(info.model),device.model);
     if(device.atapi) {
         uint8_t response[8];if(ide_read_capacity(&device,response)<0)return 0;
@@ -88,7 +86,6 @@ static int ide_probe_disk(struct pci_dev *pdev,uint8_t channel,uint8_t drive,uin
         info.blocks=(uint64_t)ide_be32(response)+1u;
         info.flags=BLOCK_DEVICE_READ_ONLY|BLOCK_DEVICE_REMOVABLE|BLOCK_DEVICE_OPTICAL;
     }
-    info.device=block_device_allocate_number(device.atapi);if(!info.device)return -ENOSPC;
     struct ide_disk *disk=kernel_malloc(sizeof(*disk));if(!disk)return -ENOMEM;
     *disk = (struct ide_disk){.native=device, .registration.info=info};
     int rc=module_add_resource(THIS_MODULE,NULL,ide_disk_release,disk);
@@ -100,7 +97,7 @@ static int ide_probe_disk(struct pci_dev *pdev,uint8_t channel,uint8_t drive,uin
         pci_set_drvdata(pdev, disk);
     }
     if(!rc)console_info("[ide] registered pci=%u:%u.%u channel=%u drive=%u blocks=%llu block_size=%u model=%s\n",
-        pci->bus,pci->slot,pci->function,channel,drive,(unsigned long long)info.blocks,info.block_size,info.model);
+        pdev->bus->number,PCI_SLOT(pdev->devfn),PCI_FUNC(pdev->devfn),channel,drive,(unsigned long long)info.blocks,info.block_size,info.model);
     return rc;
 }
 
@@ -110,12 +107,12 @@ static int ide_probe_disk(struct pci_dev *pdev,uint8_t channel,uint8_t drive,uin
  * @return Valid 16-bit port or zero when malformed; never invent legacy ports
  * for a controller declaring native mode. Init-only PCI config observation.
  */
-static uint16_t ide_io_bar(const struct pci_dev *pci,uint8_t offset,bool control)
+static uint16_t ide_io_bar(struct pci_dev *pdev, unsigned int bar, bool control)
 {
-    uint32_t bar;
-    if (pci_read_config_dword(pci, offset, &bar)) return 0;
-    if(!(bar&1u) || !(bar&~3u) || (bar&~3u)>65535u-(control ? 2u : 7u))return 0;
-    return (bar&~3u)+(control ? 2u : 0u);
+    if (!(pci_resource_flags(pdev, bar) & IORESOURCE_IO) ||
+        pci_resource_len(pdev, bar) < (control ? 3u : 8u))
+        return 0;
+    return pci_resource_start(pdev, bar) + (control ? 2u : 0u);
 }
 
 /** @brief Identify CPU-PIO drives without enabling bus mastering or device IRQs. */
@@ -128,11 +125,22 @@ static int ide_probe_controller(struct pci_dev *pdev)
     int result = 0;
     for (unsigned channel = 0; channel < 2; ++channel) {
         bool native = pdev->class & (channel ? 4u : 1u);
-        uint16_t cmd = native ? ide_io_bar(pdev, PCI_BASE_ADDRESS_0 + channel * 8, false) :
+        uint16_t cmd = native ? ide_io_bar(pdev, channel * 2, false) :
                        channel ? IDE_SECONDARY_CMD_DEFAULT : IDE_PRIMARY_CMD_DEFAULT;
-        uint16_t ctl = native ? ide_io_bar(pdev, PCI_BASE_ADDRESS_1 + channel * 8, true) :
+        uint16_t ctl = native ? ide_io_bar(pdev, channel * 2 + 1, true) :
                        channel ? IDE_SECONDARY_CTRL_DEFAULT : IDE_PRIMARY_CTRL_DEFAULT;
         if (!cmd || !ctl) continue;
+        if (native) {
+            int rc = pcim_request_region(pdev, channel * 2, "ide");
+            if (!rc) {
+                rc = pcim_request_region(pdev, channel * 2 + 1, "ide");
+                if (rc) pcim_release_region(pdev, channel * 2);
+            }
+            if (rc) {
+                if (!result) result = rc;
+                continue;
+            }
+        }
         for (unsigned drive = 0; drive < 2; ++drive) {
             int rc = ide_probe_disk(pdev, channel, drive, cmd, ctl);
             if (rc && !result) result = rc;
@@ -201,7 +209,7 @@ static void ide_exit(void)
     pci_unregister_driver(&ide_driver);
 }
 
-block_initcall(ide_init);
+module_init(ide_init);
 module_exit(ide_exit);
 MODULE_LICENSE("Apache-2.0");
 MODULE_DESCRIPTION("ReliefNT PCI IDE ATA and ATAPI PIO block transport");

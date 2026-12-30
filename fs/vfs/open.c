@@ -1,5 +1,37 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include "mount_internal.h"
+#include <linux/fs.h>
+#include <linux/err.h>
+
+/** @brief Bind a path-pinned inode to its file operations for the OFD lifetime.
+ * The caller owns the dentry and mount until after the release callback. */
+int vfs_open(const struct path *path, struct file *file)
+{
+    if (!vfs_path_valid(path) || !file) return -EINVAL;
+    const struct vfs_backend_ops *ops = real_mount(path->mnt)->ops;
+    struct inode *inode = d_inode(path->dentry);
+    if (!inode && ops->get_inode)
+        inode = ops->get_inode(real_mount(path->mnt)->context, &path->dentry->node);
+    if (IS_ERR(inode)) return PTR_ERR(inode);
+    if (!inode || !inode->i_fop) return 0;
+    const struct file_operations *fops = fops_get(inode->i_fop);
+    if (!fops) return -ENODEV;
+    file->f_inode = inode;
+    file->f_mapping = inode->i_mapping;
+    file->f_op = fops;
+    file->f_mode |= FMODE_ATOMIC_POS;
+    int rc = fops->open ? fops->open(inode, file) : 0;
+    if (rc) {
+        fops_put(file->f_op);
+        file->f_op = NULL;
+        return rc;
+    }
+    if (file->f_op->read || file->f_op->read_iter) file->f_mode |= FMODE_CAN_READ;
+    if (file->f_op->write || file->f_op->write_iter) file->f_mode |= FMODE_CAN_WRITE;
+    if (!file->f_op->llseek) file->f_mode &= ~FMODE_LSEEK;
+    file->f_mode |= FMODE_OPENED;
+    return 0;
+}
 
 /** @brief Capture optional authorized per-open provider state transactionally.
  * @param path Borrowed actual inode, already authorized for sanitized flags.
@@ -10,20 +42,20 @@
  * provider path until close, independently of the caller's path reference.
  * Execution ownership required; no graph/module lock spans callbacks.
  */
-int vfs_file_open(const struct vfs_path *path,uint32_t flags,struct vfs_open_file **out)
+int vfs_file_open(const struct path *path,uint32_t flags,struct vfs_open_file **out)
 {
     if(!out)return -EINVAL;*out=NULL;
     if(!vfs_path_valid(path))return -EINVAL;
-    const struct vfs_backend_ops *ops=path->mount->ops;
+    const struct vfs_backend_ops *ops=real_mount(path->mnt)->ops;
     if(!ops->file_open)return 0;
     if(!ops->file_close || (!ops->file_read && !ops->file_write))return -EINVAL;
-    void *state=NULL;int rc=ops->file_open(path->mount->context,&path->dentry->node,flags,&state);
+    void *state=NULL;int rc=ops->file_open(real_mount(path->mnt)->context,&path->dentry->node,flags,&state);
     if(rc || !state) {
-        if(state)ops->file_close(path->mount->context,&path->dentry->node,state);
+        if(state)ops->file_close(real_mount(path->mnt)->context,&path->dentry->node,state);
         return rc;
     }
     struct vfs_open_file *file=kernel_malloc_accounted(sizeof(*file));
-    if(!file){ops->file_close(path->mount->context,&path->dentry->node,state);return -ENOMEM;}
+    if(!file){ops->file_close(real_mount(path->mnt)->context,&path->dentry->node,state);return -ENOMEM;}
     *file=(struct vfs_open_file){.state=state};vfs_path_get(path,&file->path);*out=file;return 0;
 }
 
@@ -42,20 +74,20 @@ int vfs_file_read(struct vfs_open_file *file,uint64_t offset,void *buffer,uint32
 {
     if(!read)return -EINVAL;*read=0;
     if(!file || (!buffer && capacity))return -EINVAL;
-    const struct vfs_path *path=&file->path;char empty;
-    if(!path->mount->ops->file_read)return vfs_path_read(path,offset,buffer,capacity,read);
-    int rc=path->mount->ops->file_read(path->mount->context,&path->dentry->node,file->state,
+    const struct path *path=&file->path;char empty;
+    if(!real_mount(path->mnt)->ops->file_read)return vfs_path_read(path,offset,buffer,capacity,read);
+    int rc=real_mount(path->mnt)->ops->file_read(real_mount(path->mnt)->context,&path->dentry->node,file->state,
         offset,buffer ? buffer : &empty,capacity,read,vfs_path_mount_flags(path));
     if(*read>capacity){*read=0;return -EIO;}
     return rc;
 }
 
 /** @copydoc vfs_file_readdir */
-int vfs_file_readdir(struct vfs_open_file *file,uint64_t *cursor,char *name,struct linux_stat_abi *out)
+int vfs_file_readdir(struct vfs_open_file *file,uint64_t *cursor,char *name,struct kstat *out)
 {
-    if (!file || !file->path.mount->ops->file_readdir) return -EOPNOTSUPP;
-    const struct vfs_path *path=&file->path;
-    return path->mount->ops->file_readdir(path->mount->context,&path->dentry->node,file->state,
+    if (!file || !real_mount(file->path.mnt)->ops->file_readdir) return -EOPNOTSUPP;
+    const struct path *path=&file->path;
+    return real_mount(path->mnt)->ops->file_readdir(real_mount(path->mnt)->context,&path->dentry->node,file->state,
                                         cursor,name,out);
 }
 
@@ -63,9 +95,9 @@ int vfs_file_readdir(struct vfs_open_file *file,uint64_t *cursor,char *name,stru
 int vfs_file_sync(struct vfs_open_file *file,bool data_only)
 {
     if (!file) return -EINVAL;
-    const struct vfs_path *path=&file->path;
-    if (!path->mount->ops->file_sync) return vfs_path_sync(path,false,data_only);
-    return path->mount->ops->file_sync(path->mount->context,&path->dentry->node,file->state,data_only);
+    const struct path *path=&file->path;
+    if (!real_mount(path->mnt)->ops->file_sync) return vfs_path_sync(path,false,data_only);
+    return real_mount(path->mnt)->ops->file_sync(real_mount(path->mnt)->context,&path->dentry->node,file->state,data_only);
 }
 
 /** @brief Query a retained provider's optional OFD readiness.
@@ -83,9 +115,9 @@ bool vfs_file_poll(struct vfs_open_file *file,short events,bool consume,
     if(!ready)return false;
     *ready=0;
     if(!file)return false;
-    const struct vfs_path *path=&file->path;
-    if(!path->mount->ops->file_poll)return false;
-    return path->mount->ops->file_poll(path->mount->context,&path->dentry->node,
+    const struct path *path=&file->path;
+    if(!real_mount(path->mnt)->ops->file_poll)return false;
+    return real_mount(path->mnt)->ops->file_poll(real_mount(path->mnt)->context,&path->dentry->node,
                                        file->state,events,consume,generation,ready);
 }
 
@@ -99,7 +131,7 @@ bool vfs_file_poll(struct vfs_open_file *file,short events,bool consume,
 void vfs_file_close(struct vfs_open_file *file)
 {
     if(!file)return;
-    struct vfs_path *path=&file->path;
-    path->mount->ops->file_close(path->mount->context,&path->dentry->node,file->state);
+    struct path *path=&file->path;
+    real_mount(path->mnt)->ops->file_close(real_mount(path->mnt)->context,&path->dentry->node,file->state);
     vfs_path_put(path);kernel_free(file);
 }

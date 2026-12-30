@@ -244,7 +244,7 @@ static bool elf64_segment_valid(const struct elf64_phdr *ph, uint64_t file_len,
 /**
  * @brief Allocate and map physical pages to back [start, end) in the address space, leaving already-mapped pages alone; returns false on failure.
  */
-static bool ensure_segment_pages(struct address_space *as, uint64_t start,
+static bool ensure_segment_pages(struct mm_struct *as, uint64_t start,
                                  uint64_t end, uint64_t flags)
 {
     for (uint64_t page = align_down(start); page < align_up(end); page += PAGE_SIZE) {
@@ -272,7 +272,7 @@ static bool ensure_segment_pages(struct address_space *as, uint64_t start,
  * @return True on success, false if any destination page has no CPU alias;
  * previously copied bytes remain written. Requires execution ownership.
  */
-static bool copy_to_address_space(struct address_space *as, uint64_t vaddr,
+static bool copy_to_address_space(struct mm_struct *as, uint64_t vaddr,
                                   const uint8_t *src, uint64_t len)
 {
     uint64_t copied = 0;
@@ -299,7 +299,7 @@ static bool copy_to_address_space(struct address_space *as, uint64_t vaddr,
 /**
  * @brief Map a static ELF image into the address space: probe it, then allocate pages and copy each LOAD segment; rejects dynamic images.
  */
-bool elf64_load_address_space(struct address_space *as, const void *image, size_t len,
+bool elf64_load_address_space(struct mm_struct *as, const void *image, size_t len,
                               struct elf_image_info *out)
 {
     const struct elf64_ehdr *eh;
@@ -392,7 +392,7 @@ static bool elf64_user_range_valid(uint64_t start, uint64_t end)
  * @return True for a valid, nonoverlapping interval; false with a diagnostic
  * for an invalid task, range or collision. No page tables are allocated.
  */
-static bool elf64_task_range_available(const struct task *task, uint64_t start, uint64_t end)
+static bool elf64_task_range_available(const struct task_struct *task, uint64_t start, uint64_t end)
 {
     uint64_t stack_low;
     if (!task || !elf64_user_range_valid(start, end) ||
@@ -410,7 +410,7 @@ static bool elf64_task_range_available(const struct task *task, uint64_t start, 
         return false;
     }
     for (uint32_t i = 0; i < sched_task_vma_capacity(task); ++i) {
-        const struct task_vma *vma = sched_task_vma_at((struct task *)task, i);
+        const struct task_vma *vma = sched_task_vma_at((struct task_struct *)task, i);
         if (vma && vma->used && start < vma->end && end > vma->start) {
             console_error("[reliefnt] ELF range overlaps VMA=%u range=0x%llx-0x%llx existing=0x%llx-0x%llx\n",
                            i, (unsigned long long)start, (unsigned long long)end,
@@ -424,7 +424,7 @@ static bool elf64_task_range_available(const struct task *task, uint64_t start, 
 /**
  * @brief Return the first unused VMA slot of the task, or NULL when none remain.
  */
-static struct task_vma *elf64_task_free_vma(struct task *task)
+static struct task_vma *elf64_task_free_vma(struct task_struct *task)
 {
     for (uint32_t i = 0; task && i < sched_task_vma_capacity(task); ++i) {
         struct task_vma *vma = sched_task_vma_at(task, i);
@@ -481,7 +481,7 @@ static bool elf64_segments_nonoverlapping(const struct elf64_ehdr *eh, const voi
 /**
  * @brief Older ET_EXEC images can place a tiny writable GOT at the tail of a read-only file page. They remain supported by recording one VMA for that common file page, with the union of their page permissions. PIE images must keep page-granular LOAD ranges disjoint so their protections are exact from the first fault onward.
  */
-static struct task_vma *elf64_legacy_shared_page_vma(struct task *task,
+static struct task_vma *elf64_legacy_shared_page_vma(struct task_struct *task,
                                                       const struct storage_node *node,
                                                       uint64_t start, uint64_t end,
                                                       uint64_t file_offset)
@@ -562,7 +562,7 @@ static uint64_t elf64_choose_bias(const struct elf_image_info *info, bool interp
  * @return Zero after VMA publication or a negative executable/allocation error.
  * Page tables and backing pages are populated by faults, not by the virtual span.
  */
-static int elf64_map_one(struct task *task, struct vfs_exec_source *source,
+static int elf64_map_one(struct task_struct *task, struct vfs_exec_source *source,
                           const void *image, struct elf_image_info *info,
                           uint64_t bias, const char *image_name)
 {
@@ -710,7 +710,7 @@ static int elf64_map_one(struct task *task, struct vfs_exec_source *source,
  * syscall operands retain interpreter lookup/guards across EAGAIN; no graph or
  * module lock spans I/O. No diagnostic path or legacy text router is consulted.
  */
-int elf64_map_task_image(struct task *task, struct task *lookup_task, const struct vfs_path *image_path,
+int elf64_map_task_image(struct task_struct *task, struct task_struct *lookup_task, const struct path *image_path,
                           struct elf_image_info *out)
 {
     const void *image,*interp_image;

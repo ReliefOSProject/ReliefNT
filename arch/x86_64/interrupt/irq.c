@@ -1,4 +1,14 @@
 #include <reliefnt/kthread.h>
+#include <linux/acpi.h>
+#include <asm/reboot.h>
+#include <asm/irq_vectors.h>
+#include <linux/device.h>
+#include <linux/errno.h>
+#include <linux/irq.h>
+#include <linux/interrupt.h>
+#include <linux/seq_file.h>
+#include <linux/irq_work.h>
+#include <linux/irqflags.h>
 /*
  * ReliefOS x86_64 IRQ handling: services hardware interrupt requests.
  * Routes timer, input, storage, and device interrupts to kernel subsystems.
@@ -6,21 +16,17 @@
 #include <reliefnt/console.h>
 #include <reliefnt/kmsg.h>
 #include <reliefnt/proc_stats.h>
-#include <reliefnt/apic.h>
-#include <reliefnt/acpi_platform.h>
-#include <reliefnt/driver_manager.h>
-#include <reliefnt/input.h>
-#include <reliefnt/pci_irq.h>
+#include <asm/apic.h>
+#include <asm/io_apic.h>
+#include <asm/irqdomain.h>
 #include <reliefnt/lock.h>
 #include <reliefnt/sched.h>
 #include <reliefnt/smp.h>
-#include <reliefnt/serial.h>
 #include <reliefnt/time.h>
 #include <reliefnt/trap.h>
 #include <reliefnt/userland.h>
 
-#include "../port.h"
-#include "../keyboard_led.h"
+#include <linux/io.h>
 
 #define PIC1_COMMAND 0x20
 #define PIC1_DATA 0x21
@@ -30,88 +36,12 @@
 #define PIT_CHANNEL0 0x40
 #define PIT_COMMAND 0x43
 #define PIT_CHANNEL0_RATE_GENERATOR 0x34
-#define PS2_DATA 0x60
-/* PS/2 set-1 make code; repeated make codes implement press-and-hold. */
-#define KEYCODE_BACKSPACE 14U
-
 static uint64_t proc_irq_counts[SMP_MAX_CPUS][256];
-static uint8_t key_states[128];
-static uint8_t e0_prefix;
-static struct keyboard_led_command keyboard_led = {.applied = 0xff};
 static bool irq_uses_local_apic;
 static bool irq_uses_ioapic;
-static void (*acpi_sci_handler)(void *);
-static void *acpi_sci_context;
-static void (*platform_handler)(void *);
-static void *platform_context;
-
-bool irq_platform_install(uint32_t gsi, bool level, bool active_low,
-                          void (*handler)(void *), void *context)
-{
-    if (!irq_uses_ioapic || smp_current_cpu() != 0 || !handler)
-        return false;
-    uint64_t flags = kernel_irq_save();
-    bool installed = !platform_handler && ioapic_platform_claim(gsi, level, active_low);
-    if (installed) {
-        platform_context = context;
-        platform_handler = handler;
-    }
-    kernel_irq_restore(flags);
-    return installed;
-}
-
-void irq_platform_enable(bool enable)
-{
-    if (smp_current_cpu() != 0) return;
-    uint64_t flags = kernel_irq_save();
-    ioapic_platform_mask(!enable);
-    kernel_irq_restore(flags);
-}
-
-void irq_platform_remove(void)
-{
-    if (smp_current_cpu() != 0) return;
-    uint64_t flags = kernel_irq_save();
-    ioapic_platform_release();
-    platform_handler = NULL;
-    platform_context = NULL;
-    kernel_irq_restore(flags);
-}
-
-bool irq_acpi_uses_ioapic(void)
-{
-    return irq_uses_ioapic;
-}
-
-bool irq_acpi_install(uint32_t irq, void (*handler)(void *), void *context)
-{
-    if (!irq_uses_ioapic || smp_current_cpu() != 0 || !handler)
-        return false;
-    uint64_t flags = kernel_irq_save();
-    bool installed = !acpi_sci_handler && ioapic_route_sci(irq, true);
-    if (installed) {
-        acpi_sci_context = context;
-        acpi_sci_handler = handler;
-    }
-    kernel_irq_restore(flags);
-    return installed;
-}
-
-void irq_acpi_remove(uint32_t irq)
-{
-    uint64_t flags = kernel_irq_save();
-    (void)ioapic_route_sci(irq, false);
-    acpi_sci_handler = NULL;
-    acpi_sci_context = NULL;
-    kernel_irq_restore(flags);
-}
-
-/**
- * Io wait.
- */
 static void io_wait(void)
 {
-    x86_64_outb(0, 0x80);
+    outb(0, 0x80);
 }
 
 /**
@@ -121,9 +51,9 @@ static void io_wait(void)
 static void pic_send_eoi(uint8_t irq)
 {
     if (irq >= 8) {
-        x86_64_outb(PIC_EOI, PIC2_COMMAND);
+        outb(PIC_EOI, PIC2_COMMAND);
     }
-    x86_64_outb(PIC_EOI, PIC1_COMMAND);
+    outb(PIC_EOI, PIC1_COMMAND);
 }
 
 /**
@@ -131,31 +61,30 @@ static void pic_send_eoi(uint8_t irq)
  */
 static void pic_remap(void)
 {
-    x86_64_outb(0xff, PIC1_DATA);
-    x86_64_outb(0xff, PIC2_DATA);
+    outb(0xff, PIC1_DATA);
+    outb(0xff, PIC2_DATA);
 
-    x86_64_outb(0x11, PIC1_COMMAND);
+    outb(0x11, PIC1_COMMAND);
     io_wait();
-    x86_64_outb(0x11, PIC2_COMMAND);
+    outb(0x11, PIC2_COMMAND);
     io_wait();
-    x86_64_outb(0x20, PIC1_DATA);
+    outb(0x20, PIC1_DATA);
     io_wait();
-    x86_64_outb(0x28, PIC2_DATA);
+    outb(0x28, PIC2_DATA);
     io_wait();
-    x86_64_outb(4, PIC1_DATA);
+    outb(4, PIC1_DATA);
     io_wait();
-    x86_64_outb(2, PIC2_DATA);
+    outb(2, PIC2_DATA);
     io_wait();
-    x86_64_outb(0x01, PIC1_DATA);
+    outb(0x01, PIC1_DATA);
     io_wait();
-    x86_64_outb(0x01, PIC2_DATA);
+    outb(0x01, PIC2_DATA);
     io_wait();
 
-    uint8_t mask1 = (uint8_t)~((1u << 0) | (1u << 1) | (1u << 2));
-    if (serial_com1_available()) mask1 &= (uint8_t)~(1u << 4);
-    uint8_t mask2 = (uint8_t)~(1u << 4);
-    x86_64_outb(mask1, PIC1_DATA);
-    x86_64_outb(mask2, PIC2_DATA);
+    /* Keep the PIT and cascade enabled. Drivers enable other lines when
+     * their first action is installed by the IRQ core. */
+    outb((uint8_t)~((1u << 0) | (1u << 2)), PIC1_DATA);
+    outb(0xff, PIC2_DATA);
     pic_send_eoi(12);
     pic_send_eoi(1);
     pic_send_eoi(0);
@@ -163,8 +92,8 @@ static void pic_remap(void)
 
 static void pic_mask_all(void)
 {
-    x86_64_outb(0xff, PIC1_DATA);
-    x86_64_outb(0xff, PIC2_DATA);
+    outb(0xff, PIC1_DATA);
+    outb(0xff, PIC2_DATA);
 }
 
 /**
@@ -201,10 +130,35 @@ static void pit_init_100hz(void)
     uint16_t divisor = (uint16_t)((1193182 + RELIEFNT_TICK_HZ / 2) / RELIEFNT_TICK_HZ);
     /* Mode 2 delivers one pulse per period and counts down from the reload
      * value once per period, which the uptime interpolation relies on. */
-    x86_64_outb(PIT_CHANNEL0_RATE_GENERATOR, PIT_COMMAND);
-    x86_64_outb((uint8_t)(divisor & 0xff), PIT_CHANNEL0);
-    x86_64_outb((uint8_t)(divisor >> 8), PIT_CHANNEL0);
+    outb(PIT_CHANNEL0_RATE_GENERATOR, PIT_COMMAND);
+    outb((uint8_t)(divisor & 0xff), PIT_CHANNEL0);
+    outb((uint8_t)(divisor >> 8), PIT_CHANNEL0);
     time_set_pit_divisor(divisor);
+}
+
+static void isa_set_mask(struct irq_data *data, bool masked)
+{
+    unsigned int port = data->hwirq < 8 ? PIC1_DATA : PIC2_DATA;
+    uint8_t bit = 1u << (data->hwirq & 7);
+    uint8_t mask = inb(port);
+    outb(masked ? mask | bit : mask & ~bit, port);
+}
+
+static void isa_mask(struct irq_data *data) { isa_set_mask(data, true); }
+static void isa_unmask(struct irq_data *data) { isa_set_mask(data, false); }
+static const struct irq_chip isa_chip = {
+    .name = "XT-PIC",
+    .irq_mask = isa_mask,
+    .irq_unmask = isa_unmask,
+};
+
+static irqreturn_t timer_interrupt(int irq, void *data)
+{
+    (void)irq;
+    (void)data;
+    time_on_tick();
+    kmsg_notify_readers();
+    return IRQ_HANDLED;
 }
 
 /**
@@ -212,42 +166,33 @@ static void pit_init_100hz(void)
  */
 void irq_init(void)
 {
-    bool routed = false;
-
-    __asm__ volatile("cli");
+    local_irq_disable();
+    softirq_init();
+    arch_early_irq_init();
+    /* Keep legacy line numbers out of the dynamic descriptor allocator. */
+    if (irq_alloc_descs(0, 0, 16, -1) < 0)
+        console_warn("[irq] cannot reserve ISA interrupt descriptors\n");
     pic_remap();
     pit_init_100hz();
     irq_uses_local_apic = false;
-    irq_uses_ioapic = false;
-
     if (apic_available()) {
         apic_enable();
         irq_uses_local_apic = apic_enabled();
-        if (irq_uses_local_apic && ioapic_available()) {
-            routed = ioapic_route_irq(0u, 0x20u, apic_bsp_id()) &&
-                     ioapic_route_irq(1u, 0x21u, apic_bsp_id()) &&
-                     ioapic_route_irq(12u, 0x2cu, apic_bsp_id());
-        }
-        if (routed) {
-            pic_mask_all();
-            irq_uses_ioapic = true;
-            serial_tx_set_irq(serial_com1_available() && ioapic_route_irq(4u, 0x24u, apic_bsp_id()));
-            console_info("[reliefnt] IOAPIC owns PIT/keyboard/mouse, PIT=%uHz BSP=%u\n",
-                           (unsigned)RELIEFNT_TICK_HZ, (unsigned)apic_bsp_id());
-            return;
-        }
-        /* Fall back to the LAPIC virtual-wire bridge.  This keeps legacy PIC
-         * delivery alive after SMP enables the BSP local APIC. */
-        apic_enable_legacy_pic();
-        serial_tx_set_irq(serial_com1_available());
-        irq_uses_local_apic = apic_enabled();
-        console_info("[reliefnt] PIC virtual-wire owns IRQ0/1/12, PIT=%uHz\n",
-                       (unsigned)RELIEFNT_TICK_HZ);
-        return;
+        if (irq_uses_local_apic && x86_vector_domain) setup_IO_APIC();
     }
-    serial_tx_set_irq(serial_com1_available());
-    console_info("[reliefnt] PIC remapped, PIT=%uHz, IRQ0/1/12 enabled\n",
-                   (unsigned)RELIEFNT_TICK_HZ);
+    irq_uses_ioapic = acpi_irq_model == ACPI_IRQ_MODEL_IOAPIC;
+    if (irq_uses_ioapic) {
+        pic_mask_all();
+    } else {
+        if (irq_uses_local_apic) apic_enable_legacy_pic();
+        for (unsigned int irq = 0; irq < 16; ++irq)
+            if (irq != 2) irq_set_chip(irq, &isa_chip);
+    }
+    if (request_irq(0, timer_interrupt, IRQF_TIMER | IRQF_NOBALANCING, "timer", NULL))
+        console_warn("[irq] cannot register timer interrupt\n");
+    console_info("[irq] %s owns ISA routing, PIT=%uHz BSP=%u\n",
+                 irq_uses_ioapic ? "IOAPIC" : "8259", (unsigned)RELIEFNT_TICK_HZ,
+                 (unsigned)apic_bsp_id());
 }
 
 /**
@@ -257,42 +202,35 @@ void irq_init(void)
  * W1C acknowledgement before EOI; no registry lock is held across callbacks.
  * A late reschedule IPI may resume its original user frame unchanged.
  */
-struct task *irq_dispatch(struct trap_frame *frame)
+struct task_struct *irq_dispatch(struct trap_frame *frame)
 {
     uint64_t vector = frame ? frame->vector : 0;
     bool from_user = frame && ((frame->cs & 3ULL) == 3ULL);
     uint32_t cpu = smp_current_cpu();
     if (frame && vector < 256 && cpu < SMP_MAX_CPUS)
         __atomic_fetch_add(&proc_irq_counts[cpu][vector], 1, __ATOMIC_RELAXED);
-    if (vector == ACPI_SCI_VECTOR) {
-        if (acpi_sci_handler)
-            acpi_sci_handler(acpi_sci_context);
+    irq_enter();
+    if (vector == REBOOT_VECTOR) {
         apic_eoi();
+        stop_this_cpu(NULL);
+    }
+    if (vector == IRQ_WORK_VECTOR) {
+        apic_eoi();
+        irq_work_run();
+        irq_exit();
         return NULL;
     }
-    if (vector == PLATFORM_GSI_VECTOR) {
-        ioapic_platform_mask(true);
-        if (platform_handler)
-            platform_handler(platform_context);
+    if (vector >= FIRST_DEVICE_VECTOR && vector < FIRST_SYSTEM_VECTOR && vector != IA32_SYSCALL_VECTOR) {
+        generic_handle_domain_irq(x86_vector_domain, vector);
         apic_eoi();
-        return NULL;
-    }
-    if (vector >= 0x50 && vector <= 0x5f) {
-        pci_irq_dispatch((uint32_t)vector);
-        apic_eoi();
+        irq_exit();
         return NULL;
     }
     if (vector == 0x20) {
-        time_on_tick();
-        serial_tx_tick();
-        kmsg_notify_readers();
-        if (from_user) {
-            uint8_t byte;
-            if (keyboard_led_next(&keyboard_led, input_caps_lock_active() ? 4U : 0U,
-                                  time_uptime_us(), x86_64_inb(0x64) & 2U, &byte))
-                x86_64_outb(byte, PS2_DATA);
-        }
+        generic_handle_irq(0);
         irq_send_eoi(0);
+        irq_work_tick();
+        irq_exit();
         /* The BSP marks the handoff just before iretq, so a kernel-mode PIT
          * tick can still arrive in that small window.  Only a timer that
          * entered from Ring 3 proves the BSP completed its first user return;
@@ -301,75 +239,27 @@ struct task *irq_dispatch(struct trap_frame *frame)
          * CPU's scheduling decision first as well, so APs never observe the
          * selected task with an unprepared entry frame. */
         if (from_user) {
-            struct task *next = userland_schedule_from_timer(frame);
+            struct task_struct *next = userland_schedule_from_timer(frame);
             smp_release_aps();
             return next;
         }
         (void)kthread_preempt(frame);
         return NULL;
-    } else if (vector == 0x21) {
-        /* A polled controller reply may leave a latched IRQ1 after its byte
-         * was consumed. Do not publish stale data or steal an AUX byte. */
-        if ((x86_64_inb(0x64) & 0x21u) != 0x01u) {
-            irq_send_eoi(1);
-            return NULL;
-        }
-        uint8_t scancode = x86_64_inb(PS2_DATA);
-        if (keyboard_led_reply(&keyboard_led, scancode)) {
-            /* Controller replies must not enter the keyboard scan-code stream. */
-        } else if (scancode == 0xe0) {
-            e0_prefix = 1;
-        } else if (scancode != 0xe1) {
-            uint8_t keycode = scancode & 0x7f;
-            uint8_t pressed = (scancode & 0x80) == 0;
-            if (e0_prefix) {
-                switch (keycode) {
-                case 0x1d:
-                    keycode = 116;
-                    break;
-                case 0x38:
-                    keycode = 115;
-                    break;
-                case 0x5b:
-                    keycode = 112;
-                    break;
-                case 0x5c:
-                    keycode = 113;
-                    break;
-                case 0x5d:
-                    keycode = 114;
-                    break;
-                default:
-                    break;
-                }
-                e0_prefix = 0;
-            }
-            if (keycode < sizeof(key_states) && key_states[keycode] != pressed) {
-                key_states[keycode] = pressed;
-                input_handle_scancode(keycode, pressed);
-            } else if (keycode < sizeof(key_states) && pressed && keycode == KEYCODE_BACKSPACE) {
-                /* The keyboard controller repeats make codes while a key is
-                 * held. Forward Backspace repeats so text fields, terminals
-                 * and the console keep erasing without retyping the key. */
-                input_handle_scancode(keycode, 1);
-            }
-        }
-        irq_send_eoi(1);
-    } else if (vector == 0x24) {
-        serial_tx_irq();
-        irq_send_eoi(4);
-    } else if (vector == 0x2c) {
-        driver_manager_mouse_poll();
-        irq_send_eoi(12);
+    } else if (vector > 0x20 && vector < 0x30) {
+        unsigned int irq = vector - 0x20;
+        generic_handle_irq(irq);
+        irq_send_eoi(irq);
     } else if (vector == 0x40) {
         /* Every CPU uses its LAPIC for preemption independently of the PIT.
          * Only the BSP's vector 0x20 advances global time and CPU tick stats;
          * this vector requests scheduling without manufacturing wall time. */
         apic_eoi();
         if (apic_timer_complete) apic_timer_complete();
+        irq_work_tick();
         sched_on_cpu_tick();
+        irq_exit();
         if (from_user) {
-            struct task *next = userland_schedule_from_timer(frame);
+            struct task_struct *next = userland_schedule_from_timer(frame);
             return next;
         }
         (void)kthread_preempt(frame);
@@ -379,6 +269,7 @@ struct task *irq_dispatch(struct trap_frame *frame)
          * thread may switch its private CPL0 stack here; syscall/idle/IRQ
          * stacks keep the original return path. No pressure reclaim here. */
         apic_eoi();
+        irq_exit();
         if (from_user) {
             /* A syscall or timer may already have consumed the request.
              * A bound context can arrive after that pass's service check
@@ -391,33 +282,15 @@ struct task *irq_dispatch(struct trap_frame *frame)
     } else if (vector == SMP_MEMBARRIER_VECTOR) {
         smp_membarrier_poll();
         apic_eoi();
-        return NULL;
     } else if (vector == 0xff) {
         /* Spurious local-APIC interrupts have no work to dispatch. */
         apic_eoi();
-        return NULL;
     } else {
         irq_send_eoi(0);
+        irq_work_tick();
     }
+    irq_exit();
     return NULL;
-}
-
-/* x86_64 local interrupt state used by kernel synchronization. */
-
-uint64_t kernel_irq_save(void)
-{
-    uint64_t flags;
-    __asm__ volatile("pushfq; popq %0; cli" : "=r"(flags) : : "memory");
-    return flags;
-}
-
-void kernel_irq_restore(uint64_t flags)
-{
-    if (flags & (1ULL << 9)) {
-        __asm__ volatile("sti" : : : "memory");
-    } else {
-        __asm__ volatile("cli" : : : "memory");
-    }
 }
 
 /** @brief Sum delivered hardware vectors without taking IRQ-shared locks.
@@ -431,38 +304,26 @@ uint64_t irq_proc_total(void)
             total += __atomic_load_n(&proc_irq_counts[c][v], __ATOMIC_RELAXED);
     return total;
 }
-/** @brief Emit per-CPU actual interrupt deliveries using vector identities.
- * @param s Required slice. Atomic observations, no callback/code addresses.
- */
-void irq_proc_emit(struct text_stream *s)
+
+int arch_show_interrupts(struct seq_file *p, int prec)
 {
-    uint32_t count = smp_cpu_count();
-    if (count > SMP_MAX_CPUS)
-        count = SMP_MAX_CPUS;
-    text_string(s, "           ");
-    for (unsigned c = 0; c < count; ++c) {
-        text_string(s, " CPU");
-        text_unsigned(s, c);
+    static const struct {
+        unsigned int vector;
+        const char *tag, *name;
+    } lines[] = {
+        { 0x40, "LOC", "Local timer interrupts" },
+        { SPURIOUS_APIC_VECTOR, "SPU", "Spurious interrupts" },
+        { IRQ_WORK_VECTOR, "IWI", "IRQ work interrupts" },
+        { SMP_RESCHEDULE_VECTOR, "RES", "Rescheduling interrupts" },
+        { SMP_MEMBARRIER_VECTOR, "CAL", "Function call interrupts" },
+    };
+    for (unsigned int i = 0; i < sizeof(lines) / sizeof(lines[0]); ++i) {
+        seq_printf(p, "%*s:", prec, lines[i].tag);
+        unsigned int cpu;
+        for_each_online_cpu(cpu)
+            seq_printf(p, " %10llu", (unsigned long long)__atomic_load_n(
+                       &proc_irq_counts[cpu][lines[i].vector], __ATOMIC_RELAXED));
+        seq_printf(p, "  %s\n", lines[i].name);
     }
-    text_string(s, "\n");
-    for (unsigned v = 32; v < 256; ++v) {
-        uint64_t sum = 0;
-        for (unsigned c = 0; c < count; ++c)
-            sum += __atomic_load_n(&proc_irq_counts[c][v], __ATOMIC_RELAXED);
-        if (!sum)
-            continue;
-        text_unsigned(s, v);
-        text_string(s, ":");
-        for (unsigned c = 0; c < count; ++c) {
-            text_string(s, " ");
-            text_unsigned(s, __atomic_load_n(&proc_irq_counts[c][v], __ATOMIC_RELAXED));
-        }
-        text_string(s, "  x86-vector ");
-        text_string(s, v == 0x20                ? "timer"
-                       : v == 0x21              ? "keyboard"
-                       : v == 0x2c              ? "mouse"
-                       : v >= 0x50 && v <= 0x5f ? "PCI-MSI"
-                                                : "interrupt");
-        text_string(s, "\n");
-    }
+    return 0;
 }

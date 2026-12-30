@@ -18,7 +18,7 @@ extern void memory_event_add(enum memory_event, uint64_t) __attribute__((weak));
 /** @brief Identify tasks that cannot serve as an OOM victim.
  * @param task Execution-owned task, nullable. @return True for protected tasks.
  */
-static bool oom_protected(const struct task *task)
+static bool oom_protected(const struct task_struct *task)
 {
     if (!task || !task->pid || task->pid == 1 || task->kind != TASK_KIND_USER ||
         (task->flags & TASK_FLAG_SERVICE)) return true;
@@ -30,7 +30,7 @@ static bool oom_protected(const struct task *task)
 /** @brief Detect vfork participants whose MM lifetime has special ordering.
  * @param task Execution-owned task, nullable. @return True for either participant.
  */
-static bool oom_vfork(const struct task *task)
+static bool oom_vfork(const struct task_struct *task)
 { return task && (task->vfork_parent || task->vfork_child); }
 
 /** @brief Obtain RAM plus swap capacity used to normalize MM scores.
@@ -50,9 +50,9 @@ static uint64_t oom_total_pages(void)
  * @param task Execution-owned user task. @param resident Owned RAM leaf count.
  * @return Signed badness including the root's swap and task adjustment.
  */
-static int64_t oom_badness(struct task *task, uint64_t resident)
+static int64_t oom_badness(struct task_struct *task, uint64_t resident)
 {
-    struct address_space *as = sched_task_as(task);
+    struct mm_struct *as = sched_task_as(task);
     uint64_t total = oom_total_pages();
     uint64_t pages = resident, swapped = mm_swap_count_existing(as);
     const uint64_t limit = 0x7fffffffffffffffULL / 2;
@@ -67,7 +67,7 @@ static int64_t oom_badness(struct task *task, uint64_t resident)
  * @return Score 0..1000, or -ESRCH for an invalid or released task. This
  * synchronous query walks page tables; the bounded selector does not call it.
  */
-int oom_score_for_task(struct task *task)
+int oom_score_for_task(struct task_struct *task)
 {
     if (!task || task->kind != TASK_KIND_USER || !task->pid ||
         (task->flags & TASK_FLAG_RESOURCES_RELEASED)) return -ESRCH;
@@ -106,7 +106,7 @@ static uint32_t oom_scaled_ratio(uint64_t value, uint64_t total)
  * task. Synchronously walks PTEs; never runs under scheduler_lock or in the
  * bounded selector. DEVICE leaves are excluded and swap counts slot owners.
  */
-int oom_proc_score_for_task(struct task *task)
+int oom_proc_score_for_task(struct task_struct *task)
 {
     if (!task || task->kind != TASK_KIND_USER || !task->pid ||
         (task->flags & TASK_FLAG_RESOURCES_RELEASED)) return -ESRCH;
@@ -115,7 +115,7 @@ int oom_proc_score_for_task(struct task *task)
     uint64_t total = mm_total_memory_kib() / 4;
     total = swap.total > UINT64_MAX - total ? UINT64_MAX : total + swap.total;
     if (!total) return 0;
-    struct address_space *as = sched_task_as(task);
+    struct mm_struct *as = sched_task_as(task);
     uint64_t pages = address_space_user_resident_kib(as) / 4;
     uint64_t slots = mm_swap_count_existing(as);
     pages = slots > UINT64_MAX - pages ? UINT64_MAX : pages + slots;
@@ -135,7 +135,7 @@ int oom_proc_score_for_task(struct task *task)
  * @param task User task pinned by execution ownership, nullable.
  * @return Adjustment -1000..1000 or -ESRCH for an invalid target.
  */
-int oom_adj_get(struct task *task)
+int oom_adj_get(struct task_struct *task)
 {
     if (!task || !task->pid || task->kind != TASK_KIND_USER) return -ESRCH;
     int adjustment; sched_oom_policy_get(task, &adjustment, NULL);
@@ -149,7 +149,7 @@ int oom_adj_get(struct task *task)
  * no task reference transfers and no memory is allocated.
  * Lowering the minimum requires initial user namespace CAP_SYS_RESOURCE.
  */
-int oom_adj_set(struct task *task, int value, struct task *caller)
+int oom_adj_set(struct task_struct *task, int value, struct task_struct *caller)
 {
     if (value < -1000 || value > 1000) return -EINVAL;
     if (!task || !task->pid || task->kind != TASK_KIND_USER || !caller) return -ESRCH;
@@ -161,7 +161,7 @@ int oom_adj_set(struct task *task, int value, struct task *caller)
     uint64_t cr3 = sched_task_as(task)->cr3;
     bool share = !task->vfork_parent && cr3 != 0;
     for (uint32_t i = 0;; ++i) {
-        struct task *member = sched_task_at(i);
+        struct task_struct *member = sched_task_at(i);
         if (!member) break;
         bool same_group = sched_task_tgid(member) == group;
         bool same_mm = share && member->kind == TASK_KIND_USER && member->pid != 1 &&
@@ -184,7 +184,7 @@ static uint64_t oom_epoch;
  * @param task Execution-pinned task, nullable. @param cr3 Physical root identity.
  * @param generation Expected private incarnation. @return True on a live match.
  */
-static bool oom_same_root(const struct task *task, uint64_t cr3, uint64_t generation)
+static bool oom_same_root(const struct task_struct *task, uint64_t cr3, uint64_t generation)
 {
     return task && !(task->flags & TASK_FLAG_RESOURCES_RELEASED) &&
            sched_task_as(task)->cr3 == cr3 &&
@@ -268,7 +268,7 @@ static int oom_advance(struct oom_cursor *cursor, const struct cgroup *group, ui
             } else oom_begin_final(cursor);
         }
         if (cursor->phase == OOM_PICK) {
-            struct task *task = sched_task_at(cursor->next); --budget;
+            struct task_struct *task = sched_task_at(cursor->next); --budget;
             if (!task) {
                 if (!cursor->best) { oom_reset(cursor); return -ENOMEM; }
                 oom_begin_final(cursor); continue;
@@ -291,12 +291,12 @@ static int oom_advance(struct oom_cursor *cursor, const struct cgroup *group, ui
             continue;
         }
         if (cursor->phase == OOM_COUNT) {
-            struct task *candidate = sched_task_identity_task(cursor->candidate);
+            struct task_struct *candidate = sched_task_identity_task(cursor->candidate);
             if (!oom_same_root(candidate, cursor->candidate_cr3, cursor->candidate_generation) ||
                 oom_protected(candidate) || oom_vfork(candidate) || candidate->state == TASK_EXITED) {
                 oom_candidate_done(cursor); continue;
             }
-            struct address_space *as = sched_task_as(candidate);
+            struct mm_struct *as = sched_task_as(candidate);
             uint64_t revision = mm_context_device_revision(as);
             if (revision != cursor->device_revision) {
                 if (++cursor->device_restarts >= OOM_SNAPSHOT_RESTART_LIMIT) {
@@ -324,7 +324,7 @@ static int oom_advance(struct oom_cursor *cursor, const struct cgroup *group, ui
             struct pid *identity = final ? cursor->best : cursor->candidate;
             uint64_t cr3 = final ? cursor->best_cr3 : cursor->candidate_cr3;
             uint64_t generation = final ? cursor->best_generation : cursor->candidate_generation;
-            struct task *candidate = sched_task_identity_task(identity);
+            struct task_struct *candidate = sched_task_identity_task(identity);
             /* Before publication, the selected task proves eligibility. Once
              * published, root/generation plus a fresh holder scan do so: the
              * representative may already have released its MM reference. */
@@ -335,7 +335,7 @@ static int oom_advance(struct oom_cursor *cursor, const struct cgroup *group, ui
                 if (final) { oom_reset(cursor); return -EAGAIN; }
                 oom_candidate_done(cursor); continue;
             }
-            struct task *member = sched_task_at(cursor->member); --budget;
+            struct task_struct *member = sched_task_at(cursor->member); --budget;
             if (member) {
                 ++cursor->member;
                 if (oom_same_root(member, cr3, generation) &&
@@ -359,7 +359,7 @@ static int oom_advance(struct oom_cursor *cursor, const struct cgroup *group, ui
             oom_candidate_done(cursor);
             continue;
         }
-        struct task *member = sched_task_at(cursor->member); --budget;
+        struct task_struct *member = sched_task_at(cursor->member); --budget;
         if (cursor->phase == OOM_SIGNAL) {
             if (!member) {
                 if (!cursor->sent) { oom_reset(cursor); return -EAGAIN; }

@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: Apache-2.0
+obj-$(CONFIG_USB_XHCI_HCD) += xhci-hcd.o
+xhci-hcd-y := xhci.o xhci-pci.o xhci-mem.o xhci-hub.o xhci-ring.o xhci-context.o \
+              xhci-trb.o xhci-completion.o xhci-mmio.o xhci-ext-caps.o xhci-firmware.o \
+              xhci-startup.o xhci-events.o xhci-transfer.o
+obj-$(CONFIG_USB_EHCI_HCD) += ehci-hcd.o
+ehci-hcd-y := ehci-pci.o ehci-q.o ehci-hub.o ehci-sched.o ehci-bandwidth.o
+obj-$(CONFIG_USB_UHCI_HCD) += uhci-hcd.o
+uhci-hcd-y := uhci-main.o uhci-q.o uhci-hub.o
+include $(srctree)/scripts/Makefile.module

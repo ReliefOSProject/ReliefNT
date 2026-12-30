@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include "../internal.h"
-#include <reliefnt/user_namespace.h>
+#include <linux/user_namespace.h>
 
 /** @brief Refresh diagnostic directory names from authoritative task objects.
  * @param ns Borrowed shared namespace under execution ownership.
@@ -8,9 +8,9 @@
  * Formatting never resolves a path or changes ownership. Removed/unrepresentable
  * names become empty; callers must use the actual references for filesystem I/O.
  */
-static void directory_display_names(struct vfs_namespace *ns,struct task *task)
+static void directory_display_names(struct mnt_namespace *ns,struct task_struct *task)
 {
-    struct vfs_path anchor={0};
+    struct path anchor={0};
     if(vfs_namespace_root(ns,&anchor))return;
     struct task_fs_paths *paths=sched_task_paths(task);
     if(vfs_path_format(ns,&anchor,&paths->root,sched_task_root_dir(task),RELIEFOS_FS_PATH_LEN))
@@ -32,7 +32,7 @@ static void directory_display_names(struct vfs_namespace *ns,struct task *task)
  * CHROOT requires CAP_SYS_CHROOT in the calling task's user namespace in
  * addition to permission to search the directory.
  */
-int64_t syscall_directory(struct vfs_namespace *ns,struct task *task,uint64_t number,
+int64_t syscall_directory(struct mnt_namespace *ns,struct task_struct *task,uint64_t number,
                             uint64_t a0,uint64_t a1)
 {
     if(!task)return -RELIEFOS_ESRCH;
@@ -61,8 +61,8 @@ int64_t syscall_directory(struct vfs_namespace *ns,struct task *task,uint64_t nu
     if(!rc && number==LINUX_SYS_CHROOT && !task_ns_capable(task,task->user_ns,CAP_SYS_CHROOT))
         rc=-RELIEFOS_EPERM;
     if(!rc) {
-        struct vfs_path *target=number==LINUX_SYS_CHROOT ? &paths->root : &paths->cwd;
-        struct vfs_path old=*target;*target=found.path;found.path=(struct vfs_path){0};
+        struct path *target=number==LINUX_SYS_CHROOT ? &paths->root : &paths->cwd;
+        struct path old=*target;*target=found.path;found.path=(struct path){0};
         vfs_path_put(&old);directory_display_names(ns,task);
     }
     vfs_path_put(&found.path);return rc;

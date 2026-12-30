@@ -55,7 +55,7 @@ static void nvme_exit(void)
     pci_unregister_driver(&nvme_driver);
 }
 
-block_initcall(nvme_init);
+module_init(nvme_init);
 module_exit(nvme_exit);
 MODULE_LICENSE("Apache-2.0");
 MODULE_DESCRIPTION("ReliefNT NVMe block transport");

@@ -334,6 +334,7 @@ headers_install: kbuild-fixdep $(RELIEFNT_O_MARKER)
 	    cp "$$source" "$$output.tmp"; mv -f "$$output.tmp" "$$output"; \
 	  fi; \
 	done < "$$export_root/manifest.txt"
+	$(Q)sh "$(RELIEFNT_SRC)/scripts/install-licenses.sh" "$(RELIEFNT_SRC)" "$(O)/kernel-export/LICENSES" headers
 
 test-vdso: vdso vdso-runtime-test test-vdso-host
 	$(Q)$(RELIEFNT_TEST_PYTHON) $(RELIEFNT_SRC)/tools/test_vdso.py --output $(O) --no-build

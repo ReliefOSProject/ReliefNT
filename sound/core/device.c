@@ -1,12 +1,13 @@
+#include <linux/fs.h>
 #include <limits.h>
 #include <linux/poll.h>
 #include <stddef.h>
 #include <stdint.h>
 
 #include <linux/errno.h>
-#include <sound/asound.h>
-#include <reliefnt/audio.h>
-#include <reliefnt/futex.h>
+#include <sound/pcm.h>
+#include "audio.h"
+#include <linux/futex.h>
 #include <reliefnt/sched.h>
 #include <reliefnt/storage.h>
 #include <reliefnt/usercopy.h>
@@ -23,18 +24,7 @@ struct audio_file {
 };
 
 static struct audio_file audio_files[AUDIO_DEVICE_MAX];
-static struct audio_file *audio_device_file(const struct task_file *file);
-
-/**
- * @brief Identify a task file backed by a standard PCM device node.
- * @param file Candidate task file; may be NULL.
- * @return Non-zero only for an opened standard PCM node.
- */
-static int audio_device_is(const struct task_file *file)
-{
-    return file && (file->flags & TASK_FILE_FLAG_DEV_NODE) &&
-           file->node.first_cluster == STORAGE_DEV_KIND_AUDIO;
-}
+static struct audio_file *audio_device_file(const struct file *file);
 
 /**
  * @brief Parse one bounded decimal component of a PCM node name.
@@ -98,17 +88,15 @@ static struct audio_file *audio_device_slot(void)
 /**
  * @brief Acquire an unconfigured PCM before publishing a standard descriptor.
  * @param task Calling task; currently unused by the core adapter.
- * @param file Descriptor/OFD storage containing the synthetic node identity.
+ * @param file VFS file that owns this open PCM stream.
  * @return Zero with the stream in OPEN, or a negative Linux errno. Task context;
  * execution ownership serializes the pool. The OFD owns the core reference.
  */
-int audio_device_open(struct task *task, struct task_file *file)
+int audio_device_open(struct task_struct *task, struct file *file, uint32_t card,
+                      uint32_t device, enum audio_direction direction)
 {
     (void)task;
-    if (!audio_device_is(file) || file->audio_file) return -EINVAL;
-    uint32_t card = AUDIO_DEVICE_CARD(file->node.volume_id);
-    uint32_t device = AUDIO_DEVICE_INDEX(file->node.volume_id);
-    enum audio_direction direction = AUDIO_DEVICE_DIRECTION(file->node.volume_id);
+    if (!file || file->private_data) return -EINVAL;
     if ((uint32_t)direction > AUDIO_CAPTURE) return -EINVAL;
     struct audio_file *audio = audio_device_slot();
     if (!audio) return -ENOSPC;
@@ -121,7 +109,7 @@ int audio_device_open(struct task *task, struct task_file *file)
         .device = device,
         .direction = direction,
     };
-    file->audio_file = audio;
+    file->private_data = audio;
     return 0;
 }
 
@@ -135,7 +123,7 @@ int audio_device_open(struct task *task, struct task_file *file)
  * @param mapping Writable mapping metadata output.
  * @return Zero for the data ring, or a negative Linux errno.
  */
-int audio_device_mmap(struct task *task, struct task_file *file,
+int audio_device_mmap(struct task_struct *task, struct file *file,
                       uint64_t offset, uint64_t length, uint32_t prot,
                       struct audio_pcm_mmap *mapping)
 {
@@ -152,11 +140,11 @@ int audio_device_mmap(struct task *task, struct task_file *file,
  * @param file Description whose private audio state should be released.
  * @return Zero; NULL or already-closed descriptions are harmless.
  */
-int audio_device_close(struct task_file *file)
+int audio_device_close(struct file *file)
 {
-    if (!file || !file->audio_file) return 0;
-    struct audio_file *audio = file->audio_file;
-    file->audio_file = NULL;
+    if (!file || !file->private_data) return 0;
+    struct audio_file *audio = file->private_data;
+    file->private_data = NULL;
     audio_pcm_release(audio->pcm);
     *audio = (struct audio_file){0};
     return 0;
@@ -167,10 +155,10 @@ int audio_device_close(struct task_file *file)
  * @param file Descriptor or promoted open-file description; may be NULL.
  * @return Private state, or NULL for a non-audio/closed file.
  */
-static struct audio_file *audio_device_file(const struct task_file *file)
+static struct audio_file *audio_device_file(const struct file *file)
 {
-    if (!audio_device_is(file)) return NULL;
-    return file->audio_file;
+    if (!file || file->f_op != &snd_pcm_f_ops) return NULL;
+    return file->private_data;
 }
 
 /**
@@ -183,7 +171,7 @@ static struct audio_file *audio_device_file(const struct task_file *file)
  * @return Bytes transferred, or a negative Linux errno. Task context under
  * execution ownership; the caller retains the OFD and validates user pages.
  */
-static int audio_device_transfer(struct task *task, struct task_file *file,
+static int audio_device_transfer(struct task_struct *task, struct file *file,
                                  void *buffer, uint32_t count, int writing)
 {
     struct audio_file *audio = audio_device_file(file);
@@ -229,7 +217,7 @@ static int audio_device_transfer(struct task *task, struct task_file *file,
         }
         if (done) return (int)(done * status.frame_bytes);
         if (ret != -LINUX_EAGAIN || !task || !task->pid ||
-            (file->flags & RELIEFOS_O_NONBLOCK)) return (int)ret;
+            (file->f_flags & LINUX_O_NONBLOCK)) return (int)ret;
         audio_pcm_wait_current();
         if (audio_pcm_event_epoch() != epoch) {
             audio_pcm_wait_remove(task);
@@ -270,8 +258,8 @@ static int audio_device_ioctl_known(uint64_t request)
     case SNDRV_PCM_IOCTL_HW_FREE:
     case SNDRV_PCM_IOCTL_RESET:
     case SNDRV_PCM_IOCTL_XRUN:
-    case SNDRV_PCM_IOCTL_STATUS:
-    case SNDRV_PCM_IOCTL_STATUS_EXT:
+    case SNDRV_PCM_IOCTL_STATUS64:
+    case SNDRV_PCM_IOCTL_STATUS_EXT64:
     case SNDRV_PCM_IOCTL_DELAY:
     case SNDRV_PCM_IOCTL_HWSYNC:
     case SNDRV_PCM_IOCTL_SYNC_PTR:
@@ -296,7 +284,7 @@ static int audio_device_ioctl_known(uint64_t request)
  * @param count Destination capacity in bytes.
  * @return Bytes transferred, or a negative Linux errno.
  */
-int audio_device_read(struct task *task, struct task_file *file,
+int audio_device_read(struct task_struct *task, struct file *file,
                       void *buffer, uint32_t count)
 {
     return audio_device_transfer(task, file, buffer, count, 0);
@@ -310,7 +298,7 @@ int audio_device_read(struct task *task, struct task_file *file,
  * @param count Source length in bytes.
  * @return Bytes transferred, or a negative Linux errno.
  */
-int audio_device_write(struct task *task, struct task_file *file,
+int audio_device_write(struct task_struct *task, struct file *file,
                        const void *buffer, uint32_t count)
 {
     return audio_device_transfer(task, file, (void *)(uintptr_t)buffer, count, 1);
@@ -327,7 +315,7 @@ int audio_device_write(struct task *task, struct task_file *file,
  * mutation. LINK takes a direct fd; frame I/O uses bounded copies and the PCM
  * wait queue. The caller pins the OFD throughout retry and releases it at exit.
  */
-int audio_device_ioctl(struct task *task, struct task_file *file,
+int audio_device_ioctl(struct task_struct *task, struct file *file,
                        uint64_t request, uint64_t address)
 {
     struct audio_file *audio = audio_device_file(file);
@@ -337,9 +325,9 @@ int audio_device_ioctl(struct task *task, struct task_file *file,
     if (request == SNDRV_PCM_IOCTL_LINK) {
         if (!task || address > INT_MAX)
             return -LINUX_EBADF;
-        struct task_file *other = task_descriptor_for_fd(task, (int)address);
+        struct task_file *other = task_file_for_fd(task, (int)address);
         if (!other || !other->used) return -LINUX_EBADF;
-        struct audio_file *target = audio_device_file(task_file_description(other));
+        struct audio_file *target = audio_device_file(&other->filp);
         return target ? audio_pcm_link(audio->pcm, target->pcm) : -LINUX_EBADF;
     }
     if (request == SNDRV_PCM_IOCTL_DRAIN) {
@@ -348,7 +336,7 @@ int audio_device_ioctl(struct task *task, struct task_file *file,
             uint32_t epoch = audio_pcm_event_epoch();
             int ret = audio_pcm_drain(audio->pcm);
             if (ret != -LINUX_EAGAIN || !task || !task->pid ||
-                (file->flags & RELIEFOS_O_NONBLOCK)) return ret;
+                (file->f_flags & LINUX_O_NONBLOCK)) return ret;
             audio_pcm_wait_current();
             if (audio_pcm_event_epoch() != epoch) {
                 audio_pcm_wait_remove(task);
@@ -430,7 +418,7 @@ int audio_device_ioctl(struct task *task, struct task_file *file,
  * @param events Requested POLLIN/POLLOUT bits.
  * @return Ready/error/hangup mask, including POLLNVAL for an invalid file.
  */
-short audio_device_poll(const struct task_file *file, short events)
+short audio_device_poll(const struct file *file, short events)
 {
     const struct audio_file *audio = audio_device_file(file);
     if (!audio) return POLLNVAL;
@@ -460,7 +448,7 @@ short audio_device_poll(const struct task_file *file, short events)
  * @param result Optional result pointer, ignored.
  * @return Always -ESPIPE for a valid or invalid stream description.
  */
-int audio_device_seek(struct task_file *file, int64_t offset, int whence,
+int audio_device_seek(struct file *file, int64_t offset, int whence,
                       uint64_t *result)
 {
     (void)file;

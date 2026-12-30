@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: Apache-2.0
+config HAVE_CLK
+    bool
+
+config HAVE_CLK_PREPARE
+    bool
+
+config COMMON_CLK
+    bool "Common Clock Framework"
+    default y
+    select HAVE_CLK
+    select HAVE_CLK_PREPARE

@@ -18,8 +18,7 @@ struct bio {
     void *bi_private;
     unsigned short bi_vcnt, bi_max_vecs;
     struct bio_vec *bi_io_vec;
-    /* Native retry and read-only errors must survive a synchronous bridge. */
-    int native_errno;
+    blk_qc_t bi_cookie;
     bool completed, submitted;
     struct module *end_io_owner;
     refcount_t __bi_cnt;
@@ -29,7 +28,7 @@ static inline void bio_init(struct bio *bio, struct block_device *bdev, struct b
                             unsigned short max_vecs, blk_opf_t opf)
 {
     *bio = (struct bio){ .bi_bdev = bdev, .bi_io_vec = table, .bi_max_vecs = max_vecs,
-                         .bi_opf = opf, .end_io_owner = THIS_MODULE, .__bi_cnt = REFCOUNT_INIT(1) };
+                         .bi_opf = opf, .bi_cookie = BLK_QC_T_NONE, .end_io_owner = THIS_MODULE, .__bi_cnt = REFCOUNT_INIT(1) };
 }
 static inline void bio_uninit(struct bio *bio) { (void)bio; }
 /** @brief Reuse a quiescent bio without discarding its vector storage or references. */
@@ -40,6 +39,7 @@ static inline void bio_reset(struct bio *bio, struct block_device *bdev, blk_opf
     __builtin_memset(bio, 0, __builtin_offsetof(struct bio, __bi_cnt));
     bio->bi_bdev = bdev;
     bio->bi_opf = opf;
+    bio->bi_cookie = BLK_QC_T_NONE;
     bio->bi_io_vec = table;
     bio->bi_max_vecs = capacity;
     bio->end_io_owner = THIS_MODULE;
@@ -107,6 +107,7 @@ static inline void *bio_data(struct bio *bio)
         return NULL;
     return (unsigned char *)page_address(vec->bv_page) + vec->bv_offset + bio->bi_iter.bi_bvec_done;
 }
+void zero_fill_bio(struct bio *bio);
 static inline void bio_endio(struct bio *bio)
 {
     if (__atomic_exchange_n(&bio->completed, true, __ATOMIC_ACQ_REL))

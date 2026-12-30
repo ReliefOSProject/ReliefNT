@@ -2,6 +2,7 @@
 #ifndef RELIEFNT_LINUX_SKBUFF_H
 #define RELIEFNT_LINUX_SKBUFF_H
 #include <linux/types.h>
+#include <linux/spinlock.h>
 #include <linux/refcount.h>
 #include <linux/slab.h>
 #include <linux/bvec.h>
@@ -18,16 +19,104 @@ struct skb_shared_info {
 /* Linear bytes and the fragment table share one lifetime. Each clone keeps
  * its own header and data cursor. All header offsets are relative to head. */
 struct sk_buff {
-    struct sk_buff *next;
+    struct sk_buff *next, *prev;
     struct net_device *dev;
     unsigned char cb[48] __attribute__((aligned(8)));
     unsigned int len, data_len, truesize;
     __be16 protocol;
+    u16 queue_mapping;
     uint16_t mac_header, network_header, transport_header;
     unsigned int tail, end;
     unsigned char *head, *data;
     refcount_t users;
 };
+struct sk_buff_head {
+    struct sk_buff *next, *prev;
+    u32 qlen;
+    spinlock_t lock;
+};
+
+static inline void skb_set_queue_mapping(struct sk_buff *skb, u16 mapping)
+{
+    skb->queue_mapping = mapping;
+}
+static inline u16 skb_get_queue_mapping(const struct sk_buff *skb) { return skb->queue_mapping; }
+
+static inline void __skb_queue_head_init(struct sk_buff_head *list)
+{
+    list->next = list->prev = (struct sk_buff *)list;
+    list->qlen = 0;
+}
+
+static inline void skb_queue_head_init(struct sk_buff_head *list)
+{
+    spin_lock_init(&list->lock);
+    __skb_queue_head_init(list);
+}
+
+static inline int skb_queue_empty(const struct sk_buff_head *list)
+{
+    return list->next == (const struct sk_buff *)list;
+}
+
+static inline u32 skb_queue_len(const struct sk_buff_head *list) { return list->qlen; }
+static inline struct sk_buff *skb_peek(const struct sk_buff_head *list)
+{
+    return skb_queue_empty(list) ? NULL : list->next;
+}
+static inline struct sk_buff *skb_peek_tail(const struct sk_buff_head *list)
+{
+    return skb_queue_empty(list) ? NULL : list->prev;
+}
+
+static inline void __skb_insert(struct sk_buff *skb, struct sk_buff *prev,
+                                struct sk_buff *next, struct sk_buff_head *list)
+{
+    skb->next = next;
+    skb->prev = prev;
+    prev->next = skb;
+    next->prev = skb;
+    ++list->qlen;
+}
+static inline void __skb_queue_tail(struct sk_buff_head *list, struct sk_buff *skb)
+{
+    __skb_insert(skb, list->prev, (struct sk_buff *)list, list);
+}
+static inline void __skb_queue_head(struct sk_buff_head *list, struct sk_buff *skb)
+{
+    __skb_insert(skb, (struct sk_buff *)list, list->next, list);
+}
+static inline void __skb_unlink(struct sk_buff *skb, struct sk_buff_head *list)
+{
+    skb->next->prev = skb->prev;
+    skb->prev->next = skb->next;
+    --list->qlen;
+    skb->next = skb->prev = NULL;
+}
+static inline struct sk_buff *__skb_dequeue(struct sk_buff_head *list)
+{
+    struct sk_buff *skb = skb_peek(list);
+    if (skb) __skb_unlink(skb, list);
+    return skb;
+}
+static inline struct sk_buff *__skb_dequeue_tail(struct sk_buff_head *list)
+{
+    struct sk_buff *skb = skb_peek_tail(list);
+    if (skb) __skb_unlink(skb, list);
+    return skb;
+}
+#define skb_queue_walk(queue, skb) \
+    for ((skb) = (queue)->next; (skb) != (struct sk_buff *)(queue); (skb) = (skb)->next)
+#define skb_queue_walk_safe(queue, skb, tmp) \
+    for ((skb) = (queue)->next, (tmp) = (skb)->next; (skb) != (struct sk_buff *)(queue); \
+         (skb) = (tmp), (tmp) = (skb)->next)
+void skb_queue_tail(struct sk_buff_head *list, struct sk_buff *skb);
+void skb_queue_head(struct sk_buff_head *list, struct sk_buff *skb);
+struct sk_buff *skb_dequeue(struct sk_buff_head *list);
+struct sk_buff *skb_dequeue_tail(struct sk_buff_head *list);
+void skb_unlink(struct sk_buff *skb, struct sk_buff_head *list);
+void skb_queue_purge(struct sk_buff_head *list);
+
 struct sk_buff *alloc_skb(unsigned int size, gfp_t flags);
 struct sk_buff *skb_clone(struct sk_buff *skb, gfp_t flags);
 struct sk_buff *skb_copy(const struct sk_buff *skb, gfp_t flags);

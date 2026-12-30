@@ -3,24 +3,24 @@
 #include <reliefnt/heap.h>
 
 static struct net_ipv6_state initial_state = {
-    .all_controls = IPV6_CONTROL_DEFAULTS,
-    .default_controls = IPV6_CONTROL_DEFAULTS,
+    .all = IPV6_CONTROL_DEFAULTS,
+    .defaults = IPV6_CONTROL_DEFAULTS,
 };
 
 /** @copydoc net_ipv6_state_get */
-struct net_ipv6_state *net_ipv6_state_get(struct net_namespace *ns)
+struct net_ipv6_state *net_ipv6_state_get(struct net *ns)
 {
-    return ns ? ns->ipv6 : &initial_state;
+    return ns && ns != &init_net ? ns->ipv6.state : &initial_state;
 }
 
 /** @copydoc net_ipv6_state_create */
-struct net_ipv6_state *net_ipv6_state_create(struct net_namespace *ns)
+struct net_ipv6_state *net_ipv6_state_create(struct net *ns)
 {
     struct net_ipv6_state *state = kernel_malloc(sizeof(*state));
     if (!state) return NULL;
     *state = (struct net_ipv6_state){.net_ns = ns, .initialized = true,
-                                    .all_controls = IPV6_CONTROL_DEFAULTS,
-                                    .default_controls = IPV6_CONTROL_DEFAULTS,
+                                    .all = IPV6_CONTROL_DEFAULTS,
+                                    .defaults = IPV6_CONTROL_DEFAULTS,
                                     .next = initial_state.next};
     initial_state.next = state;
     return state;
@@ -42,7 +42,7 @@ void net_ipv6_state_reset(struct net_ipv6_state *state)
         kernel_free(link);
     }
     *state = (struct net_ipv6_state){.net_ns = state->net_ns, .next = state->next,
-        .all_controls = IPV6_CONTROL_DEFAULTS, .default_controls = IPV6_CONTROL_DEFAULTS};
+                                   .all = state->all, .defaults = state->defaults};
 }
 
 /** @copydoc net_ipv6_state_destroy */

@@ -19,7 +19,7 @@ static uint64_t linux_stat_fallback_inode(const struct reliefos_stat *st)
  * No allocation/path lookup/ownership transfer. Execution ownership required;
  * native driver/card registries remain stable through the pure query.
  */
-static void linux_stat_device_identity(struct linux_stat_abi *out,const struct storage_node *node)
+static void linux_stat_device_identity(struct kstat *out,const struct storage_node *node)
 {devfs_stat_identity(out,node);}
 
 /** @brief Obtain metadata from a retained inode and encode device identities.
@@ -29,9 +29,9 @@ static void linux_stat_device_identity(struct linux_stat_abi *out,const struct s
  * performs directory-search authorization before obtaining this object and
  * holds execution ownership without graph/module spinlocks across callbacks.
  */
-int linux_stat_from_path(struct linux_stat_abi *out,const struct vfs_path *path)
+int linux_stat_from_path(struct kstat *out,const struct path *path)
 {
-    int rc=vfs_path_stat(path,out);
+    int rc = vfs_getattr(path, out, STATX_BASIC_STATS, 0);
     if(!rc && (vfs_path_node(path)->flags&STORAGE_NODE_FLAG_DEV_NODE))
         linux_stat_device_identity(out,vfs_path_node(path));
     return rc;
@@ -45,111 +45,81 @@ int linux_stat_from_path(struct linux_stat_abi *out,const struct vfs_path *path)
  * inode/provider during I/O under execution ownership. No path replay, graph
  * lock or ownership transfer; real mounted paths use linux_stat_from_path.
  */
-int linux_stat_from_node(struct linux_stat_abi *out,const struct reliefos_stat *st,
+int linux_stat_from_node(struct kstat *out,const struct reliefos_stat *st,
                             const struct storage_node *node)
 {
     if (node && (node->flags & (STORAGE_NODE_FLAG_EXT2 | STORAGE_NODE_FLAG_TMPFS))) return storage_inode_stat(node, out);
     uint32_t type = st ? st->type : RELIEFOS_FS_TYPE_FILE;
     uint32_t mode = type == RELIEFOS_FS_TYPE_DIR ? 0040755u :
-                    type == RELIEFOS_FS_TYPE_FIFO ? LINUX_S_IFIFO | 0666u :
-                    type == RELIEFOS_FS_TYPE_SOCKET ? LINUX_S_IFSOCK | 0777u :
+                    type == RELIEFOS_FS_TYPE_FIFO ? S_IFIFO | 0666u :
+                    type == RELIEFOS_FS_TYPE_SOCKET ? S_IFSOCK | 0777u :
                     type == RELIEFOS_FS_TYPE_SYMLINK ? 0120777u :
                     type == RELIEFOS_FS_TYPE_DEVICE ?
                         ((node && (node->flags & STORAGE_NODE_FLAG_DEV_BLOCK)) ? 0060660u : 0020660u) : 0100644u;
-    if (node && (node->flags & STORAGE_NODE_FLAG_DEV_NODE) && storage_drm_minor(node->first_cluster) >= 0)
-        mode = LINUX_S_IFCHR | 0660u;
-    *out = (struct linux_stat_abi){0};
-    out->st_dev = node && (node->flags & STORAGE_NODE_FLAG_SYSFS) ? STORAGE_SYSFS_DEVICE :
+    *out = (struct kstat){0};
+    out->dev = node && (node->flags & STORAGE_NODE_FLAG_SYSFS) ? STORAGE_SYSFS_DEVICE :
         node && (node->flags & STORAGE_NODE_FLAG_PROC) ? STORAGE_PROCFS_DEVICE :
         node && (node->flags & (STORAGE_NODE_FLAG_DEV_NODE | STORAGE_NODE_FLAG_DEV_DIR |
                                STORAGE_NODE_FLAG_DEV_LINK)) ? STORAGE_DEVFS_DEVICE :
-        node ? storage_volume_device(node->volume_id) : 1;
-    out->st_ino = linux_stat_fallback_inode(st);
-    out->st_nlink = 1;
-    out->st_mode = mode;
+        node ? new_decode_dev(storage_volume_device(node->volume_id)) : 1;
+    out->ino = linux_stat_fallback_inode(st);
+    out->nlink = 1;
+    out->mode = mode;
     linux_stat_device_identity(out,node);
-    out->st_size = st ? (int64_t)st->size : 0;
-    out->st_blksize = 4096;
-    out->st_blocks = (out->st_size + 511) / 512;
-    if(node && (node->flags&(STORAGE_NODE_FLAG_PTY|STORAGE_NODE_FLAG_DEV_NODE|
-                            STORAGE_NODE_FLAG_DEV_DIR|STORAGE_NODE_FLAG_DEV_LINK|STORAGE_NODE_FLAG_DEV_FB0))) {
+    out->size = st ? (int64_t)st->size : 0;
+    out->blksize = 4096;
+    out->blocks = (out->size + 511) / 512;
+    if(node && (node->flags&(STORAGE_NODE_FLAG_DEV_NODE|
+                            STORAGE_NODE_FLAG_DEV_DIR|STORAGE_NODE_FLAG_DEV_LINK))) {
         struct reliefos_permissions value;
         int rc=fs_virtual_permissions("builtin-device",node,&value,false);
-        if(rc){*out=(struct linux_stat_abi){0};return rc;}
-        out->st_mode=(out->st_mode&LINUX_S_IFMT)|(value.mode&07777);
-        out->st_uid=value.uid;out->st_gid=value.gid;
+        if(rc){*out=(struct kstat){0};return rc;}
+        out->mode=(out->mode&S_IFMT)|(value.mode&07777);
+        out->uid.val=value.uid;out->gid.val=value.gid;
     }
     return 0;
 }
 
 /** @brief Report private descriptor inode metadata, including sockfs mode and IDs. */
-void linux_stat_fd_type(struct linux_stat_abi *out, const struct task_file *file)
+void linux_stat_fd_type(struct kstat *out, const struct task_file *file)
 {
     if (file && file->kind == TASK_FILE_KIND_PIDFD) {
-        *out = (struct linux_stat_abi){.st_mode = 0700u, .st_ino = file->aux2,
-            .st_nlink = 1, .st_blksize = 4096};
+        *out = (struct kstat){.mode = 0700u, .ino = file->aux2,
+            .nlink = 1, .blksize = 4096};
         return;
     }
     if (file && file->socket_ino) {
-        out->st_mode = LINUX_S_IFSOCK | file->socket_permissions.mode;
-        out->st_ino = file->socket_ino;
-        out->st_uid = file->socket_permissions.uid;
-        out->st_gid = file->socket_permissions.gid;
-        out->ctime_sec = file->socket_ctime.tv_sec;
-        out->ctime_nsec = file->socket_ctime.tv_nsec;
-        out->st_dev = 0;
-        out->st_rdev = 0;
-        out->st_nlink = 1;
+        out->mode = S_IFSOCK | file->socket_permissions.mode;
+        out->ino = file->socket_ino;
+        out->uid.val = file->socket_permissions.uid;
+        out->gid.val = file->socket_permissions.gid;
+        out->ctime.tv_sec = file->socket_ctime.tv_sec;
+        out->ctime.tv_nsec = file->socket_ctime.tv_nsec;
+        out->dev = 0;
+        out->rdev = 0;
+        out->nlink = 1;
         return;
     }
-    if (file && (file->drm_prime_file || file->kind==TASK_FILE_KIND_DRM_SYNC)) {
-        /* TTM's anonymous dma-buf inode deliberately has no S_IFMT type. */
-        out->st_dev = 0;
-        out->st_ino = file->drm_prime_ino;
-        out->st_mode = 0600u;
-        out->st_nlink = 1;
-        out->st_uid = file->drm_prime_uid;
-        out->st_gid = file->drm_prime_gid;
-        out->st_rdev = 0;
-        out->st_size = (int64_t)file->drm_prime_size;
-        out->st_blksize = 4096;
-        out->st_blocks = (out->st_size + 511) / 512;
+    if (file && task_file_is_anon(file)) {
+        const struct inode *inode = file_inode(&file->filp);
+        out->dev = inode->i_sb->s_dev;
+        out->ino = inode->i_ino;
+        out->mode = inode->i_mode;
+        out->uid.val = __kuid_val(inode->i_uid);
+        out->gid.val = __kgid_val(inode->i_gid);
+        out->nlink = 1;
+        out->rdev = 0;
+        out->size = i_size_read(inode);
+        out->blksize = inode->i_sb->s_blocksize;
+        out->blocks = (out->size + 511) / 512;
         return;
     }
     /* The legacy SDK labels anonymous pipes as devices. Linux get_pipe_inode()
      * creates S_IFIFO | 0600; it must not look like a terminal to libc/sudo. */
-    if (file && (file->flags & TASK_FILE_FLAG_PIPE) && !file->inode && !file->path_ref.mount) {
-        out->st_mode = LINUX_S_IFIFO | 0600u;
-        out->st_rdev = 0;
+    if (file && (file->flags & TASK_FILE_FLAG_PIPE) && !file->inode && !file->filp.f_path.mnt) {
+        out->mode = S_IFIFO | 0600u;
+        out->rdev = 0;
     }
-}
-
-void linux_statx_from_legacy(struct linux_statx *out,
-                                    const struct linux_stat_abi *st,
-                                    uint32_t mask)
-{
-    const uint32_t available = LINUX_STATX_TYPE | LINUX_STATX_MODE |
-        LINUX_STATX_NLINK | LINUX_STATX_UID | LINUX_STATX_GID |
-        LINUX_STATX_INO | LINUX_STATX_SIZE | LINUX_STATX_BLOCKS |
-        LINUX_STATX_ATIME | LINUX_STATX_MTIME | LINUX_STATX_CTIME;
-    uint32_t returned = mask & available;
-    *out = (struct linux_statx){0};
-    out->stx_mask = returned;
-    out->stx_dev_major = (st->st_dev >> 8) & 0xfff;
-    out->stx_dev_minor = (st->st_dev & 0xff) | ((st->st_dev >> 12) & 0xffffff00);
-    out->stx_rdev_major = (st->st_rdev >> 8) & 0xfff;
-    out->stx_rdev_minor = (st->st_rdev & 0xff) | ((st->st_rdev >> 12) & 0xffffff00);
-    out->stx_blksize = st->st_blksize > 0 ? (uint32_t)st->st_blksize : 4096;
-    if (returned & (LINUX_STATX_TYPE | LINUX_STATX_MODE)) out->stx_mode = (uint16_t)st->st_mode;
-    if (returned & LINUX_STATX_NLINK) out->stx_nlink = (uint32_t)st->st_nlink;
-    if (returned & LINUX_STATX_UID) out->stx_uid = st->st_uid;
-    if (returned & LINUX_STATX_GID) out->stx_gid = st->st_gid;
-    if (returned & LINUX_STATX_INO) out->stx_ino = st->st_ino;
-    if (returned & LINUX_STATX_SIZE) out->stx_size = st->st_size < 0 ? 0 : (uint64_t)st->st_size;
-    if (returned & LINUX_STATX_BLOCKS) out->stx_blocks = st->st_blocks < 0 ? 0 : (uint64_t)st->st_blocks;
-    if (returned & LINUX_STATX_ATIME) out->stx_atime=(struct linux_statx_timestamp){.tv_sec=st->atime_sec,.tv_nsec=st->atime_nsec};
-    if (returned & LINUX_STATX_MTIME) out->stx_mtime=(struct linux_statx_timestamp){.tv_sec=st->mtime_sec,.tv_nsec=st->mtime_nsec};
-    if (returned & LINUX_STATX_CTIME) out->stx_ctime=(struct linux_statx_timestamp){.tv_sec=st->ctime_sec,.tv_nsec=st->ctime_nsec};
 }
 
 /**
@@ -159,7 +129,7 @@ void linux_statx_from_legacy(struct linux_statx *out,
  * @param st Value supplied by the caller.
  * @return The value or status produced by the operation.
  */
-int stat_for_fd(int fd, struct task *task, struct reliefos_stat *st)
+int stat_for_fd(int fd, struct task_struct *task, struct reliefos_stat *st)
 {
     struct task_file *file;
     if (!st) {
@@ -167,21 +137,11 @@ int stat_for_fd(int fd, struct task *task, struct reliefos_stat *st)
     }
     file = task_file_for_fd(task, fd);
     if (file) {
-        st->type = ((file->flags & (TASK_FILE_FLAG_PIPE | TASK_FILE_FLAG_DEV_NULL)) != 0)
+        st->type = ((file->flags & TASK_FILE_FLAG_PIPE) != 0)
                        ? RELIEFOS_FS_TYPE_DEVICE
                                                          : file->node.type;
         st->reserved = 0;
         st->size = file->node.size;
-        return 0;
-    }
-    if (fd >= 0 && fd < (int)SCHED_TASK_STDIO_MAX &&
-        (sched_task_fds(task)->closed_stdio_mask & (1u << (uint32_t)fd)) != 0) {
-        return -RELIEFOS_EBADF;
-    }
-    if ((fd >= 0 && fd < 3) || task_pty_fd_for_fd(task, fd)) {
-        st->type = RELIEFOS_FS_TYPE_DEVICE;
-        st->reserved = 0;
-        st->size = 0;
         return 0;
     }
     return -RELIEFOS_EBADF;

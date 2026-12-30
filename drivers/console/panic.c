@@ -1,6 +1,5 @@
 #include "internal.h"
-#include <reliefnt/serial.h>
-#include <reliefnt/graphics_service.h>
+#include <linux/console.h>
 
 /**
  * @brief Record panic bytes in the kernel ring and the current VT only.
@@ -41,7 +40,8 @@ static void console_panic_store(const char *text, size_t length)
  */
 struct console_panic_context console_panic_begin(void)
 {
-    serial_panic_quiesce();
+    bust_spinlocks(1);
+    console_flush_on_panic(CONSOLE_FLUSH_PENDING);
     const struct framebuffer *active = framebuffer_get();
     /* arch_userland_init may have disabled a GOP buffer that cannot survive
      * the active identity map. Never undo that decision in a fatal path. */
@@ -56,7 +56,7 @@ struct console_panic_context console_panic_begin(void)
         vga_console_panic_begin();
         console_vt_graphical=false;
         fb_console_enabled=false;
-        serial_write_emergency("\n",1);
+        call_console_drivers("\n",1, true);
         return context;
     }
     fb_console_panic_overlay = context.graphical;
@@ -100,7 +100,7 @@ struct console_panic_context console_panic_begin(void)
     }
     vga_console_enabled = !fb_console_enabled;
     if (vga_console_enabled) vga_panic_begin();
-    serial_write_emergency("\n", 1);
+    call_console_drivers("\n", 1, true);
     if (!context.graphical) console_panic_write("\n", 1, 0x00ffffffu);
     return context;
 }
@@ -119,9 +119,9 @@ void console_panic_write(const char *text, size_t length, uint32_t foreground)
                              foreground == 0x00ffff55u ? 14u : 15u;
     if (!text || !length) return;
     console_panic_store(sgr, 10u);
-    serial_write_emergency(sgr, 10u);
+    call_console_drivers(sgr, 10u, true);
     console_panic_store(text, length);
-    serial_write_emergency(text, length);
+    call_console_drivers(text, length, true);
     fb_console_fg_color = foreground;
     fb_console_bg_color = 0;
     if (console_vga_text_mode) {
@@ -134,7 +134,7 @@ void console_panic_write(const char *text, size_t length, uint32_t foreground)
     }
     if(fb_console_enabled && !fb_console_panic_overlay) {
         const struct framebuffer *frame=framebuffer_get();
-        graphics_service_panic_damage(0,0,frame->width,frame->height);
+        framebuffer_panic_damage(0,0,frame->width,frame->height);
     }
 }
 

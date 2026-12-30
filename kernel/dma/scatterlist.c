@@ -127,3 +127,23 @@ int dma_map_sgtable(struct device *dev, struct sg_table *sgt, enum dma_data_dire
     return 0;
 }
 EXPORT_SYMBOL(dma_map_sgtable);
+
+void dma_sync_sg_for_device(struct device *dev, struct scatterlist *sgl, int nents,
+                            enum dma_data_direction dir)
+{
+    struct scatterlist *sg;
+    int i;
+    for_each_sg(sgl, sg, nents, i)
+        dma_sync_single_for_device(dev, sg_dma_address(sg), sg_dma_len(sg), dir);
+}
+EXPORT_SYMBOL(dma_sync_sg_for_device);
+
+void dma_sync_sg_for_cpu(struct device *dev, struct scatterlist *sgl, int nents,
+                         enum dma_data_direction dir)
+{
+    struct scatterlist *sg;
+    int i;
+    for_each_sg(sgl, sg, nents, i)
+        dma_sync_single_for_cpu(dev, sg_dma_address(sg), sg_dma_len(sg), dir);
+}
+EXPORT_SYMBOL(dma_sync_sg_for_cpu);

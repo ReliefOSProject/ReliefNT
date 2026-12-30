@@ -2,7 +2,7 @@
 #include <linux/dma-fence-chain.h>
 #include <linux/errno.h>
 #include <linux/export.h>
-#include <reliefnt/workqueue.h>
+#include <linux/workqueue.h>
 
 /** @brief Take the previous link while excluding concurrent history pruning. */
 static struct dma_fence *previous(struct dma_fence_chain *chain)
@@ -81,8 +81,8 @@ static bool chain_signaled(struct dma_fence *head)
  * worker so chains never nest unrelated child locks or recurse down a timeline. */
 static DEFINE_SPINLOCK(pending_lock);
 static LIST_HEAD(pending_chains);
-static void advance_chains(struct kernel_work *work, void *arg);
-static struct kernel_work chain_work = KERNEL_WORK_INIT(advance_chains, NULL);
+static void advance_chains(struct work_struct *work);
+static DECLARE_WORK(chain_work, advance_chains);
 
 static void child_complete(struct dma_fence *child, struct dma_fence_cb *cb)
 {
@@ -92,7 +92,7 @@ static void child_complete(struct dma_fence *child, struct dma_fence_cb *cb)
     spin_lock_irqsave(&pending_lock, flags);
     list_add_tail(&chain->pending, &pending_chains);
     spin_unlock_irqrestore(&pending_lock, flags);
-    kernel_queue_work(&chain_work);
+    schedule_work(&chain_work);
 }
 
 /** @brief Arm at most one child callback with an independent reference to the head. */
@@ -113,9 +113,8 @@ static bool chain_enable(struct dma_fence *head)
     return false;
 }
 
-static void advance_chains(struct kernel_work *work, void *arg)
+static void advance_chains(struct work_struct *work)
 {
-    (void)arg;
     for (unsigned int budget = 0; budget < 128; ++budget) {
         unsigned long flags;
         spin_lock_irqsave(&pending_lock, flags);
@@ -128,7 +127,7 @@ static void advance_chains(struct kernel_work *work, void *arg)
             dma_fence_signal(&chain->base);
         dma_fence_put(&chain->base);
     }
-    kernel_queue_work(work);
+    schedule_work(work);
 }
 
 /** @brief Iteratively release an exclusively owned prefix, even after a large reset. */

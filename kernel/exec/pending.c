@@ -14,7 +14,7 @@
  * no graph/module lock spans script/interpreter I/O. Only failed-launch cleanup
  * may dispose of state after an error, before the task becomes started.
  */
-int userland_resolve_pending_scripts(struct task *task,const char *execfn)
+int userland_resolve_pending_scripts(struct task_struct *task,const char *execfn)
 {
     if(!task || !execfn || !(task->flags&TASK_FLAG_PENDING_LOAD) ||
        (task->flags&TASK_FLAG_STARTED) || sched_task_mm(task)->executable_inode)return -EINVAL;

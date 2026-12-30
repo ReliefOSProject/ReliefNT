@@ -4,11 +4,14 @@ config 64BIT
     bool
     default y
 
+source "kernel/power/Kconfig"
 source "kernel/module/Kconfig"
 source "kernel/seccomp/Kconfig"
 source "kernel/landlock/Kconfig"
-source "kernel/sync/Kconfig"
+source "kernel/locking/Kconfig"
+source "kernel/irq/Kconfig"
 source "mm/Kconfig"
+source "net/Kconfig"
 source "sound/Kconfig"
 source "drivers/Kconfig"
 source "fs/Kconfig"

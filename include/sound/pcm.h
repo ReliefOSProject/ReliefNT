@@ -14,6 +14,25 @@
 #define SNDRV_PCM_TRIGGER_DRAIN         7
 #define SNDRV_PCM_POS_XRUN ((snd_pcm_uframes_t)-1)
 
+/** Native ALSA time64 status. Timestamps use explicit signed fields in the kernel. */
+struct snd_pcm_status64 {
+    snd_pcm_state_t state;
+    u8 rsvd[4];
+    s64 trigger_tstamp_sec, trigger_tstamp_nsec;
+    s64 tstamp_sec, tstamp_nsec;
+    snd_pcm_uframes_t appl_ptr, hw_ptr;
+    snd_pcm_sframes_t delay;
+    snd_pcm_uframes_t avail, avail_max, overrange;
+    snd_pcm_state_t suspended_state;
+    u32 audio_tstamp_data;
+    s64 audio_tstamp_sec, audio_tstamp_nsec;
+    s64 driver_tstamp_sec, driver_tstamp_nsec;
+    u32 audio_tstamp_accuracy;
+    u8 reserved[20];
+};
+#define SNDRV_PCM_IOCTL_STATUS64 _IOR('A', 0x20, struct snd_pcm_status64)
+#define SNDRV_PCM_IOCTL_STATUS_EXT64 _IOWR('A', 0x24, struct snd_pcm_status64)
+
 struct snd_pcm_substream;
 struct snd_pcm_ops {
     int (*open)(struct snd_pcm_substream *);
@@ -28,6 +47,7 @@ struct snd_pcm_ops {
 };
 
 struct snd_pcm_str {
+    struct device *dev;
     int stream;
     struct snd_pcm *pcm;
     unsigned int substream_count, substream_opened;
@@ -51,6 +71,10 @@ void snd_pcm_set_ops(struct snd_pcm *pcm, int direction, const struct snd_pcm_op
 
 #define SNDRV_PCM_FMTBIT_S8     (1ULL << SNDRV_PCM_FORMAT_S8)
 #define SNDRV_PCM_FMTBIT_U8     (1ULL << SNDRV_PCM_FORMAT_U8)
+#define SNDRV_PCM_SUBFMTBIT_STD        (1U << SNDRV_PCM_SUBFORMAT_STD)
+#define SNDRV_PCM_SUBFMTBIT_MSBITS_MAX (1U << SNDRV_PCM_SUBFORMAT_MSBITS_MAX)
+#define SNDRV_PCM_SUBFMTBIT_MSBITS_20  (1U << SNDRV_PCM_SUBFORMAT_MSBITS_20)
+#define SNDRV_PCM_SUBFMTBIT_MSBITS_24  (1U << SNDRV_PCM_SUBFORMAT_MSBITS_24)
 #define SNDRV_PCM_FMTBIT_S16_LE (1ULL << SNDRV_PCM_FORMAT_S16_LE)
 #define SNDRV_PCM_FMTBIT_S20_LE (1ULL << SNDRV_PCM_FORMAT_S20_LE)
 #define SNDRV_PCM_FMTBIT_S24_LE (1ULL << SNDRV_PCM_FORMAT_S24_LE)
@@ -62,6 +86,10 @@ void snd_pcm_set_ops(struct snd_pcm *pcm, int direction, const struct snd_pcm_op
 #define SNDRV_PCM_RATE_32000   (1U << 5)
 #define SNDRV_PCM_RATE_44100   (1U << 6)
 #define SNDRV_PCM_RATE_48000   (1U << 7)
+#define SNDRV_PCM_RATE_8000_44100 (SNDRV_PCM_RATE_8000 | SNDRV_PCM_RATE_11025 | \
+                                   SNDRV_PCM_RATE_16000 | SNDRV_PCM_RATE_22050 | \
+                                   SNDRV_PCM_RATE_32000 | SNDRV_PCM_RATE_44100)
+#define SNDRV_PCM_RATE_8000_48000 (SNDRV_PCM_RATE_8000_44100 | SNDRV_PCM_RATE_48000)
 #define SNDRV_PCM_RATE_88200   (1U << 9)
 #define SNDRV_PCM_RATE_96000   (1U << 10)
 #define SNDRV_PCM_RATE_176400  (1U << 11)
@@ -76,6 +104,33 @@ struct snd_pcm_hardware {
     unsigned int periods_min, periods_max;
     size_t fifo_size;
 };
+
+struct snd_pcm_hw_rule;
+typedef int (*snd_pcm_hw_rule_func_t)(struct snd_pcm_hw_params *, struct snd_pcm_hw_rule *);
+struct snd_pcm_hw_rule {
+    unsigned int cond;
+    int var, deps[5];
+    snd_pcm_hw_rule_func_t func;
+    void *private;
+};
+struct snd_pcm_hw_constraints {
+    struct snd_mask masks[SNDRV_PCM_HW_PARAM_LAST_MASK - SNDRV_PCM_HW_PARAM_FIRST_MASK + 1];
+    struct snd_interval intervals[SNDRV_PCM_HW_PARAM_LAST_INTERVAL - SNDRV_PCM_HW_PARAM_FIRST_INTERVAL + 1];
+    unsigned int rules_num, rules_all;
+    struct snd_pcm_hw_rule *rules;
+};
+struct snd_pcm_hw_constraint_list {
+    const unsigned int *list;
+    unsigned int count, mask;
+};
+static inline struct snd_mask *constrs_mask(struct snd_pcm_hw_constraints *c, snd_pcm_hw_param_t p)
+{
+    return &c->masks[p - SNDRV_PCM_HW_PARAM_FIRST_MASK];
+}
+static inline struct snd_interval *constrs_interval(struct snd_pcm_hw_constraints *c, snd_pcm_hw_param_t p)
+{
+    return &c->intervals[p - SNDRV_PCM_HW_PARAM_FIRST_INTERVAL];
+}
 
 struct snd_pcm_runtime {
     snd_pcm_state_t state;
@@ -96,11 +151,33 @@ struct snd_pcm_runtime {
     struct snd_pcm_mmap_control *control;
     void *private_data;
     struct snd_pcm_hardware hw;
+    struct snd_pcm_hw_constraints hw_constraints;
     int tstamp_type;
     unsigned char *dma_area;
     dma_addr_t dma_addr;
     size_t dma_bytes;
 };
+
+int snd_pcm_hw_rule_add(struct snd_pcm_runtime *runtime, unsigned int cond, int var,
+                        snd_pcm_hw_rule_func_t func, void *private, int dep, ...);
+int snd_pcm_hw_constraint_mask64(struct snd_pcm_runtime *runtime, snd_pcm_hw_param_t var, u64 mask);
+int snd_pcm_hw_constraint_integer(struct snd_pcm_runtime *runtime, snd_pcm_hw_param_t var);
+int snd_pcm_hw_constraint_minmax(struct snd_pcm_runtime *runtime, snd_pcm_hw_param_t var,
+                                 unsigned int min, unsigned int max);
+int snd_pcm_hw_constraint_step(struct snd_pcm_runtime *runtime, unsigned int cond,
+                               snd_pcm_hw_param_t var, unsigned long step);
+int snd_pcm_hw_constraint_list(struct snd_pcm_runtime *runtime, unsigned int cond,
+                               snd_pcm_hw_param_t var, const struct snd_pcm_hw_constraint_list *list);
+int snd_pcm_hw_constraint_pow2(struct snd_pcm_runtime *runtime, unsigned int cond,
+                               snd_pcm_hw_param_t var);
+int snd_interval_refine(struct snd_interval *i, const struct snd_interval *v);
+int snd_interval_list(struct snd_interval *i, unsigned int count, const unsigned int *list,
+                      unsigned int mask);
+static inline int snd_pcm_hw_constraint_single(struct snd_pcm_runtime *runtime,
+                                                snd_pcm_hw_param_t var, unsigned int value)
+{
+    return snd_pcm_hw_constraint_minmax(runtime, var, value, value);
+}
 
 struct snd_pcm_substream {
     struct snd_pcm *pcm;

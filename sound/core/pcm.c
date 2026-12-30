@@ -1,4 +1,7 @@
+#include <linux/spinlock.h>
 #include "pcm_internal.h"
+#include "sound.h"
+#include <linux/slab.h>
 
 /** @brief Start one prepared PCM and commit only while still connected.
  * @param pcm Borrowed PCM owned by the serialized task transaction.
@@ -58,9 +61,9 @@ int audio_pcm_event(struct audio_pcm *pcm)
     if (ret < 0) return ret;
     uint32_t stop = 0;
     uint64_t flags;
-    kernel_spin_lock_irqsave(&pcm->lock, &flags);
+    raw_spin_lock_irqsave(&pcm->lock, flags);
     if (!audio_pcm_connected_locked(pcm)) {
-        kernel_spin_unlock_irqrestore(&pcm->lock, flags);
+        raw_spin_unlock_irqrestore(&pcm->lock, flags);
         return -ENODEV;
     }
     if (ret > 0) audio_pcm_progress_locked(pcm, frames);
@@ -76,7 +79,7 @@ int audio_pcm_event(struct audio_pcm *pcm)
         }
     }
     audio_pcm_publish_locked(pcm);
-    kernel_spin_unlock_irqrestore(&pcm->lock, flags);
+    raw_spin_unlock_irqrestore(&pcm->lock, flags);
     if (stop) (void)audio_stream_trigger(pcm->stream, AUDIO_STOP);
     return input ? input : (error ? error : ret);
 }
@@ -89,15 +92,15 @@ int audio_pcm_event(struct audio_pcm *pcm)
 int audio_pcm_live_state(struct audio_pcm *pcm, enum audio_pcm_state *state)
 {
     uint64_t flags;
-    kernel_spin_lock_irqsave(&pcm->lock, &flags);
+    raw_spin_lock_irqsave(&pcm->lock, flags);
     if (!audio_pcm_connected_locked(pcm)) {
         audio_pcm_publish_locked(pcm);
-        kernel_spin_unlock_irqrestore(&pcm->lock, flags);
+        raw_spin_unlock_irqrestore(&pcm->lock, flags);
         return -ENODEV;
     }
     *state = pcm->runtime.state;
     audio_pcm_publish_locked(pcm);
-    kernel_spin_unlock_irqrestore(&pcm->lock, flags);
+    raw_spin_unlock_irqrestore(&pcm->lock, flags);
     return 0;
 }
 
@@ -134,19 +137,10 @@ static struct audio_pcm *audio_pcm_open_owned(uint32_t card, uint32_t device,
     uintptr_t aligned=((uintptr_t)metadata+AUDIO_PCM_MMAP_PAGE_BYTES-1u)&
         ~(uintptr_t)(AUDIO_PCM_MMAP_PAGE_BYTES-1u);
     __builtin_memset((void *)aligned,0,2u*AUDIO_PCM_MMAP_PAGE_BYTES);
-    struct audio_format_caps format_caps = {0};
-    int extret = audio_stream_format_caps(card, device, direction, &format_caps);
-    if (extret && extret != -EOPNOTSUPP) {
-        kernel_free(metadata); *error = extret; return NULL;
-    }
-    if (extret) {
-        format_caps.pcm = caps;
-        /* Legacy prepare identifies signed samples by precision only. */
-        format_caps.pcm.formats &= ~AUDIO_FORMAT_U8;
-        for (unsigned n = 0; n < 5; ++n) {
-            format_caps.format_bits[n] = 1u << n;
-            format_caps.subformats[n] = 1u << AUDIO_SUBFORMAT_STD;
-        }
+    struct audio_format_caps format_caps = { .pcm = caps };
+    for (unsigned int i = 0; i < 6; ++i) {
+        format_caps.format_bits[i] = 1U << i;
+        format_caps.subformats[i] = 1U << AUDIO_SUBFORMAT_STD;
     }
     *pcm = (struct audio_pcm){
         .metadata_storage=metadata,
@@ -155,16 +149,17 @@ static struct audio_pcm *audio_pcm_open_owned(uint32_t card, uint32_t device,
         .live = 0,
         .file_refs = 1,
         .format_caps = format_caps,
-        .explicit_format = !extret,
         .card = card,
         .device = device,
         .direction = direction,
         .caps = caps,
-        .lock = KERNEL_SPINLOCK_INIT,
+        .lock = __RAW_SPIN_LOCK_UNLOCKED(lock),
     };
     audio_pcm_runtime_init(pcm);
     ret = audio_stream_open_pcm(card, &pcm->substream, &pcm->stream);
     if (ret) {
+        kfree(pcm->runtime.hw_constraints.rules);
+        pcm->runtime.hw_constraints.rules = NULL;
         pcm->metadata_storage = NULL;
         pcm->status_page = pcm->control_page = NULL;
         kernel_free(metadata);
@@ -211,15 +206,15 @@ int audio_pcm_caps(struct audio_pcm *pcm, struct audio_caps *caps)
 {
     if (!pcm || !caps) return -EINVAL;
     uint64_t flags;
-    kernel_spin_lock_irqsave(&pcm->lock, &flags);
+    raw_spin_lock_irqsave(&pcm->lock, flags);
     if (!pcm->live) {
         audio_pcm_publish_locked(pcm);
-        kernel_spin_unlock_irqrestore(&pcm->lock, flags);
+        raw_spin_unlock_irqrestore(&pcm->lock, flags);
         return -ENODEV;
     }
     *caps = pcm->caps;
     audio_pcm_publish_locked(pcm);
-    kernel_spin_unlock_irqrestore(&pcm->lock, flags);
+    raw_spin_unlock_irqrestore(&pcm->lock, flags);
     return 0;
 }
 
@@ -252,31 +247,28 @@ int audio_pcm_prepare(struct audio_pcm *pcm)
     ret = audio_stream_period_poll(pcm->stream, &old_frames, &old_error);
     if (ret < 0) return ret;
     uint64_t flags;
-    kernel_spin_lock_irqsave(&pcm->lock, &flags);
+    raw_spin_lock_irqsave(&pcm->lock, flags);
     if (!audio_pcm_connected_locked(pcm)) {
-        kernel_spin_unlock_irqrestore(&pcm->lock, flags);
+        raw_spin_unlock_irqrestore(&pcm->lock, flags);
         return -ENODEV;
     }
     audio_pcm_reset_locked(pcm);
     pcm->runtime.state = AUDIO_PCM_SETUP;
     audio_pcm_publish_locked(pcm);
-    kernel_spin_unlock_irqrestore(&pcm->lock, flags);
-    if (pcm->explicit_format)
-        ret = audio_stream_prepare_format(pcm->stream, &pcm->selected, &pcm->dma);
-    else
-        ret = audio_stream_prepare(pcm->stream, &pcm->params, &pcm->dma);
-    kernel_spin_lock_irqsave(&pcm->lock, &flags);
+    raw_spin_unlock_irqrestore(&pcm->lock, flags);
+    ret = audio_stream_prepare(pcm->stream);
+    raw_spin_lock_irqsave(&pcm->lock, flags);
     if (!audio_pcm_connected_locked(pcm)) {
-        kernel_spin_unlock_irqrestore(&pcm->lock, flags);
+        raw_spin_unlock_irqrestore(&pcm->lock, flags);
         return -ENODEV;
     }
     if (ret) {
-        kernel_spin_unlock_irqrestore(&pcm->lock, flags);
+        raw_spin_unlock_irqrestore(&pcm->lock, flags);
         return ret;
     }
     pcm->runtime.state = AUDIO_PCM_PREPARED;
     audio_pcm_publish_locked(pcm);
-    kernel_spin_unlock_irqrestore(&pcm->lock, flags);
+    raw_spin_unlock_irqrestore(&pcm->lock, flags);
     return 0;
 }
 
@@ -287,25 +279,25 @@ int audio_pcm_prepare(struct audio_pcm *pcm)
 static int audio_pcm_start_one(struct audio_pcm *pcm)
 {
     uint64_t flags;
-    kernel_spin_lock_irqsave(&pcm->lock, &flags);
+    raw_spin_lock_irqsave(&pcm->lock, flags);
     if (!audio_pcm_connected_locked(pcm)) { audio_pcm_publish_locked(pcm);
-    kernel_spin_unlock_irqrestore(&pcm->lock, flags); return -ENODEV; }
+    raw_spin_unlock_irqrestore(&pcm->lock, flags); return -ENODEV; }
     if (pcm->runtime.state != AUDIO_PCM_PREPARED) {
         int ret = pcm->runtime.state == AUDIO_PCM_RUNNING ? -EBUSY : -EBADFD;
         audio_pcm_publish_locked(pcm);
-        kernel_spin_unlock_irqrestore(&pcm->lock, flags);
+        raw_spin_unlock_irqrestore(&pcm->lock, flags);
         return ret;
     }
     audio_pcm_publish_locked(pcm);
-    kernel_spin_unlock_irqrestore(&pcm->lock, flags);
+    raw_spin_unlock_irqrestore(&pcm->lock, flags);
     int ret = audio_stream_trigger(pcm->stream, AUDIO_START);
-    kernel_spin_lock_irqsave(&pcm->lock, &flags);
+    raw_spin_lock_irqsave(&pcm->lock, flags);
     if (!audio_pcm_connected_locked(pcm)) {
-        kernel_spin_unlock_irqrestore(&pcm->lock, flags);
+        raw_spin_unlock_irqrestore(&pcm->lock, flags);
         return -ENODEV;
     }
     if (ret) {
-        kernel_spin_unlock_irqrestore(&pcm->lock, flags);
+        raw_spin_unlock_irqrestore(&pcm->lock, flags);
         return ret;
     }
     pcm->runtime.state = AUDIO_PCM_RUNNING;
@@ -317,7 +309,7 @@ static int audio_pcm_start_one(struct audio_pcm *pcm)
     if (!time_clock_get(clock, &now)) pcm->trigger_tstamp = now;
     pcm->wake_seq++;
     audio_pcm_publish_locked(pcm);
-    kernel_spin_unlock_irqrestore(&pcm->lock, flags);
+    raw_spin_unlock_irqrestore(&pcm->lock, flags);
     return 0;
 }
 
@@ -335,7 +327,7 @@ int audio_pcm_start(struct audio_pcm *pcm)
     if (ret) {
         int stop = audio_stream_trigger(pcm->stream, AUDIO_STOP);
         uint64_t flags;
-        kernel_spin_lock_irqsave(&pcm->lock, &flags);
+        raw_spin_lock_irqsave(&pcm->lock, flags);
         if (!audio_pcm_connected_locked(pcm)) ret = -ENODEV;
         else if (stop) {
             pcm->runtime.state = AUDIO_PCM_XRUN;
@@ -343,7 +335,7 @@ int audio_pcm_start(struct audio_pcm *pcm)
             ret = stop;
         } else pcm->runtime.state = AUDIO_PCM_PREPARED;
         audio_pcm_publish_locked(pcm);
-        kernel_spin_unlock_irqrestore(&pcm->lock, flags);
+        raw_spin_unlock_irqrestore(&pcm->lock, flags);
     }
     return ret;
 }
@@ -363,19 +355,19 @@ int audio_pcm_drop(struct audio_pcm *pcm)
         ret = audio_stream_trigger(pcm->stream, AUDIO_STOP);
     }
     uint64_t flags;
-    kernel_spin_lock_irqsave(&pcm->lock, &flags);
+    raw_spin_lock_irqsave(&pcm->lock, flags);
     if (!audio_pcm_connected_locked(pcm)) {
-        kernel_spin_unlock_irqrestore(&pcm->lock, flags);
+        raw_spin_unlock_irqrestore(&pcm->lock, flags);
         return -ENODEV;
     }
     if (ret) {
-        kernel_spin_unlock_irqrestore(&pcm->lock, flags);
+        raw_spin_unlock_irqrestore(&pcm->lock, flags);
         return ret;
     }
     audio_pcm_reset_locked(pcm);
     pcm->runtime.state = AUDIO_PCM_SETUP;
     audio_pcm_publish_locked(pcm);
-    kernel_spin_unlock_irqrestore(&pcm->lock, flags);
+    raw_spin_unlock_irqrestore(&pcm->lock, flags);
     return 0;
 }
 
@@ -384,16 +376,16 @@ int audio_pcm_reset(struct audio_pcm *pcm)
 {
     if (!pcm) return -EINVAL;
     uint64_t flags;
-    kernel_spin_lock_irqsave(&pcm->lock, &flags);
+    raw_spin_lock_irqsave(&pcm->lock, flags);
     if (!pcm->live) {
         audio_pcm_publish_locked(pcm);
-        kernel_spin_unlock_irqrestore(&pcm->lock, flags);
+        raw_spin_unlock_irqrestore(&pcm->lock, flags);
         return -ENODEV;
     }
     if (pcm->runtime.state != AUDIO_PCM_RUNNING && pcm->runtime.state != AUDIO_PCM_PREPARED &&
         pcm->runtime.state != AUDIO_PCM_PAUSED) {
         audio_pcm_publish_locked(pcm);
-        kernel_spin_unlock_irqrestore(&pcm->lock, flags);
+        raw_spin_unlock_irqrestore(&pcm->lock, flags);
         return -EBADFD;
     }
     pcm->control.appl_ptr = pcm->status.hw_ptr;
@@ -401,7 +393,7 @@ int audio_pcm_reset(struct audio_pcm *pcm)
     ++pcm->wake_seq;
     audio_pcm_publish_control_locked(pcm);
     audio_pcm_publish_locked(pcm);
-    kernel_spin_unlock_irqrestore(&pcm->lock, flags);
+    raw_spin_unlock_irqrestore(&pcm->lock, flags);
     return 0;
 }
 
@@ -414,21 +406,21 @@ int audio_pcm_xrun(struct audio_pcm *pcm)
 {
     if (!pcm) return -EINVAL;
     uint64_t flags;
-    kernel_spin_lock_irqsave(&pcm->lock, &flags);
+    raw_spin_lock_irqsave(&pcm->lock, flags);
     if (!audio_pcm_connected_locked(pcm)) {
         audio_pcm_publish_locked(pcm);
-        kernel_spin_unlock_irqrestore(&pcm->lock, flags);
+        raw_spin_unlock_irqrestore(&pcm->lock, flags);
         return -ENODEV;
     }
     pcm->runtime.state = AUDIO_PCM_XRUN;
     pcm->error = -EPIPE;
     pcm->wake_seq++;
     audio_pcm_publish_locked(pcm);
-    kernel_spin_unlock_irqrestore(&pcm->lock, flags);
+    raw_spin_unlock_irqrestore(&pcm->lock, flags);
     int ret = audio_stream_trigger(pcm->stream, AUDIO_STOP);
-    kernel_spin_lock_irqsave(&pcm->lock, &flags);
+    raw_spin_lock_irqsave(&pcm->lock, flags);
     if (!audio_pcm_connected_locked(pcm)) ret = -ENODEV;
-    kernel_spin_unlock_irqrestore(&pcm->lock, flags);
+    raw_spin_unlock_irqrestore(&pcm->lock, flags);
     return ret;
 }
 
@@ -452,16 +444,16 @@ int audio_pcm_sync(struct audio_pcm *pcm, uint32_t flags,
         if (event < 0) return event;
     }
     uint64_t lock_flags;
-    kernel_spin_lock_irqsave(&pcm->lock, &lock_flags);
+    raw_spin_lock_irqsave(&pcm->lock, lock_flags);
     if (!pcm->live) {
         audio_pcm_publish_locked(pcm);
-        kernel_spin_unlock_irqrestore(&pcm->lock, lock_flags);
+        raw_spin_unlock_irqrestore(&pcm->lock, lock_flags);
         return -ENODEV;
     }
     if (!(flags & 2u)) {
         if (appl_ptr >= pcm->runtime.boundary) {
             audio_pcm_publish_locked(pcm);
-            kernel_spin_unlock_irqrestore(&pcm->lock, lock_flags);
+            raw_spin_unlock_irqrestore(&pcm->lock, lock_flags);
             return -EINVAL;
         }
         pcm->control.appl_ptr = appl_ptr;
@@ -480,8 +472,8 @@ int audio_pcm_sync(struct audio_pcm *pcm, uint32_t flags,
         .appl_ptr = pcm->control.appl_ptr,
         .error = pcm->error,
         .tstamp = {
-            .tv_sec = ((struct __snd_pcm_mmap_status *)(void *)pcm->status_page)->tstamp.tv_sec,
-            .tv_nsec = ((struct __snd_pcm_mmap_status *)(void *)pcm->status_page)->tstamp.tv_nsec,
+            .tv_sec = ((struct snd_pcm_mmap_status *)(void *)pcm->status_page)->tstamp.tv_sec,
+            .tv_nsec = ((struct snd_pcm_mmap_status *)(void *)pcm->status_page)->tstamp.tv_nsec,
         },
         .trigger_tstamp = {
             .tv_sec = pcm->trigger_tstamp.tv_sec,
@@ -490,7 +482,7 @@ int audio_pcm_sync(struct audio_pcm *pcm, uint32_t flags,
     };
     pcm->wake_seq++;
     audio_pcm_publish_locked(pcm);
-    kernel_spin_unlock_irqrestore(&pcm->lock, lock_flags);
+    raw_spin_unlock_irqrestore(&pcm->lock, lock_flags);
     return 0;
 }
 
@@ -508,14 +500,14 @@ int audio_pcm_pause(struct audio_pcm *pcm, bool pause)
     if (state != (pause ? AUDIO_PCM_RUNNING : AUDIO_PCM_PAUSED)) return -EBADFD;
     ret = audio_stream_trigger(pcm->stream, pause ? AUDIO_PAUSE : AUDIO_UNPAUSE);
     uint64_t flags;
-    kernel_spin_lock_irqsave(&pcm->lock, &flags);
+    raw_spin_lock_irqsave(&pcm->lock, flags);
     if (!audio_pcm_connected_locked(pcm)) ret = -ENODEV;
     else if (!ret) {
         pcm->runtime.state = pause ? AUDIO_PCM_PAUSED : AUDIO_PCM_RUNNING;
         pcm->wake_seq++;
         audio_pcm_publish_locked(pcm);
     }
-    kernel_spin_unlock_irqrestore(&pcm->lock, flags);
+    raw_spin_unlock_irqrestore(&pcm->lock, flags);
     return ret;
 }
 
@@ -560,18 +552,18 @@ int audio_pcm_drain(struct audio_pcm *pcm)
     int event = audio_pcm_event(pcm);
     if (event < 0) return event;
     uint64_t flags;
-    kernel_spin_lock_irqsave(&pcm->lock, &flags);
+    raw_spin_lock_irqsave(&pcm->lock, flags);
     if (!audio_pcm_connected_locked(pcm)) { audio_pcm_publish_locked(pcm);
-    kernel_spin_unlock_irqrestore(&pcm->lock, flags); return -ENODEV; }
+    raw_spin_unlock_irqrestore(&pcm->lock, flags); return -ENODEV; }
     if (pcm->runtime.state == AUDIO_PCM_PREPARED && pcm->control.appl_ptr == pcm->status.hw_ptr) {
         pcm->runtime.state = AUDIO_PCM_SETUP;
         audio_pcm_publish_locked(pcm);
-        kernel_spin_unlock_irqrestore(&pcm->lock, flags);
+        raw_spin_unlock_irqrestore(&pcm->lock, flags);
         return 0;
     }
     if (pcm->runtime.state != AUDIO_PCM_RUNNING && pcm->runtime.state != AUDIO_PCM_DRAINING) {
         audio_pcm_publish_locked(pcm);
-        kernel_spin_unlock_irqrestore(&pcm->lock, flags);
+        raw_spin_unlock_irqrestore(&pcm->lock, flags);
         return -EBADFD;
     }
     uint64_t queued = (pcm->control.appl_ptr + pcm->runtime.boundary - pcm->status.hw_ptr) % pcm->runtime.boundary;
@@ -582,7 +574,7 @@ int audio_pcm_drain(struct audio_pcm *pcm)
         pcm->runtime.state = AUDIO_PCM_XRUN;
         pcm->error = -EPIPE;
         audio_pcm_publish_locked(pcm);
-        kernel_spin_unlock_irqrestore(&pcm->lock, flags);
+        raw_spin_unlock_irqrestore(&pcm->lock, flags);
         (void)audio_stream_trigger(pcm->stream, AUDIO_STOP);
         return -EPIPE;
     }
@@ -590,21 +582,21 @@ int audio_pcm_drain(struct audio_pcm *pcm)
         audio_pcm_drain_tail_locked(pcm);
         pcm->runtime.state = AUDIO_PCM_DRAINING;
         audio_pcm_publish_locked(pcm);
-        kernel_spin_unlock_irqrestore(&pcm->lock, flags);
+        raw_spin_unlock_irqrestore(&pcm->lock, flags);
         return -EAGAIN;
     }
     pcm->runtime.state = AUDIO_PCM_DRAINING;
     audio_pcm_publish_locked(pcm);
-    kernel_spin_unlock_irqrestore(&pcm->lock, flags);
+    raw_spin_unlock_irqrestore(&pcm->lock, flags);
     int ret = audio_stream_trigger(pcm->stream, AUDIO_STOP);
-    kernel_spin_lock_irqsave(&pcm->lock, &flags);
+    raw_spin_lock_irqsave(&pcm->lock, flags);
     if (!audio_pcm_connected_locked(pcm)) ret = -ENODEV;
     else if (!ret) {
         pcm->runtime.state = AUDIO_PCM_SETUP;
         pcm->wake_seq++;
         audio_pcm_publish_locked(pcm);
     }
-    kernel_spin_unlock_irqrestore(&pcm->lock, flags);
+    raw_spin_unlock_irqrestore(&pcm->lock, flags);
     return ret;
 }
 
@@ -615,12 +607,12 @@ int audio_pcm_link(struct audio_pcm *master, struct audio_pcm *slave)
     struct audio_pcm *first = master < slave ? master : slave;
     struct audio_pcm *second = master < slave ? slave : master;
     uint64_t first_flags, second_flags;
-    kernel_spin_lock_irqsave(&first->lock, &first_flags);
-    kernel_spin_lock_irqsave(&second->lock, &second_flags);
+    raw_spin_lock_irqsave(&first->lock, first_flags);
+    raw_spin_lock_irqsave(&second->lock, second_flags);
     int ret = (master->link || slave->link) ? -EBUSY : 0;
     if (!ret) { master->link = slave; slave->link = master; }
-    kernel_spin_unlock_irqrestore(&second->lock, second_flags);
-    kernel_spin_unlock_irqrestore(&first->lock, first_flags);
+    raw_spin_unlock_irqrestore(&second->lock, second_flags);
+    raw_spin_unlock_irqrestore(&first->lock, first_flags);
     return ret;
 }
 
@@ -632,12 +624,12 @@ int audio_pcm_unlink(struct audio_pcm *pcm)
     struct audio_pcm *first = pcm < other ? pcm : other;
     struct audio_pcm *second = pcm < other ? other : pcm;
     uint64_t first_flags, second_flags;
-    kernel_spin_lock_irqsave(&first->lock, &first_flags);
-    kernel_spin_lock_irqsave(&second->lock, &second_flags);
+    raw_spin_lock_irqsave(&first->lock, first_flags);
+    raw_spin_lock_irqsave(&second->lock, second_flags);
     pcm->link = NULL;
     if (other->link == pcm) other->link = NULL;
-    kernel_spin_unlock_irqrestore(&second->lock, second_flags);
-    kernel_spin_unlock_irqrestore(&first->lock, first_flags);
+    raw_spin_unlock_irqrestore(&second->lock, second_flags);
+    raw_spin_unlock_irqrestore(&first->lock, first_flags);
     return 0;
 }
 
@@ -659,7 +651,7 @@ void audio_pcm_release(struct audio_pcm *pcm)
     int ret=audio_stream_close(pcm->stream);
     bool retire = false;
     uint64_t flags;
-    kernel_spin_lock_irqsave(&pcm->lock, &flags);
+    raw_spin_lock_irqsave(&pcm->lock, flags);
     if(ret){
         if(!pcm->close_pending)__atomic_add_fetch(&pending_releases,1,__ATOMIC_RELEASE);
         pcm->close_pending=1;
@@ -675,8 +667,9 @@ void audio_pcm_release(struct audio_pcm *pcm)
     pcm->live = pcm->mapping_refs || pcm->close_pending ? 1 : 0;
     retire = !pcm->live;
     audio_pcm_publish_locked(pcm);
-    kernel_spin_unlock_irqrestore(&pcm->lock, flags);
+    raw_spin_unlock_irqrestore(&pcm->lock, flags);
     if (retire) audio_pcm_free_buffer(pcm);
+    else if (ret) snd_pcm_schedule_release();
 }
 
 /** @brief Inspect whether final OFD releases retained an unsafe hardware lease.
@@ -698,15 +691,15 @@ uint32_t audio_pcm_retry_releases(uint32_t budget)
     uint32_t work=0;uint64_t flags;
     for(uint32_t i=0;i<AUDIO_PCM_MAX && work<budget;++i){
         struct audio_pcm *pcm=&pcm_slots[i];
-        kernel_spin_lock_irqsave(&pcm->lock,&flags);
+        raw_spin_lock_irqsave(&pcm->lock, flags);
         bool run=pcm->live && !pcm->file_refs && pcm->close_pending==1;
         if(run)pcm->close_pending=2;
-        kernel_spin_unlock_irqrestore(&pcm->lock,flags);
+        raw_spin_unlock_irqrestore(&pcm->lock,flags);
         if(!run)continue;
         int ret=audio_stream_close(pcm->stream);++work;
-        kernel_spin_lock_irqsave(&pcm->lock,&flags);
+        raw_spin_lock_irqsave(&pcm->lock, flags);
         pcm->close_pending=ret ? 1 : 3;
-        kernel_spin_unlock_irqrestore(&pcm->lock,flags);
+        raw_spin_unlock_irqrestore(&pcm->lock,flags);
     }
     return work;
 }
@@ -722,7 +715,7 @@ void audio_pcm_finish_releases(void)
     for(uint32_t i=0;i<AUDIO_PCM_MAX;++i){
         struct audio_pcm *pcm=&pcm_slots[i];
         bool retire = false;
-        kernel_spin_lock_irqsave(&pcm->lock,&flags);
+        raw_spin_lock_irqsave(&pcm->lock, flags);
         if(pcm->close_pending==3){
             pcm->close_pending=0;
             __atomic_sub_fetch(&pending_releases,1,__ATOMIC_RELEASE);
@@ -730,7 +723,7 @@ void audio_pcm_finish_releases(void)
             audio_pcm_publish_locked(pcm);
             retire = !pcm->live;
         }
-        kernel_spin_unlock_irqrestore(&pcm->lock,flags);
+        raw_spin_unlock_irqrestore(&pcm->lock,flags);
         if (retire) audio_pcm_free_buffer(pcm);
     }
 }

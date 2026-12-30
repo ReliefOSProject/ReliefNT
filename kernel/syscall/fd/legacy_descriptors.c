@@ -34,27 +34,24 @@ int64_t syscall_legacy_descriptors(uint64_t number, uint64_t a0, uint64_t a1, ui
     }
 
     if (number == LINUX_SYS_CLOSE) {
-        struct task *task = sched_current_task();
+        struct task_struct *task = sched_current_task();
         /* Linux close takes unsigned int, including on native x86-64. */
         uint32_t fd = (uint32_t)a0;
         if (!task) return -RELIEFOS_EBADF;
 #ifdef CONFIG_FUSE_FS
         if (!task->fuse_closing) {
-            struct task_file *entry=task_descriptor_for_fd(task,(int)fd);
-            struct task_file *file=task_file_description(entry);
+            struct task_file *file = task_file_for_fd(task, (int)fd);
             if (file && file->provider_file && file->node.type==RELIEFOS_FS_TYPE_FILE &&
                 (file->node.flags&STORAGE_NODE_FLAG_FUSE)) {
                 task->fuse_closing=task_file_get(file);
                 if (!task->fuse_closing) return -LINUX_ENOMEM;
                 task->fuse_closing_fd=fd;
-                syscall_record_locks_close(task,entry);
-                (void)clear_task_file_result(entry);
-                if (fd<SCHED_TASK_STDIO_MAX) sched_task_fds(task)->closed_stdio_mask|=1u<<fd;
+                (void)close_fd(fd);
             }
         }
         if (task->fuse_closing) {
             struct task_file *file=task->fuse_closing;
-            int rc=fuse_file_flush(file,sched_task_fds(task)->lock_owner);
+            int rc=fuse_file_flush(file,task->files->lock_owner);
             if (rc!=-LINUX_EAGAIN || !task->fuse_waiting) {
                 task->fuse_closing=NULL;
                 task_file_put(file);
@@ -62,97 +59,36 @@ int64_t syscall_legacy_descriptors(uint64_t number, uint64_t a0, uint64_t a1, ui
             return rc;
         }
 #endif
-        if (fd < SCHED_TASK_STDIO_MAX) {
-            int result = 0;
-            struct task_file *stdio_file = task_descriptor_for_fd(task, (int)fd);
-            struct task_pty_fd *pty_fd = task_pty_fd_for_fd(task, (int)fd);
-            if (stdio_file) {
-                syscall_record_locks_close(task, stdio_file);
-                result = clear_task_file_result(stdio_file);
-            } else if (pty_fd) {
-                task_pty_release_entry(pty_fd);
-            } else if (sched_task_fds(task)->closed_stdio_mask & (1u << fd)) {
-                return -RELIEFOS_EBADF;
-            }
-            /* The inherited PTY/console streams have no task_file entry.
-             * Closing one must still release its descriptor number so that
-             * open("/dev/null") after close(0) returns zero. */
-            sched_task_fds(task)->closed_stdio_mask |= 1u << fd;
-            return result;
-        }
-        struct task_file *descriptor = task_descriptor_for_fd(task, (int)fd);
-        if (descriptor) {
-            syscall_record_locks_close(task, descriptor);
-            return clear_task_file_result(descriptor);
-        }
-        {
-            struct task_pty_fd *pty_fd = task_pty_fd_for_fd(task, (int)fd);
-            if (pty_fd) {
-                task_pty_release_entry(pty_fd);
-                return 0;
-            }
-        }
-        return -RELIEFOS_EBADF;
+        return close_fd(fd);
     }
 
     if (number == LINUX_SYS_DUP3) {
-        struct task *task = sched_current_task();
-        struct task_file *file;
+        struct task_struct *task = sched_current_task();
         int result;
         a2 = (uint32_t)a2;
         if ((int)a0 == (int)a1) return -RELIEFOS_EINVAL;
         if (a2 & ~(uint64_t)RELIEFOS_O_CLOEXEC) return -RELIEFOS_EINVAL;
-        if (task_file_for_fd(task, (int)a0)) {
-            result = task_dup2_fd(task, (int)a0, (int)a1);
-            if (result < 0) return result;
-            file = task_descriptor_for_fd(task, result);
-            if (file) file->fd_flags = (a2 & RELIEFOS_O_CLOEXEC) ? RELIEFOS_FD_CLOEXEC : 0;
-            return result;
-        }
-        result = task_pty_dup2_fd(task, (int)a0, (int)a1);
+        result = task_dup2_fd(task, (int)a0, (int)a1);
         if (result < 0) return result;
-        struct task_pty_fd *pty_fd = task_pty_fd_for_fd(task, result);
-        if (pty_fd) pty_fd->flags = (a2 & RELIEFOS_O_CLOEXEC) ? RELIEFOS_FD_CLOEXEC : 0;
+        if (a2 & RELIEFOS_O_CLOEXEC) set_close_on_exec(result, 1);
         return result;
     }
 
     if (number == LINUX_SYS_DUP || number == LINUX_SYS_DUP2 || number == LINUX_SYS_FCNTL) {
-        struct task *task = sched_current_task();
+        struct task_struct *task = sched_current_task();
         /* fcntl's command is unsigned int; its argument remains unsigned long. */
         if (number == LINUX_SYS_FCNTL) a1 = (uint32_t)a1;
         if (number == LINUX_SYS_FCNTL &&
             ((a1 >= LINUX_F_GETLK && a1 <= LINUX_F_SETLKW) ||
              (a1 >= LINUX_F_OFD_GETLK && a1 <= LINUX_F_OFD_SETLKW)))
             return syscall_record_lock((int32_t)a0, (uint32_t)a1, a2);
-        if (number == LINUX_SYS_DUP) {
-            struct task_file *source = task_file_for_fd(task, (int)a0);
-            if (source) {
-                if (!sched_task_limits(task)->nofile.rlim_cur) return -RELIEFOS_EMFILE;
-                return task_duplicate_file_fd(task, (int)a0, 0, 0);
-            }
-            if (task && !sched_task_limits(task)->nofile.rlim_cur &&
-                (task_pty_fd_for_fd(task, (int)a0) || task_pty_stream_for_fd(task, (int)a0) >= 0))
-                return -RELIEFOS_EMFILE;
-            return task_pty_duplicate_fd(task, (int)a0, 0, 0);
-        }
-        if (number == LINUX_SYS_DUP2) {
-            if (task_file_for_fd(task, (int)a0)) {
-                return task_dup2_fd(task, (int)a0, (int)a1);
-            }
-            return task_pty_dup2_fd(task, (int)a0, (int)a1);
-        }
-        if (a1 == RELIEFOS_F_DUPFD || a1 == RELIEFOS_F_DUPFD_CLOEXEC) {
-            if (task_file_for_fd(task, (int)a0)) {
-                return task_duplicate_file_fd(task, (int)a0, (int)a2,
-                                              a1 == RELIEFOS_F_DUPFD_CLOEXEC ?
-                                                  RELIEFOS_FD_CLOEXEC : 0);
-            }
-            return task_pty_duplicate_fd(task, (int)a0, (int)a2,
-                                         a1 == RELIEFOS_F_DUPFD_CLOEXEC ? RELIEFOS_FD_CLOEXEC : 0);
-        }
+        if (number == LINUX_SYS_DUP) return task_duplicate_file_fd(task, (int)a0, 0, 0);
+        if (number == LINUX_SYS_DUP2) return task_dup2_fd(task, (int)a0, (int)a1);
+        if (a1 == RELIEFOS_F_DUPFD || a1 == RELIEFOS_F_DUPFD_CLOEXEC)
+            return task_duplicate_file_fd(task, (int)a0, (int)a2,
+                a1 == RELIEFOS_F_DUPFD_CLOEXEC ? RELIEFOS_FD_CLOEXEC : 0);
         {
             struct task_file *file_fd = task_file_for_fd(task, (int)a0);
-            struct task_pty_fd *pty_fd = task_pty_fd_for_fd(task, (int)a0);
             /* Descriptor flags live in the descriptor table entry, never in
              * the shared open file description, and use the same storage as
              * ioctl(FIOCLEX/FIONCLEX) so the two interfaces cannot disagree.
@@ -169,36 +105,13 @@ int64_t syscall_legacy_descriptors(uint64_t number, uint64_t a0, uint64_t a1, ui
                     return task_file_status_flags(file_fd);
                 return -RELIEFOS_EBADF;
             }
-            if (!file_fd && !pty_fd && task_pty_stream_for_fd(task, (int)a0) < 0) {
-                return -RELIEFOS_EBADF;
-            }
-            if (a1 == RELIEFOS_F_GETFL) {
-                if (file_fd)
-                    return task_file_status_flags(file_fd);
-                if (pty_fd) {
-                    return (int64_t)task_pty_status(pty_fd);
-                }
-                /* Implicit controlling-TTY stdio descriptors are readable
-                 * (fd 0) or writable (fd 1/2). */
-                return a0 == 0 ? (int64_t)RELIEFOS_O_RDONLY
-                               : (int64_t)RELIEFOS_O_WRONLY;
-            }
+            if (!file_fd) return -RELIEFOS_EBADF;
+            if (a1 == RELIEFOS_F_GETFL) return task_file_status_flags(file_fd);
             if (a1 == RELIEFOS_F_SETFL) {
-                if (file_fd) {
-                    /* Preserve descriptor-kind/device bits (PIPE, SOCKET_*,
-                     * DEV_*) while updating only the open-status flags. */
-                    file_fd->flags = (file_fd->flags &
-                                      ~(RELIEFOS_O_APPEND | RELIEFOS_O_NONBLOCK)) |
-                                     (file_fd->flags & RELIEFOS_O_ACCMODE) |
-                                     ((uint32_t)a2 & (RELIEFOS_O_APPEND |
-                                                      RELIEFOS_O_NONBLOCK));
-                    file_fd->filp.f_flags = task_file_status_flags(file_fd);
-                } else {
-                    int ret = task_pty_ensure_fd(task, (int)a0, &pty_fd);
-                    if (ret < 0) return ret;
-                    pty_fd->description->status_flags = (task_pty_status(pty_fd) & RELIEFOS_O_ACCMODE) |
-                        ((uint32_t)a2 & (RELIEFOS_O_APPEND | RELIEFOS_O_NONBLOCK));
-                }
+                unsigned int mutable = RELIEFOS_O_APPEND | RELIEFOS_O_NONBLOCK;
+                if (file_fd->flags & TASK_FILE_FLAG_PIPE) mutable |= LINUX_O_DIRECT;
+                file_fd->flags = (file_fd->flags & ~mutable) | ((uint32_t)a2 & mutable);
+                file_fd->filp.f_flags = task_file_status_flags(file_fd);
                 return 0;
             }
             if (a1 == LINUX_F_GETPIPE_SZ || a1 == LINUX_F_SETPIPE_SZ)
@@ -220,7 +133,7 @@ int64_t syscall_legacy_descriptors(uint64_t number, uint64_t a0, uint64_t a1, ui
     }
 
     if (number == LINUX_SYS_CLOSE_RANGE) {
-        struct task *task = sched_current_task();
+        struct task_struct *task = sched_current_task();
         uint32_t first = (uint32_t)a0;
         uint32_t last = (uint32_t)a1;
         uint32_t flags = (uint32_t)a2;
@@ -235,49 +148,18 @@ int64_t syscall_legacy_descriptors(uint64_t number, uint64_t a0, uint64_t a1, ui
             int unshare_ret = syscall_unshare_task_files(task);
             if (unshare_ret < 0) return unshare_ret;
         }
-        /* Linux accepts UINT_MAX as the open-ended upper bound. Iterate only
-         * materialized descriptor slots; PTY aliases live in a separate small
-         * table and are handled independently below. */
-        uint32_t stdio_last = last < 2u ? last : 2u;
-        for (uint32_t fd = first; fd <= stdio_last; ++fd) {
-            if (flags & 4u) {
-                sched_task_fds(task)->cloexec_stdio_mask |= 1u << fd;
-            } else {
-                int64_t rc=syscall_dispatch_regs_legacy(LINUX_SYS_CLOSE,fd,0,0,0,0,0);
+        if (!task->files) return 0;
+        unsigned int max = files_fdtable(task->files)->max_fds;
+        for (unsigned int fd = first; fd < max && fd <= last; ++fd) {
+            if (flags & 4u) set_close_on_exec(fd, 1);
+            else {
+                int64_t rc = syscall_dispatch_regs_legacy(LINUX_SYS_CLOSE, fd, 0, 0, 0, 0, 0);
 #ifdef CONFIG_FUSE_FS
-                if (rc==-LINUX_EAGAIN && task->fuse_closing) return rc;
+                if (rc == -LINUX_EAGAIN && task->fuse_closing) return rc;
 #else
                 (void)rc;
 #endif
             }
-        }
-        uint32_t file_first = first < 3u ? 3u : first;
-        uint32_t file_capacity = sched_task_file_capacity(task);
-        uint64_t file_end = (uint64_t)file_capacity + 2u;
-        uint32_t file_last = last < file_end ? last :
-                             file_end > UINT32_MAX ? UINT32_MAX : (uint32_t)file_end;
-        if (file_first <= file_last) {
-            for (uint64_t fd = file_first; fd <= file_last; ++fd) {
-                if (flags & 4u) {
-                    struct task_file *descriptor = task_descriptor_for_fd(task, (int)fd);
-                    if (descriptor) descriptor->fd_flags |= RELIEFOS_FD_CLOEXEC;
-                } else {
-                    int64_t rc=syscall_dispatch_regs_legacy(LINUX_SYS_CLOSE,fd,0,0,0,0,0);
-#ifdef CONFIG_FUSE_FS
-                    if (rc==-LINUX_EAGAIN && task->fuse_closing) return rc;
-#else
-                    (void)rc;
-#endif
-                }
-            }
-        }
-        for (uint32_t i = 0; i < sched_task_pty_capacity(task); ++i) {
-            struct task_pty_fd *pty_fd = sched_task_pty_at(task, i);
-            if (!pty_fd->used || pty_fd->fd < 0 || (uint32_t)pty_fd->fd < first ||
-                (uint32_t)pty_fd->fd > last) continue;
-            if (flags & 4u) pty_fd->flags |= RELIEFOS_FD_CLOEXEC;
-            else (void)syscall_dispatch_regs_legacy(LINUX_SYS_CLOSE,
-                                                     (uint32_t)pty_fd->fd, 0, 0, 0, 0, 0);
         }
         return 0;
     }
