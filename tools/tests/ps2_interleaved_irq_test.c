@@ -1,152 +1,113 @@
-/* Regression for keyboard bytes stolen by the IRQ12 mouse output-buffer drain.
- * The real mouse driver and IRQ dispatcher share mocked 8042 I/O so this
- * verifies byte ownership and then follows the keyboard byte through IRQ1. */
+/* SPDX-License-Identifier: Apache-2.0 */
 #include <assert.h>
 #include <stdio.h>
+#include <linux/array_size.h>
+#include <linux/io.h>
 
-#include "../../arch/x86_64/port.h"
-#include "../../drivers/input/mouse/mouse_main.c"
-#include "../../arch/x86_64/interrupt/irq.c"
+static unsigned char controller_inb(unsigned short port);
+static void controller_outb(unsigned char value, unsigned short port);
 
-void ioapic_platform_mask(bool masked) { (void)masked; }
+#undef inb
+#undef outb
+#define inb controller_inb
+#define outb controller_outb
+#include "../../drivers/input/serio/i8042.c"
+#undef outb
+#undef inb
 
 struct controller_byte {
-    uint8_t status;
-    uint8_t data;
+    u8 status, data;
 };
 
-static struct controller_byte controller_bytes[16];
-static unsigned controller_count;
-static unsigned controller_head;
-static unsigned mouse_events;
-static unsigned key_events;
-static uint8_t key_codes[8];
-static uint8_t key_pressed[8];
-static unsigned eois;
+struct received_byte {
+    struct serio *port;
+    u8 data;
+    unsigned int flags;
+};
 
-static void queue_controller_byte(uint8_t status, uint8_t data)
+static struct serio keyboard, mouse;
+static const struct controller_byte interleaved[] = {
+    {I8042_STR_OBF, 0x38},
+    {I8042_STR_OBF | I8042_STR_AUXDATA, 0x08},
+    {I8042_STR_OBF | I8042_STR_AUXDATA, 0x00},
+    {I8042_STR_OBF | I8042_STR_AUXDATA, 0x00},
+    {I8042_STR_OBF, 0xb8},
+    {I8042_STR_OBF | I8042_STR_PARITY, 0x1e},
+    {I8042_STR_OBF | I8042_STR_AUXDATA | I8042_STR_TIMEOUT, 0x08},
+};
+static const struct received_byte expected[] = {
+    {&keyboard, 0x38, 0},
+    {&mouse, 0x08, 0},
+    {&mouse, 0x00, 0},
+    {&mouse, 0x00, 0},
+    {&keyboard, 0xb8, 0},
+    {&keyboard, 0x1e, SERIO_PARITY},
+    {&mouse, 0x08, SERIO_TIMEOUT},
+};
+static size_t consumed, delivered, commands;
+static u8 idle_status;
+
+static unsigned char controller_inb(unsigned short port)
 {
-    assert(controller_count < sizeof(controller_bytes) / sizeof(controller_bytes[0]));
-    controller_bytes[controller_count++] = (struct controller_byte){status, data};
+    if (port == I8042_STATUS_REG)
+        return consumed < ARRAY_SIZE(interleaved) ? interleaved[consumed].status : idle_status;
+    assert(port == I8042_DATA_REG && consumed < ARRAY_SIZE(interleaved));
+    return interleaved[consumed++].data;
 }
 
-static uint8_t mock_inb(uint16_t port)
+static void controller_outb(unsigned char value, unsigned short port)
 {
-    if (port == PS2_STATUS)
-        return controller_head < controller_count ? controller_bytes[controller_head].status : 0;
-    assert(port == PS2_DATA && controller_head < controller_count);
-    return controller_bytes[controller_head++].data;
+    static const struct {
+        unsigned short port;
+        unsigned char data;
+    } writes[] = {
+        {I8042_COMMAND_REG, 0xd4}, {I8042_DATA_REG, 0xe8},
+        {I8042_COMMAND_REG, 0xd4}, {I8042_DATA_REG, 3},
+        {I8042_COMMAND_REG, 0xd4}, {I8042_DATA_REG, 0xf3},
+        {I8042_COMMAND_REG, 0xd4}, {I8042_DATA_REG, 200},
+        {I8042_COMMAND_REG, 0xd4}, {I8042_DATA_REG, 0xf4},
+        {I8042_DATA_REG, 0xed},
+    };
+    assert(commands < ARRAY_SIZE(writes));
+    assert(port == writes[commands].port && value == writes[commands].data);
+    ++commands;
 }
 
-static void mock_outb(uint16_t port, uint8_t value)
+irqreturn_t serio_interrupt(struct serio *port, unsigned char data, unsigned int flags)
 {
-    assert(port == 0x20 && value == 0x20);
-    ++eois;
-}
-
-static void mock_mouse_event(int32_t x, int32_t y, int32_t dx, int32_t dy,
-                             uint8_t buttons)
-{
-    (void)x;
-    (void)y;
-    (void)dx;
-    (void)dy;
-    (void)buttons;
-    ++mouse_events;
-}
-
-void input_push_vmmouse(const struct input_vmmouse_packet *packet)
-{
-    (void)packet;
-    assert(0 && "unexpected VMware packet");
-}
-
-void console_log(enum console_log_level level, const char *format, ...)
-{
-    (void)level;
-    (void)format;
-}
-
-void input_handle_scancode(uint8_t key, uint8_t pressed)
-{
-    assert(key_events < sizeof(key_codes));
-    key_codes[key_events] = key;
-    key_pressed[key_events] = pressed;
-    ++key_events;
-}
-
-void pci_irq_dispatch(uint32_t vector) { (void)vector; }
-void apic_eoi(void) {}
-void time_on_tick(void) {}
-/* No COM1 is present in this fixture. */
-void serial_tx_tick(void) {}
-void serial_tx_irq(void) { assert(0 && "unexpected COM1 interrupt"); }
-/** @brief Reject timer-only notifications during keyboard and mouse interrupts. */
-void kmsg_notify_readers(void) { assert(0 && "unexpected kernel log notification"); }
-uint64_t time_uptime_us(void) { return 0; }
-uint8_t input_caps_lock_active(void) { return 0; }
-struct task *userland_schedule_from_frame(struct trap_frame *frame)
-{ (void)frame; return NULL; }
-struct task *userland_schedule_from_timer(struct trap_frame *frame)
-{ return userland_schedule_from_frame(frame); }
-void smp_release_aps(void) {}
-void driver_manager_mouse_poll(void) { mouse_hardware_poll(); }
-uint32_t smp_current_cpu(void) { return 0; }
-void sched_on_cpu_tick(void) {}
-void smp_membarrier_poll(void) {}
-bool sched_current_cpu_needs_resched(void) { return false; }
-bool kthread_runnable(void) { return false; }
-bool kthread_preempt(struct trap_frame *frame){(void)frame;return false;}
-
-static void dispatch_keyboard_irq(void)
-{
-    struct trap_frame frame = {.vector = 0x21, .cs = 0x8};
-    assert(irq_dispatch(&frame) == NULL);
-}
-
-static void queue_mouse_packet(void)
-{
-    queue_controller_byte(0x21, 0x08);
-    queue_controller_byte(0x21, 0x00);
-    queue_controller_byte(0x21, 0x00);
+    assert(delivered < ARRAY_SIZE(expected));
+    assert(port == expected[delivered].port && data == expected[delivered].data);
+    assert(flags == expected[delivered].flags);
+    ++delivered;
+    return IRQ_HANDLED;
 }
 
 int main(void)
 {
-    static const struct reliefos_driver_kernel_api api = {
-        .inb = mock_inb,
-        .outb = mock_outb,
-        .input_push_mouse = mock_mouse_event,
-    };
-    kernel_api = &api;
+    kbd.serio = &keyboard;
+    aux.serio = &mouse;
+    keyboard.port_data = &kbd;
+    mouse.port_data = &aux;
 
-    /* Seed the driver's key state so the following Alt break is observable. */
-    queue_controller_byte(0x01, 0x38);
-    dispatch_keyboard_irq();
-    assert(key_events == 1 && key_codes[0] == 56 && key_pressed[0] == 1);
+    /* IRQ12 can drain keyboard bytes. Status, rather than the IRQ number,
+     * selects the owning serio port for each byte. */
+    assert(i8042_interrupt(I8042_AUX_IRQ, &aux) == IRQ_HANDLED);
+    assert(consumed == ARRAY_SIZE(interleaved) && delivered == ARRAY_SIZE(expected));
 
-    /* IRQ12 drains one mouse packet, encounters Alt-up and another key-down,
-     * then a second mouse packet. Keyboard bytes must remain for IRQ1. */
-    queue_mouse_packet();
-    queue_controller_byte(0x01, 0xb8);
-    queue_controller_byte(0x01, 0x1e);
-    queue_mouse_packet();
+    /* A pending IRQ can outlive its byte. A floating bus is also empty. */
+    assert(i8042_interrupt(I8042_KBD_IRQ, &kbd) == IRQ_NONE);
+    idle_status = 0xff;
+    assert(i8042_interrupt(I8042_AUX_IRQ, &aux) == IRQ_NONE);
+    idle_status = 0;
 
-    mouse_hardware_poll();
-
-    dispatch_keyboard_irq();
-    dispatch_keyboard_irq();
-    assert(key_events == 3);
-    assert(key_codes[1] == 56 && key_pressed[1] == 0);
-    assert(key_codes[2] == 30 && key_pressed[2] == 1);
-    assert(mouse_events == 1);
-    assert(controller_head == 6);
-
-    /* Once IRQ1 consumes the keyboard bytes, the queued AUX packet proceeds. */
-    mouse_hardware_poll();
-    assert(mouse_events == 2);
-    assert(controller_head == controller_count);
-    assert(eois == 3);
-    puts("PASS PS/2 interleaving: IRQ12 leaves keyboard bytes for IRQ1");
+    /* Each auxiliary command and parameter needs its own 0xd4 prefix. */
+    assert(!i8042_write(&mouse, 0xe8));
+    assert(!i8042_write(&mouse, 3));
+    assert(!i8042_write(&mouse, 0xf3));
+    assert(!i8042_write(&mouse, 200));
+    assert(!i8042_write(&mouse, 0xf4));
+    assert(!i8042_write(&keyboard, 0xed));
+    assert(commands == 11);
+    puts("i8042: interleaved IRQ routing, empty IRQs, error flags and AUX writes passed");
     return 0;
 }

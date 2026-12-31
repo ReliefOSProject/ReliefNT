@@ -13,6 +13,9 @@ static uint64_t fixture_us;
 static int rlimit_signals[8];
 static unsigned rlimit_signal_count;
 
+/* No process in this fixture creates or changes its inherited UTS identity. */
+struct uts_namespace init_uts_ns = { .ns = { .count = REFCOUNT_INIT(2) } };
+
 uint32_t smp_current_cpu(void) { return fixture_cpu; }
 uint32_t smp_cpu_count(void) { return fixture_cpu_count; }
 bool smp_cpu_online(uint32_t cpu)
@@ -23,21 +26,16 @@ int time_clock_get(int32_t clock, struct linux_timespec *value)
 { (void)clock; (void)value; abort(); }
 bool kernel_signal_default_ignored(int signal_number)
 { (void)signal_number; abort(); }
-void kernel_signal_timer_queue(struct task *task, bool process,
+void kernel_signal_timer_queue(struct task_struct *task, bool process,
                                 struct kernel_sigqueue_entry *entry, uint64_t expirations)
 { (void)task; (void)process; (void)entry; (void)expirations; abort(); }
 uint64_t paging_kernel_cr3(void) { return 0x1000; }
 void paging_load_cr3(uint64_t cr3) { assert(cr3 == 0x1000); }
-void kernel_spin_init(struct kernel_spinlock *lock) { lock->state = 0; }
-void kernel_spin_lock_irqsave(struct kernel_spinlock *lock, uint64_t *flags)
-{ assert(!lock->state); lock->state = 1; *flags = 0; }
-void kernel_spin_unlock_irqrestore(struct kernel_spinlock *lock, uint64_t flags)
-{ (void)flags; assert(lock->state); lock->state = 0; }
 void *kernel_malloc(size_t size) { return malloc(size); }
 void kernel_free(void *memory) { free(memory); }
-int kernel_signal_fatal_pending(const struct task *task)
+int kernel_signal_fatal_pending(const struct task_struct *task)
 { (void)task; return 0; }
-int kernel_signal_enqueue(struct task *task, bool process, int signal_number,
+int kernel_signal_enqueue(struct task_struct *task, bool process, int signal_number,
                           const struct linux_siginfo *info)
 {
     (void)info;
@@ -50,9 +48,9 @@ int kernel_signal_enqueue(struct task *task, bool process, int signal_number,
 void console_log(enum console_log_level level, const char *format, ...)
 { (void)level; (void)format; }
 
-static struct task *start_task(uint32_t cpu, uint32_t pid)
+static struct task_struct *start_task(uint32_t cpu, uint32_t pid)
 {
-    struct task *task = alloc_task_slot();
+    struct task_struct *task = alloc_task_slot();
     assert(task);
     task->pid = pid;
     task->kind = TASK_KIND_USER;
@@ -76,9 +74,12 @@ static struct task *start_task(uint32_t cpu, uint32_t pid)
 
 static void discard_fixture(void)
 {
-    for (uint32_t i = 0; i < task_count; ++i) free(tasks[i]);
+    for (uint32_t i = 0; i < task_count; ++i) {
+        if (tasks[i] != &init_task_storage.task) free(tasks[i]);
+    }
     free(tasks);
     tasks = NULL;
+    fair_candidates = NULL;
     task_count = task_capacity = 0;
 }
 
@@ -90,8 +91,8 @@ static void test_time_does_not_depend_on_interrupt_count(unsigned ap_every)
     fixture_us = 0;
     fixture_online_mask = 3;
     sched_init();
-    struct task *bsp = start_task(0, 41);
-    struct task *ap = start_task(1, 42);
+    struct task_struct *bsp = start_task(0, 41);
+    struct task_struct *ap = start_task(1, 42);
     uint64_t busy_before[2], idle_before[2], busy_after[2], idle_after[2];
     sched_cpu_runtime_snapshot(busy_before, idle_before, NULL, NULL, 2);
     for (unsigned tick = 1; tick <= 100; ++tick) {
@@ -156,8 +157,8 @@ static void test_process_cpu_limit_and_nice_limit(void)
     fixture_online_mask = 3;
     rlimit_signal_count = 0;
     sched_init();
-    struct task *leader = start_task(0, 91);
-    struct task *worker = start_task(1, 92);
+    struct task_struct *leader = start_task(0, 91);
+    struct task_struct *worker = start_task(1, 92);
     worker->tgid = leader->pid;
     struct task_rlimit_state *shared = malloc(sizeof(*shared));
     assert(shared);
@@ -205,7 +206,7 @@ static void test_process_cpu_limit_and_nice_limit(void)
            -LINUX_EACCES);
     assert(sched_task_priority_set(worker->pid, 19, leader, &applied_priority) ==
            -LINUX_EPERM);
-    assert(worker->priority == 15);
+    assert(task_nice(worker) == 15);
     leader->cap_permitted = worker->cap_permitted;
     assert(sched_task_priority_set(worker->pid, 19, leader, &applied_priority) == 0 &&
            applied_priority == 19);
@@ -227,11 +228,11 @@ static void test_idle_reservation_and_migration(void)
     fixture_online_mask = 3;
     sched_init();
     /* A RUNNING pid-0 task is still idle; state alone is not ownership. */
-    struct task *idle = alloc_task_slot();
+    struct task_struct *idle = alloc_task_slot();
     idle->state = TASK_RUNNING;
     idle->kind = TASK_KIND_KERNEL;
     idle->running_cpu = 0;
-    struct task *task = start_task(0, 51);
+    struct task_struct *task = start_task(0, 51);
     advance_ticks(10);
     fixture_cpu = 0;
     sched_block_current();
@@ -272,14 +273,14 @@ static void test_offline_and_slot_reuse(void)
     sched_cpu_ticks_per_cpu(busy, idle, 2);
     assert(!busy[0] && idle[0] == 20 && !busy[1] && !idle[1]);
     fixture_online_mask = 3;
-    struct task *task = start_task(1, 61);
+    struct task_struct *task = start_task(1, 61);
     advance_ticks(10);
     assert(task->cpu_ticks == 10);
     fixture_cpu = 1;
     task->state = TASK_EXITED;
     assert(sched_select_next_user() == NULL);
     task->flags |= TASK_FLAG_RESOURCES_RELEASED;
-    struct task *reused = alloc_task_slot();
+    struct task_struct *reused = alloc_task_slot();
     assert(reused == task && !reused->cpu_ticks);
     sched_cpu_ticks_per_cpu(busy, idle, 2);
     assert(busy[1] == 10 && !idle[1]);
@@ -297,7 +298,7 @@ static void test_user_kernel_modes(void)
     fixture_us = 0;
     fixture_online_mask = 1;
     sched_init();
-    struct task *t = start_task(0, 71);
+    struct task_struct *t = start_task(0, 71);
     sched_account_mode(false);
     advance_ticks(20);
     sched_account_mode(true);
@@ -333,8 +334,8 @@ static void test_cpu_clocks(void)
     fixture_us = 0;
     fixture_online_mask = 3;
     sched_init();
-    struct task *leader = start_task(0, 81);
-    struct task *worker = start_task(1, 82);
+    struct task_struct *leader = start_task(0, 81);
+    struct task_struct *worker = start_task(1, 82);
     worker->tgid = leader->pid;
     fixture_cpu = 0;
     sched_account_mode(false);
@@ -366,7 +367,7 @@ static void test_cpu_clocks(void)
     assert(sched_cpu_clock_get(encoded_cpu_clock(worker->pid, false, 2), true, &value) == -LINUX_EINVAL);
     fixture_cpu = 0;
     assert(sched_cpu_clock_get(encoded_cpu_clock(worker->pid, false, 2), false, &value) == -LINUX_EINVAL);
-    struct task *other = alloc_task_slot();
+    struct task_struct *other = alloc_task_slot();
     assert(other);
     other->pid = 83;
     other->kind = TASK_KIND_USER;

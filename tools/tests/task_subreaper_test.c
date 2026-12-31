@@ -3,6 +3,7 @@
 #define main exit_logging_fixture_main
 #include "task_exit_logging_test.c"
 #undef main
+#include <linux/futex.h>
 #include "../../kernel/syscall/process/process.c"
 
 /* Linux x86-64 ABI numbers, independent of the kernel's dispatch table. */
@@ -29,22 +30,31 @@ bool user_range_writable(uint64_t address, uint64_t length)
 /** @brief No file tables are shared in the synthetic thread group.
  * @param task The caller replacing its image. @return Zero for its empty table.
  */
-int syscall_unshare_task_files(struct task *task)
+int syscall_unshare_task_files(struct task_struct *task)
 {
-    assert(task == sched_current_task() && !task->shared_files);
+    assert(task == sched_current_task() && !task->files);
     return 0;
 }
 
 /** @brief There is no shared signal queue to detach in the synthetic group.
  * @param task The exec caller, with scheduler lock held.
  */
-void kernel_signal_detach_process(struct task *task)
+void kernel_signal_detach_process(struct task_struct *task)
 {
     assert(scheduler_lock_depth && task == sched_current_task() && !task->shared_process_signal_queue);
 }
 
+/** @brief Check that the synthetic exec caller has no futex registrations.
+ * @param task The caller replacing its image.
+ */
+void futex_exec_release(struct task_struct *task)
+{
+    assert(task == sched_current_task() && !task->robust_list && !task->clear_child_tid);
+    task->futex_state = FUTEX_STATE_OK;
+}
+
 /** @brief Select the simulated current task on the fixture's CPU. @param task New caller. */
-static void select_caller(struct task *task)
+static void select_caller(struct task_struct *task)
 {
     current_pid[0] = task->pid;
     current_task[0] = task;
@@ -53,7 +63,7 @@ static void select_caller(struct task *task)
 /** @brief Link a synthetic process to its creating thread.
  * @param child Borrowed child. @param creator Borrowed parent thread.
  */
-static void link_child(struct task *child, const struct task *creator)
+static void link_child(struct task_struct *child, const struct task_struct *creator)
 {
     child->parent_pid = sched_task_tgid(creator);
     child->pdeath_parent_pid = creator->pid;
@@ -62,15 +72,15 @@ static void link_child(struct task *child, const struct task *creator)
 /** @brief Check prctl, subsequent orphan ownership, SIGCHLD and wait. @return Zero on success. */
 int main(void)
 {
-    struct task *init = fixture_task(1, "init");
-    struct task *outer = fixture_task(40, "outer-reaper");
-    struct task *near = fixture_task(41, "near-reaper");
-    struct task *exec_thread = fixture_task(42, "reaper-exec-thread");
-    struct task *parent = fixture_task(43, "dying-parent");
-    struct task *child = fixture_task(44, "live-child");
-    struct task *zombie = fixture_task(45, "zombie-child");
-    struct task *last_thread = fixture_task(46, "last-live-parent-thread");
-    struct task *table[] = {init, outer, near, exec_thread, parent, child, zombie, last_thread};
+    struct task_struct *init = fixture_task(1, "init");
+    struct task_struct *outer = fixture_task(40, "outer-reaper");
+    struct task_struct *near = fixture_task(41, "near-reaper");
+    struct task_struct *exec_thread = fixture_task(42, "reaper-exec-thread");
+    struct task_struct *parent = fixture_task(43, "dying-parent");
+    struct task_struct *child = fixture_task(44, "live-child");
+    struct task_struct *zombie = fixture_task(45, "zombie-child");
+    struct task_struct *last_thread = fixture_task(46, "last-live-parent-thread");
+    struct task_struct *table[] = {init, outer, near, exec_thread, parent, child, zombie, last_thread};
     install_tasks(table, sizeof(table) / sizeof(table[0]));
     link_child(outer, init);
     link_child(near, outer);
@@ -103,9 +113,9 @@ int main(void)
     assert(!syscall_process_prctl(SUBREAPER_GET, (uintptr_t)&value.flag, 0, 0, 0) && value.flag == 1);
 
     assert(!user_namespace_create(init, &zombie->user_ns));
-    struct user_namespace *zombie_scope = user_namespace_get(zombie->user_ns);
+    struct user_namespace *zombie_scope = get_user_ns(zombie->user_ns);
     sched_exit(zombie->pid, 37);
-    assert(zombie->user_ns == zombie_scope && zombie_scope->references == 2);
+    assert(zombie->user_ns == zombie_scope && refcount_read(&zombie_scope->ns.count) == 2);
     assert(!*sched_task_process_pending(exec_thread));
     sched_exit(parent->pid, 24);
     assert(child->parent_pid == parent->pid && child->pdeath_parent_pid == last_thread->pid);
@@ -116,8 +126,8 @@ int main(void)
     int status = 0;
     assert(sched_wait_reap(41, 45, LINUX_WEXITED | LINUX_WNOTHREAD, &status, NULL) == 45 &&
            status == 37 << 8 && !sched_find(45));
-    assert(!zombie->user_ns && zombie_scope->references == 1);
-    user_namespace_put(zombie_scope);
+    assert(!zombie->user_ns && refcount_read(&zombie_scope->ns.count) == 1);
+    put_user_ns(zombie_scope);
 
     assert(!syscall_process_prctl(SUBREAPER_SET, 0, 0, 0, 0));
     assert(!syscall_process_prctl(SUBREAPER_GET, (uintptr_t)&value.flag, 0, 0, 0) && !value.flag);

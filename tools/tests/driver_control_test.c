@@ -1,28 +1,78 @@
+/* SPDX-License-Identifier: Apache-2.0 */
 #include <assert.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
-#include "../../kernel/syscall/device/device.c"
-static struct task current;
-static int calls;
-struct task *sched_current_task(void) { return &current; }
-bool user_range_ok(uint64_t p, uint64_t n) { return p >= 4096 && n == sizeof(struct reliefos_driver_control); }
-bool user_range_writable(uint64_t p, uint64_t n) { return user_range_ok(p,n); }
-int driver_manager_control(struct reliefos_driver_control *request)
-{ ++calls; assert(!strcmp(request->file,"missing.drv")); request->status=-LINUX_ENOENT; return -LINUX_ENOENT; }
+#include <linux/capability.h>
+#include <linux/errno.h>
+#include <reliefnt/module.h>
+#include <reliefnt/syscall.h>
+#include <reliefnt/syscall_internal.h>
+
+static struct task_struct calling_task;
+static unsigned int copies, calls, allocations;
+static unsigned char image[64];
+static unsigned char parameters[4096] __attribute__((aligned(4096))) = "debug=1";
+
+struct task_struct *sched_current_task(void) { return &calling_task; }
+void *kernel_malloc(size_t size)
+{
+    void *ptr = malloc(size);
+    if (ptr)
+        ++allocations;
+    return ptr;
+}
+void kernel_free(void *ptr)
+{
+    if (ptr) {
+        assert(allocations);
+        --allocations;
+        free(ptr);
+    }
+}
+
+int user_copy_from_task(struct task_struct *task, void *out, uint64_t address, uint64_t length)
+{
+    assert(task == &calling_task);
+    ++copies;
+    if (address != (uintptr_t)image && address != (uintptr_t)parameters)
+        return -EFAULT;
+    assert(length <= (address == (uintptr_t)image ? sizeof(image) : sizeof(parameters)));
+    memcpy(out, (const void *)(uintptr_t)address, length);
+    return 0;
+}
+
+int module_load_image(const void *data, size_t size, const char *args, unsigned int flags)
+{
+    assert(data != image && size == sizeof(image) && !memcmp(data, image, size));
+    assert(!strcmp(args, "debug=1") && !flags);
+    ++calls;
+    return -ENOEXEC;
+}
+
+struct task_file *task_file_for_io(struct task_struct *task, int fd)
+{ (void)task; (void)fd; abort(); }
+struct task_file *task_file_get(struct task_file *file) { (void)file; abort(); }
+void task_file_put(struct task_file *file) { (void)file; abort(); }
+int module_file_validate(const struct task_file *file, unsigned int flags)
+{ (void)file; (void)flags; abort(); }
+int module_load_file(struct task_file *file, const char *args, unsigned int flags)
+{ (void)file; (void)args; (void)flags; abort(); }
+int module_unload(const char *name, unsigned int flags) { (void)name; (void)flags; abort(); }
+
 int main(void)
 {
-    struct reliefos_driver_control request={.action=RELIEFOS_DRIVER_CONTROL_LOAD,.file="missing.drv"};
-    assert(syscall_driver_control(0,(uintptr_t)&request)==-LINUX_ENOTTY);
-    assert(syscall_driver_control(RELIEFOS_DRIVER_CONTROL_IOCTL,(uintptr_t)&request)==-LINUX_EPERM && !calls);
-    current.cap_effective=1ULL<<CAP_SYS_MODULE;
-    assert(syscall_driver_control(RELIEFOS_DRIVER_CONTROL_IOCTL,0)==-LINUX_EFAULT && !calls);
-    request.flags=1;
-    assert(syscall_driver_control(RELIEFOS_DRIVER_CONTROL_IOCTL,(uintptr_t)&request)==-LINUX_EINVAL && !calls);
-    request.flags=0;
-    memset(request.file,'a',sizeof(request.file));
-    assert(syscall_driver_control(RELIEFOS_DRIVER_CONTROL_IOCTL,(uintptr_t)&request)==-LINUX_EINVAL && !calls);
-    strcpy(request.file,"missing.drv");
-    assert(syscall_driver_control(RELIEFOS_DRIVER_CONTROL_IOCTL,(uintptr_t)&request)==-LINUX_ENOENT);
-    assert(calls==1 && request.status==-LINUX_ENOENT);
-    puts("PASS real driver dispatch: CAP_SYS_MODULE, pointer/string/flags validation, actual backend error");
+    const uint64_t data = (uintptr_t)image, args = (uintptr_t)parameters;
+    assert(syscall_modules(LINUX_SYS_INIT_MODULE, data, sizeof(image), args) == -EPERM);
+    assert(!copies && !calls && !allocations);
+    calling_task.cap_effective = 1ULL << CAP_SYS_MODULE;
+    assert(syscall_modules(LINUX_SYS_INIT_MODULE, data, 63, args) == -ENOEXEC);
+    assert(!copies && !calls && !allocations);
+    assert(syscall_modules(LINUX_SYS_INIT_MODULE, 0, sizeof(image), args) == -EFAULT);
+    assert(copies == 1 && !calls && !allocations);
+    assert(syscall_modules(LINUX_SYS_INIT_MODULE, data, sizeof(image), 0) == -EFAULT);
+    assert(copies == 2 && !calls && !allocations);
+    assert(syscall_modules(LINUX_SYS_INIT_MODULE, data, sizeof(image), args) == -ENOEXEC);
+    assert(copies == 4 && calls == 1 && !allocations);
+    puts("Linux init_module permission, usercopy, rejection and cleanup passed");
 }

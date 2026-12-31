@@ -6,6 +6,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <linux/bio.h>
+#include <linux/completion.h>
+#include "../../block/blk-mq.h"
+#include "../../block/device/internal.h"
 #include "../../fs/fat/internal.h"
 #ifndef RELIEFNT_FAT_NATIVE_SOURCE
 #define RELIEFNT_FAT_NATIVE_SOURCE "../../fs/fat/native.c"
@@ -21,24 +25,35 @@ static int injected_error;
 static uint64_t deferred_start;
 static uint64_t fail_lba = UINT64_MAX;
 static struct { bool active; uint64_t lba; uint32_t count; void *buffer; } pending;
+static struct disk_storage test_disk;
+static bool transport_locked;
 
 /* Storage completion wakeups are outside this host fixture. */
 void storage_completion_notify(void) {}
 /** @brief This FAT-only fixture cannot invalidate an ext file cache. */
 void page_cache_invalidate_volume(uint32_t volume) { (void)volume; abort(); }
-struct task *sched_current_task(void) { return NULL; }
+struct task_struct *sched_current_task(void) { return NULL; }
 uint32_t sched_current_pid(void) { return 7; }
 uint32_t smp_cpu_count(void) { return 1; }
 uint64_t time_uptime_ms(void) { return 0; }
 uint64_t time_ticks(void) { return 1; }
 void *kernel_malloc(size_t bytes) { return malloc(bytes); }
 void kernel_free(void *pointer) { free(pointer); }
-void kernel_spin_lock(struct kernel_spinlock *lock) { (void)lock; }
-void kernel_spin_unlock(struct kernel_spinlock *lock) { (void)lock; }
-void kernel_spin_lock_irqsave(struct kernel_spinlock *lock, uint64_t *flags)
-{ *flags = 0; kernel_spin_lock(lock); }
-void kernel_spin_unlock_irqrestore(struct kernel_spinlock *lock, uint64_t flags)
-{ (void)flags; kernel_spin_unlock(lock); }
+void mutex_lock(struct mutex *lock)
+{ assert(lock == &storage_transport_lock && !transport_locked); transport_locked = true; }
+void mutex_unlock(struct mutex *lock)
+{ assert(lock == &storage_transport_lock && transport_locked); transport_locked = false; }
+void device_del(struct device *device)
+{ assert(device == disk_to_dev(&test_disk.disk)); }
+void blk_drop_partitions(struct gendisk *disk) { assert(disk == &test_disk.disk); }
+void blk_mq_exit_hctxs(struct request_queue *queue) { assert(queue == &test_disk.queue); }
+void disk_release(struct gendisk *disk)
+{ assert(disk == &test_disk.disk && !test_disk.requests && !test_disk.references); }
+void blk_mq_submit_bio(struct bio *bio) { (void)bio; abort(); }
+void complete(struct completion *done) { ++done->done; }
+void wait_for_completion(struct completion *done) { assert(done->done == 1); --done->done; }
+void blk_mq_wait_for_io(struct bio *bio, struct completion *done)
+{ assert(bio->completed); wait_for_completion(done); }
 void console_printf(const char *format, ...) { (void)format; }
 void console_log(enum console_log_level level, const char *format, ...)
 { (void)level; (void)format; }
@@ -51,9 +66,9 @@ void x86_64_outw(uint16_t value, uint16_t port) { (void)value; (void)port; abort
  * First chunks can finish immediately; delayed later chunks expose replay
  * from the beginning rather than allowing a fake all-synchronous provider.
  */
-static int read_media(void *context, uint64_t lba, uint32_t sectors, void *buffer)
+static int read_media(uint64_t lba, uint32_t sectors, void *buffer)
 {
-    assert(context == media && sectors && sectors <= max_sectors && lba + sectors <= 1024);
+    assert(buffer && sectors && sectors <= max_sectors && lba + sectors <= 1024);
     assert(storage_task_io_owner == 7);
     ++calls;
     if (storage_async_can_yield()) ++asynchronous_calls;
@@ -76,6 +91,14 @@ complete:
     ++completed;
     memcpy(buffer, media + lba * 512, sectors * 512);
     return 0;
+}
+
+static void submit_test_bio(struct bio *bio)
+{
+    assert(bio_op(bio) == REQ_OP_READ && bio->bi_bdev == test_disk.disk.part0);
+    bio->bi_status = errno_to_blk_status(read_media(bio->bi_iter.bi_sector, bio_sectors(bio),
+                                                   bio_data(bio)));
+    bio_endio(bio);
 }
 
 enum operation { LOOKUP, READDIR, CLUSTER, READ_CACHE, FAT_CACHE, OPERATIONS };
@@ -266,16 +289,20 @@ int main(int argc, char **argv)
     bool baseline = argc > 1 && !strcmp(argv[1], "--expect-stuck");
     static const unsigned limits[] = {1, 4, 8, 16, 32, 64};
     static const unsigned clusters[] = {1, 8, 16, 32, 64};
-    static const struct block_device_operations ops = {.read = read_media};
+    static const struct block_device_operations ops = {.submit_bio = submit_test_bio};
     for (unsigned li = 0; li < sizeof(limits) / sizeof(limits[0]); ++li) {
         max_sectors = limits[li];
         if (baseline && max_sectors != 16) continue;
-        struct block_device_registration device = {
-            .info = {.device = 0x801, .blocks = 1024, .block_size = 512,
+        test_disk = (struct disk_storage){
+            .info = {.device = new_encode_dev(MKDEV(8, 1)), .blocks = 1024, .block_size = 512,
                 .max_blocks = max_sectors, .flags = BLOCK_DEVICE_READ_ONLY},
-            .operations = &ops, .context = media};
-        assert(!register_block_device(&device));
-        assert(!block_device_get(device.info.device, &g_storage.device_ref));
+            .disk = {.part0 = &test_disk.part0.bdev, .queue = &test_disk.queue, .fops = &ops},
+            .part0 = {.bdev = {.bd_dev = MKDEV(8, 1), .bd_nr_sectors = 1024,
+                              .bd_disk = &test_disk.disk, .bd_queue = &test_disk.queue}},
+            .references = 1,
+        };
+        assert(!block_publish_disk(test_disk.disk.part0));
+        assert(!block_device_get(test_disk.info.device, &g_storage.device_ref));
         g_storage.volume_id = 1; g_storage.mount_generation = 1;
         g_storage.filesystem = STORAGE_FILESYSTEM_FAT32;
         g_storage.bytes_per_sector = 512; g_storage.data_start_sector = 64;
@@ -347,7 +374,9 @@ int main(int argc, char **argv)
             }
             if (!baseline) native_read_tests(cluster_sectors);
         }
-        block_device_put(&g_storage.device_ref); assert(!unregister_block_device(&device));
+        block_device_put(&g_storage.device_ref);
+        del_gendisk(&test_disk.disk);
+        put_disk(&test_disk.disk);
     }
     puts(baseline ? "PASS reproduced original FAT native-split retry livelock" :
          "PASS FAT directory/cache reads across native request caps and context/error exits");

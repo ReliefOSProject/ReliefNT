@@ -1,38 +1,64 @@
-/* Regression: a controller reply consumed with IRQs masked leaves a stale
- * IRQ1 pending; reading an empty data port must not publish a phantom key. */
+/* Check the IRQ dispatcher boundary; controller byte ownership is tested separately. */
 #include <assert.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include "../../arch/x86_64/interrupt/irq.c"
 
-void ioapic_platform_mask(bool masked) { (void)masked; }
-
-static uint8_t controller_status, controller_byte;
-static unsigned data_reads, input_events, eois;
+static unsigned keyboard_irqs, eois, irq_depth;
 static unsigned apic_eois, timer_entries, timer_pic_eois, timer_apic_eois;
 static unsigned frame_entries, local_ticks, global_ticks;
 static unsigned kmsg_notifications;
 static unsigned kernel_resched_hooks;
 static bool resched_pending, kthread_ready, resched_at_ack;
 static uint32_t fixture_cpu;
-static uint8_t last_key, last_pressed;
+struct irq_domain *x86_vector_domain;
 
-uint8_t x86_64_inb(uint16_t port)
-{
-    if (port == 0x64) return controller_status;
-    assert(port == 0x60);
-    ++data_reads;
-    return controller_byte;
-}
-void x86_64_outb(uint8_t value, uint16_t port)
+void outb(uint8_t value, uint16_t port)
 {
     assert(value == 0x20 && port == 0x20);
     ++eois;
 }
-void input_handle_scancode(uint8_t key, uint8_t pressed)
+
+void irq_enter(void)
 {
-    ++input_events; last_key = key; last_pressed = pressed;
+    assert(!irq_depth);
+    ++irq_depth;
 }
-void pci_irq_dispatch(uint32_t vector) { (void)vector; }
+
+void irq_exit(void)
+{
+    assert(irq_depth == 1);
+    --irq_depth;
+}
+
+int generic_handle_irq(unsigned int irq)
+{
+    assert(irq_depth == 1);
+    if (!irq)
+        assert(timer_interrupt(irq, NULL) == IRQ_HANDLED);
+    else {
+        assert(irq == 1);
+        ++keyboard_irqs;
+    }
+    return 0;
+}
+
+int generic_handle_domain_irq(struct irq_domain *domain, unsigned int hwirq)
+{
+    (void)domain;
+    (void)hwirq;
+    abort();
+}
+
+void stop_this_cpu(void *unused)
+{
+    (void)unused;
+    abort();
+}
+
+void irq_work_run(void) { abort(); }
+void irq_work_tick(void) { assert(irq_depth == 1); }
+
 void apic_eoi(void)
 {
     ++apic_eois;
@@ -42,20 +68,14 @@ void apic_eoi(void)
     }
 }
 void time_on_tick(void) { ++global_ticks; }
-/* No COM1 is present in this fixture. */
-void serial_tx_tick(void) {}
-void serial_tx_irq(void) { assert(0 && "unexpected COM1 interrupt"); }
 /** @brief Count kernel log notifications from the global timer. */
 void kmsg_notify_readers(void) { ++kmsg_notifications; }
-uint64_t time_uptime_us(void) { return 0; }
-uint8_t input_caps_lock_active(void) { return 0; }
-struct task *userland_schedule_from_frame(struct trap_frame *frame)
+struct task_struct *userland_schedule_from_frame(struct trap_frame *frame)
 { (void)frame; ++frame_entries; return NULL; }
-struct task *userland_schedule_from_timer(struct trap_frame *frame)
+struct task_struct *userland_schedule_from_timer(struct trap_frame *frame)
 { ++timer_entries; timer_pic_eois = eois; timer_apic_eois = apic_eois;
   return userland_schedule_from_frame(frame); }
 void smp_release_aps(void) {}
-void driver_manager_mouse_poll(void) {}
 uint32_t smp_current_cpu(void) { return fixture_cpu; }
 void sched_on_cpu_tick(void) { ++local_ticks; }
 void smp_membarrier_poll(void) {}
@@ -75,21 +95,8 @@ bool kthread_preempt(struct trap_frame *frame)
 int main(void)
 {
     struct trap_frame frame = {.vector = 0x21, .cs = 0x8};
-    controller_status = 0x1c; controller_byte = 0x47;
     assert(irq_dispatch(&frame) == NULL);
-    assert(data_reads == 0 && input_events == 0 && eois == 1);
-    controller_status = 0x21; controller_byte = 0x08;
-    assert(irq_dispatch(&frame) == NULL);
-    assert(data_reads == 0 && input_events == 0 && eois == 2);
-    controller_status = 0x01; controller_byte = 0x1e;
-    assert(irq_dispatch(&frame) == NULL);
-    assert(data_reads == 1 && input_events == 1 && last_key == 30 && last_pressed == 1);
-    controller_byte = 0x9e;
-    assert(irq_dispatch(&frame) == NULL);
-    assert(data_reads == 2 && input_events == 2 && last_key == 30 && last_pressed == 0);
-    controller_byte = 0xfa;
-    assert(irq_dispatch(&frame) == NULL);
-    assert(data_reads == 3 && input_events == 2 && eois == 5);
+    assert(keyboard_irqs == 1 && eois == 1 && apic_eois == 1 && !irq_depth);
     /* Late reschedule IPIs acknowledge the LAPIC but do not take the writer
      * again without work. Check for a request published as EOI is issued. */
     unsigned saved_pic = eois, saved_apic = apic_eois;
@@ -122,11 +129,11 @@ int main(void)
     fixture_cpu = 1;
     assert(irq_dispatch(&frame) == NULL && local_ticks == 3);
     assert(!global_ticks && !kmsg_notifications && timer_entries == saved_timers + 2);
-    fixture_cpu = 0; frame.vector = 0x20; keyboard_led.applied = 0;
+    fixture_cpu = 0; frame.vector = 0x20;
     assert(irq_dispatch(&frame) == NULL && global_ticks == 1);
-    assert(kmsg_notifications == 1);
+    assert(kmsg_notifications == 1 && !irq_depth);
     puts("PASS local preemption on BSP/AP: no extra public clock ticks");
-    puts("PASS IRQ1: no empty/AUX read, real key make/break and ACK handling preserved");
+    puts("PASS IRQ1: dispatch to the registered IRQ and acknowledge PIC and LAPIC");
     puts("PASS reschedule IRQ: LAPIC EOI, no stale scheduling, fresh and bound work, kernel return");
     return 0;
 }

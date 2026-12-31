@@ -16,8 +16,17 @@ with tempfile.TemporaryDirectory(prefix="reliefos-mmsg-") as directory:
     output = str(Path(directory) / "socket_batch_unix")
     subprocess.run(["cc", "-std=c11", "-g", "-O1", "-fsanitize=address,undefined",
                     "-fno-sanitize-recover=all", "-ffunction-sections", "-fdata-sections",
-                    "-Wl,--gc-sections", "-fno-pie", "-no-pie", "-Iinclude", "-Iinclude", "-Iinclude/uapi",
-                    "-Iinclude", "tools/tests/socket_batch_unix_test.c", "kernel/sched/user_namespace.c", "net/namespace/namespace.c", "net/ipv6/state.c", "fs/vfs/mount_tree.c", "fs/vfs/lookup_cache.c", "fs/vfs/path.c", "fs/vfs/file.c", "fs/vfs/open.c", "fs/vfs/initial.c", "kernel/syscall/ipc/unix_name.c", "kernel/syscall/fs/lookup_state.c", "-o", output],
+                    "-Wl,--gc-sections", "-fno-pie", "-no-pie", "-D__KERNEL__",
+                    "-DRELIEFNT_TEST_NO_VETH", "-Itools/tests/host-include", "-Iinclude",
+                    "-Iinclude/uapi", "tools/tests/socket_batch_unix_test.c",
+                    "tools/tests/host_spinlock_fixture.c", "tools/tests/user_namespace_fixture.c",
+                    "tools/tests/net_namespace_fixture.c", "kernel/user_namespace.c",
+                    "net/core/net_namespace.c", "net/ipv6/state.c", "fs/mnt_idmapping.c",
+                    "fs/namespace.c", "fs/vfs/mount_tree.c", "fs/vfs/lookup_cache.c",
+                    "fs/vfs/path.c", "fs/vfs/file.c", "fs/vfs/open.c", "fs/vfs/initial.c",
+                    "kernel/syscall/fd/file.c", "kernel/syscall/ipc/unix_name.c",
+                    "kernel/syscall/fs/lookup_state.c",
+                    "-o", output],
                    cwd=root, check=True)
     subprocess.run([output], cwd=root, check=True, timeout=20)
     output = str(Path(directory) / "socket_batch_abi")

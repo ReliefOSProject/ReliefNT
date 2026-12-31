@@ -17,18 +17,15 @@ int netdev_allocate_ifindex(uint32_t requested, uint32_t *out)
     return 0;
 }
 
-void net_arp_forget_interface(struct net_namespace *ns, uint32_t index)
+void net_arp_forget_interface(struct net *ns, uint32_t index)
 { (void)ns; (void)index; }
 
-void net_ipv6_detached_on(struct net_namespace *ns, uint32_t index)
+void net_ipv6_detached_on(struct net *ns, uint32_t index)
 { (void)ns; (void)index; }
 
-int task_fd_descriptor_flags(struct task *task, int fd)
+int task_fd_descriptor_flags(struct task_struct *task, int fd)
 { (void)task; (void)fd; return -LINUX_EBADF; }
 
-bool nsfs_path_net_namespace(const struct vfs_path *path, struct net_namespace **out)
-{ (void)path; *out = NULL; return false; }
-
-struct task *pid_namespace_find_task(const struct pid_namespace *viewer, uint32_t pid, bool threads)
+struct task_struct *pid_namespace_find_task(const struct pid_namespace *viewer, uint32_t pid, bool threads)
 { (void)viewer; (void)pid; (void)threads; return NULL; }
 #endif

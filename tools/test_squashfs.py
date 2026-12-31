@@ -92,7 +92,7 @@ with tempfile.TemporaryDirectory(prefix="reliefnt-squashfs-") as temporary:
     assert run("unsquashfs", "-cat", image, "data", stdout=subprocess.PIPE).stdout == data
 
     executable = work / "squashfs-test"
-    run(*shlex.split(os.environ.get("HOSTCC", "cc")), "-std=c11", "-O2", "-g",
+    run(*shlex.split(os.environ.get("HOSTCC", "cc")), "-std=c11", "-D_DEFAULT_SOURCE", "-O2", "-g",
         "-Wall", "-Wextra", "-Werror", "-Wno-misleading-indentation",
         "-Iinclude", "-Iinclude/uapi", "-include", "fs/squashfs/codecs/lz4/port.h",
         "tools/tests/squashfs_test.c", *SOURCES,

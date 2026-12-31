@@ -1,13 +1,10 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include <assert.h>
-#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <linux/errno.h>
-#include <reliefnt/console.h>
-#include <reliefnt/time.h>
-#include "../../drivers/input/touchpad/internal.h"
+#include <linux/array_size.h>
+#include "../../drivers/hid/i2c-hid/i2c-hid-core.c"
 
 #define FINGER_DESCRIPTOR \
     0x05,0x0d, 0x09,0x22, 0xa1,0x02, 0xa4, \
@@ -40,175 +37,151 @@ static const uint8_t hid_descriptor[30] = {
     0x23,0, 19,0, 0,0, 0,0, 0x24,0, 0x25,0, 0xcb,0x06, 0x92,0x7e, 0x01,0,
 };
 
-void *kernel_malloc(size_t bytes) { return malloc(bytes); }
-void kernel_free(void *value) { free(value); }
+struct transaction {
+    const u8 *out;
+    const u8 *in;
+    size_t out_len;
+    size_t in_len;
+    int error;
+};
 
-static unsigned transfer_index;
-static unsigned failed_transfer = UINT32_MAX;
-static unsigned warnings;
-static char logs[8192];
+static const struct transaction *pending;
+static size_t remaining;
+static struct i2c_hid transport;
+static struct i2c_adapter adapter;
+static struct i2c_client client = {.adapter = &adapter, .addr = 0x2c};
+static struct hid_device hid = {.driver_data = &client};
+static u8 input[19];
+static bool acknowledge_reset;
+static unsigned int reports;
 
-uint64_t time_uptime_us(void)
+#define WRITE(bytes) {.out = bytes, .out_len = sizeof(bytes)}
+#define READ(bytes) {.in = bytes, .in_len = sizeof(bytes)}
+#define EXCHANGE(out_bytes, in_bytes) \
+    {.out = out_bytes, .out_len = sizeof(out_bytes), .in = in_bytes, .in_len = sizeof(in_bytes)}
+#define SCRIPT(sequence) do { pending = sequence; remaining = ARRAY_SIZE(sequence); } while (0)
+
+int i2c_transfer(struct i2c_adapter *bus, struct i2c_msg *msgs, int count)
 {
-    static uint64_t now;
-    now += 100;
-    return now;
-}
-
-void console_log(enum console_log_level level, const char *format, ...)
-{
-    size_t used = strlen(logs);
-    va_list args;
-    va_start(args, format);
-    int count = vsnprintf(logs + used, sizeof(logs) - used, format, args);
-    va_end(args);
-    assert(count >= 0 && (size_t)count < sizeof(logs) - used);
-    if (level == CONSOLE_LOG_WARN) ++warnings;
-}
-
-int dw_i2c_transfer(struct dw_i2c *bus, const uint8_t *out, size_t out_size,
-                     uint8_t *in, size_t in_size)
-{
-    const uint8_t read_descriptor[] = {0x20,0};
-    const uint8_t power[] = {0x24,0, 0,8};
-    const uint8_t reset[] = {0x24,0, 0,1};
-    const uint8_t read_report[] = {0x22,0};
-    const uint8_t get_caps[] = {0x24,0, 0x3f,2,0x13, 0x25,0};
-    const uint8_t get_mode[] = {0x24,0, 0x3f,2,0x21, 0x25,0};
-    const uint8_t set_mode[] = {0x24,0, 0x3f,3,0x21, 0x25,0, 4,0,0x21,0xa3};
-    const uint8_t caps[] = {5,0, 0x13,4,0};
-    const uint8_t mode[] = {4,0, 0x21,0xa0};
-    const uint8_t reset_ack[19] = {0};
-    const uint8_t bad_length[19] = {20,0};
-    const struct transfer {
-        const uint8_t *out, *in;
-        size_t out_size, in_size;
-    } transfers[] = {
-        {read_descriptor, hid_descriptor, sizeof(read_descriptor), sizeof(hid_descriptor)},
-        {power, NULL, sizeof(power), 0},
-        {reset, NULL, sizeof(reset), 0},
-        {NULL, reset_ack, 0, sizeof(reset_ack)},
-        {read_report, descriptor, sizeof(read_report), sizeof(descriptor)},
-        {get_caps, caps, sizeof(get_caps), sizeof(caps)},
-        {get_caps, caps, sizeof(get_caps), sizeof(caps)},
-        {get_mode, mode, sizeof(get_mode), sizeof(mode)},
-        {set_mode, NULL, sizeof(set_mode), 0},
-        {NULL, bad_length, 0, sizeof(bad_length)},
-    };
-    assert(bus->address == 0x2c);
-    assert(transfer_index < sizeof(transfers) / sizeof(transfers[0]));
-    const struct transfer *expected = &transfers[transfer_index++];
-    assert(out_size == expected->out_size && in_size == expected->in_size);
-    if (out_size) assert(out && memcmp(out, expected->out, out_size) == 0);
-    else assert(!out);
-    if (transfer_index - 1 == failed_transfer) return -ETIMEDOUT;
-    if (in_size) {
-        assert(in);
-        memcpy(in, expected->in, in_size);
+    assert(bus == &adapter && remaining);
+    const struct transaction *step = pending++;
+    --remaining;
+    assert(count == (step->out_len != 0) + (step->in_len != 0));
+    for (int i = 0; i < count; ++i)
+        assert(msgs[i].addr == 0x2c);
+    if (step->out_len) {
+        assert(!msgs[0].flags && msgs[0].len == step->out_len);
+        assert(!memcmp(msgs[0].buf, step->out, step->out_len));
     }
+    if (step->in_len) {
+        struct i2c_msg *read = &msgs[count - 1];
+        assert(read->flags == I2C_M_RD && read->len == step->in_len);
+        memcpy(read->buf, step->in, step->in_len);
+    }
+    return step->error ? step->error : count;
+}
+
+void *kernel_malloc(size_t size) { return malloc(size); }
+void kernel_free(void *ptr) { free(ptr); }
+
+void mutex_lock(struct mutex *lock) { assert(lock == &transport.reset_lock); }
+void mutex_unlock(struct mutex *lock) { assert(lock == &transport.reset_lock); }
+void msleep(unsigned int ms) { assert(ms == 60); }
+void complete(struct completion *done) { ++done->done; }
+
+unsigned long wait_for_completion_timeout(struct completion *done, unsigned long timeout)
+{
+    assert(done == &transport.wait && timeout == msecs_to_jiffies(1000));
+    if (acknowledge_reset) {
+        assert(i2c_hid_irq(0, &transport) == IRQ_HANDLED);
+        assert(done->done == 1);
+    }
+    return done->done;
+}
+
+int hid_parse_report(struct hid_device *device, const u8 *bytes, unsigned int size)
+{
+    assert(device == &hid && size == sizeof(descriptor));
+    assert(!memcmp(bytes, descriptor, size));
     return 0;
 }
 
-static void check_setup_diagnostics(const struct hid_i2c *configured)
+int hid_input_report(struct hid_device *device, enum hid_report_type type, u8 *data,
+                     u32 size, int interrupt)
 {
-    const struct {
-        unsigned transfer;
-        const char *message;
-    } cases[] = {
-        {4, "read=report-descriptor reg=0x0022"},
-        {5, "GET_REPORT feature=contact-max report_id=0x13"},
-        {6, "GET_REPORT feature=button-type report_id=0x13"},
-        {7, "GET_REPORT feature=input-mode report_id=0x21"},
-        {8, "SET_REPORT feature=input-mode report_id=0x21"},
-    };
-    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
-        struct hid_i2c hid = *configured;
-        transfer_index = 4;
-        failed_transfer = cases[i].transfer;
-        warnings = 0;
-        logs[0] = 0;
-        assert(hid_i2c_setup(&hid) == -ETIMEDOUT);
-        assert(transfer_index == failed_transfer + 1);
-        assert(warnings == 1);
-        assert(strstr(logs, cases[i].message));
-        assert(strstr(logs, "addr=0x2c"));
-        assert(strstr(logs, "rc=-110 elapsed_us=100"));
-    }
-    failed_transfer = UINT32_MAX;
+    static const u8 expected[] = {5, 0xaa, 0x55};
+    assert(device == &hid && type == HID_INPUT_REPORT && interrupt);
+    assert(size == sizeof(expected) && !memcmp(data, expected, size));
+    ++reports;
+    return 0;
 }
 
-static void check_frames(const struct hid_touch_layout *layout)
+static void check_reset_and_descriptor(void)
 {
-    struct hid_touch_frame frame = {0};
-    uint8_t first[] = {5, 3,7,1,0,2,0, 1,3,3,0,4,0, 3,17,0,1};
-    uint8_t second[] = {5, 3,6,5,0,6,0, 0,0,0,0,0,0, 0,17,0,0};
-    uint8_t release[] = {5, 0,0,0,0,0,0, 0,0,0,0,0,0, 0,18,0,0};
-    const uint8_t mouse[] = {1, 0};
-    assert(hid_touch_decode(layout, &frame, mouse, sizeof(mouse), 3) == HID_TOUCH_IGNORED);
-    assert(hid_touch_decode(layout, &frame, first, 2, 4) == HID_TOUCH_INVALID);
-    assert(hid_touch_decode(layout, &frame, first, sizeof(first), 10) == HID_TOUCH_PARTIAL);
-    assert(hid_touch_decode(layout, &frame, second, sizeof(second), 19) == HID_TOUCH_FRAME);
-    assert(frame.count == 3 && frame.current_buttons == 1);
-    assert(frame.contacts[0].id == 7 && frame.contacts[0].x == 1 && frame.contacts[0].y == 2);
-    assert(frame.contacts[1].id == 3 && frame.contacts[1].palm);
-    assert(frame.contacts[2].id == 6 && !frame.contacts[2].palm);
+    static const u8 read_hid[] = {0x20, 0};
+    static const u8 power[] = {0x24, 0, 0, 8};
+    static const u8 sleep[] = {0x24, 0, 1, 8};
+    static const u8 reset[] = {0x24, 0, 0, 1};
+    static const u8 ack[sizeof(input)] = {0};
+    static const u8 read_report[] = {0x22, 0};
+    static const struct transaction success[] = {
+        EXCHANGE(read_hid, hid_descriptor), WRITE(power), WRITE(reset),
+        READ(ack), WRITE(power), EXCHANGE(read_report, descriptor),
+    };
+    static const struct transaction timeout[] = {WRITE(power), WRITE(reset), WRITE(sleep)};
 
-    second[16] = 0;
-    assert(hid_touch_decode(layout, &frame, second, sizeof(second), 24) == HID_TOUCH_FRAME);
-    assert(frame.count == 3 && frame.current_buttons == 0);
-    assert(hid_touch_decode(layout, &frame, release, sizeof(release), 29) == HID_TOUCH_FRAME);
-    assert(frame.count == 0 && frame.current_buttons == 0);
+    SCRIPT(success);
+    assert(!i2c_hid_fetch_hid_descriptor(&transport));
+    assert(transport.bufsize == sizeof(input));
+    assert(le16_to_cpu(transport.hdesc.wVendorID) == 0x06cb);
+    assert(le16_to_cpu(transport.hdesc.wProductID) == 0x7e92);
+    acknowledge_reset = true;
+    assert(!i2c_hid_parse(&hid) && !remaining);
+    assert(!test_bit(I2C_HID_RESET_PENDING, &transport.flags));
 
-    first[13] = 2;
-    first[7] = 0; /* Tip-up entry still counts on the wire. */
-    assert(hid_touch_decode(layout, &frame, first, sizeof(first), 32) == HID_TOUCH_FRAME);
-    assert(frame.count == 1 && frame.contacts[0].id == 7);
+    SCRIPT(timeout);
+    acknowledge_reset = false;
+    assert(i2c_hid_parse(&hid) == -ETIMEDOUT && !remaining);
+    assert(!test_bit(I2C_HID_RESET_PENDING, &transport.flags));
+}
 
-    first[13] = 3;
-    assert(hid_touch_decode(layout, &frame, first, sizeof(first), 40) == HID_TOUCH_PARTIAL);
-    second[2] = 7; /* Duplicate contact ID across two parts. */
-    assert(hid_touch_decode(layout, &frame, second, sizeof(second), 41) == HID_TOUCH_INVALID);
-    assert(!frame.expected && !frame.count);
+static void check_feature_and_input_reports(void)
+{
+    static const u8 get_mode[] = {0x24, 0, 0x3f, 2, 0x21, 0x25, 0};
+    static const u8 set_mode[] = {0x24, 0, 0x3f, 3, 0x21, 0x25, 0, 4, 0, 0x21, 3};
+    static const u8 mode_response[] = {4, 0, 0x21, 0};
+    static const u8 invalid_response[] = {5, 0, 0x21, 0};
+    static const u8 report[sizeof(input)] = {5, 0, 5, 0xaa, 0x55};
+    static const u8 invalid_report[sizeof(input)] = {20, 0};
+    static const struct transaction transfers[] = {
+        EXCHANGE(get_mode, mode_response), WRITE(set_mode),
+        EXCHANGE(get_mode, invalid_response), READ(report), READ(report), READ(invalid_report),
+        {.out = set_mode, .out_len = sizeof(set_mode), .error = -ETIMEDOUT},
+    };
+    u8 mode[2] = {0x21, 0};
 
-    assert(hid_touch_decode(layout, &frame, first, sizeof(first), 50) == HID_TOUCH_PARTIAL);
-    second[2] = 6;
-    assert(hid_touch_decode(layout, &frame, second, sizeof(second), 151) == HID_TOUCH_INVALID);
-    assert(hid_touch_decode(layout, &frame, first, sizeof(first), 155) == HID_TOUCH_PARTIAL);
-    second[14] = 19;
-    assert(hid_touch_decode(layout, &frame, second, sizeof(second), 156) == HID_TOUCH_INVALID);
-    first[4] = 0x10; /* Out-of-range active coordinate. */
-    assert(hid_touch_decode(layout, &frame, first, sizeof(first), 157) == HID_TOUCH_INVALID);
-    first[13] = 5;
-    assert(hid_touch_decode(layout, &frame, first, sizeof(first), 166) == HID_TOUCH_INVALID);
+    SCRIPT(transfers);
+    assert(i2c_hid_raw_request(&hid, 0x21, mode, sizeof(mode), HID_FEATURE_REPORT, HID_REQ_GET_REPORT) == 2);
+    assert(mode[0] == 0x21 && mode[1] == 0);
+    mode[1] = 3;
+    assert(i2c_hid_raw_request(&hid, 0x21, mode, sizeof(mode), HID_FEATURE_REPORT, HID_REQ_SET_REPORT) == 2);
+    assert(i2c_hid_get_report(&transport, HID_FEATURE_REPORT, 0x21, mode, sizeof(mode)) == -EPROTO);
+    assert(!i2c_hid_get_input(&transport) && reports == 0);
+    assert(!i2c_hid_open(&hid));
+    assert(!i2c_hid_get_input(&transport) && reports == 1);
+    assert(i2c_hid_get_input(&transport) == -EPROTO && reports == 1);
+    i2c_hid_close(&hid);
+    assert(i2c_hid_raw_request(&hid, 0x21, mode, sizeof(mode), HID_FEATURE_REPORT, HID_REQ_SET_REPORT) == -ETIMEDOUT);
+    assert(!remaining);
 }
 
 int main(void)
 {
-    struct dw_i2c bus = {.address = 0x2c};
-    struct hid_i2c hid = {0};
-    assert(hid_i2c_descriptor(&hid, &bus, 0x20) == 0);
-    assert(hid.vendor == 0x06cb && hid.product == 0x7e92 && hid.input_size == 19);
-    assert(hid_i2c_power(&hid, true) == 0);
-    assert(hid_i2c_reset(&hid) == 0 && hid_i2c_read_input(&hid) == 0);
-    assert(hid_i2c_setup(&hid) == 0 && hid_i2c_read_input(&hid) == -EPROTO);
-    assert(transfer_index == 10);
-    assert(hid.layout.x.maximum == 4095 && hid.layout.x.resolution == 37);
-    assert(hid.layout.y.maximum == 4095 && hid.layout.y.resolution == 68);
-    assert(hid.layout.slots == 4 && hid.layout.buttons == 1 && hid.buttonpad && hid.layout.confidence);
-    assert(warnings == 0);
-    assert(strstr(logs, "read=report-descriptor"));
-    assert(strstr(logs, "GET_REPORT feature=contact-max"));
-    assert(strstr(logs, "GET_REPORT feature=button-type"));
-    assert(strstr(logs, "GET_REPORT feature=input-mode"));
-    assert(strstr(logs, "SET_REPORT feature=input-mode"));
-    check_setup_diagnostics(&hid);
-    check_frames(&hid.layout);
-    assert(hid_i2c_input_length((const uint8_t[]){2,0}, 2) == -EPROTO);
-    assert(!hid_touch_parse(&hid.layout, descriptor, sizeof(descriptor) - 1));
-    assert(!hid_touch_parse(&hid.layout, (const uint8_t[]){0xfe,3,0,0}, 4));
-    assert(!hid_touch_parse(&hid.layout, (const uint8_t[]){0xb4}, 1));
-    for (size_t size = 0; size < sizeof(descriptor); ++size)
-        (void)hid_touch_parse(&hid.layout, descriptor, size);
-    puts("PASS HID-over-I2C framing, extended feature IDs, parallel/hybrid touchpad reports and invalid input");
-    return 0;
+    transport = (struct i2c_hid){
+        .client = &client, .hid = &hid, .wHIDDescRegister = 0x20, .inbuf = input,
+    };
+    i2c_set_clientdata(&client, &transport);
+    check_reset_and_descriptor();
+    check_feature_and_input_reports();
+    puts("I2C HID descriptor, reset, feature transfer and IRQ input passed");
 }

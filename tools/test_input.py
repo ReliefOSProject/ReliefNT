@@ -15,13 +15,14 @@ class InputTests(unittest.TestCase):
             subprocess.run([
                 "clang", "-std=c11", "-O1", "-g", "-fsanitize=address,undefined",
                 "-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections",
-                "-Iinclude", "-Iinclude", "-Iinclude/uapi", "-Iinclude",
-                "tools/tests/evdev_led_test.c", "-o", executable,
+                "-Itools/tests/host-include", "-Iinclude", "-Iinclude/uapi",
+                "tools/tests/evdev_led_test.c", "tools/tests/host_spinlock_fixture.c",
+                "-o", executable,
             ], cwd=ROOT, check=True)
             subprocess.run([executable], cwd=ROOT, check=True, timeout=10)
 
 
-    def test_keyboard_irq_rejects_empty_and_auxiliary_output(self):
+    def test_legacy_irq_ack_and_timer_dispatch(self):
         with tempfile.TemporaryDirectory(prefix="reliefos-keyboard-irq-") as tmp:
             executable = str(Path(tmp) / "keyboard-irq")
             subprocess.run([
@@ -34,20 +35,20 @@ class InputTests(unittest.TestCase):
             subprocess.run([executable], cwd=ROOT, check=True, timeout=10)
 
 
-    def test_mouse_irq_leaves_interleaved_keyboard_bytes_for_irq1(self):
+    def test_controller_routes_interleaved_keyboard_and_mouse_bytes(self):
         with tempfile.TemporaryDirectory(prefix="reliefos-ps2-interleave-") as tmp:
             executable = str(Path(tmp) / "ps2-interleave")
             subprocess.run([
                 "cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-O1", "-g",
                 "-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections",
-                "-Iinclude", "-Iinclude", "-Iinclude/uapi",
-                "-Iinclude",
-                "tools/tests/ps2_interleaved_irq_test.c", "-o", executable,
+                "-Itools/tests/host-include", "-Iinclude", "-Iinclude/uapi",
+                "tools/tests/ps2_interleaved_irq_test.c", "tools/tests/host_spinlock_fixture.c",
+                "-o", executable,
             ], cwd=ROOT, check=True)
             subprocess.run([executable], cwd=ROOT, check=True, timeout=10)
 
 
-    def test_mouse_parameters_reach_auxiliary_port(self):
+    def test_ps2_and_vmware_mouse_packets(self):
         with tempfile.TemporaryDirectory(prefix="reliefos-mouse-") as tmp:
             executable = str(Path(tmp) / "mouse-init")
             subprocess.run([

@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 */
-#include <reliefnt/user_namespace.h>
+#include <linux/user_namespace.h>
 #include <linux/errno.h>
 #include <assert.h>
 #include <stdio.h>
@@ -25,9 +25,9 @@ void kernel_free(void *memory)
     free(memory);
 }
 
-static struct task root = {.cap_effective = ALL_CAPS};
+static struct task_struct root = {.cap_effective = ALL_CAPS};
 
-static struct user_namespace *create(const struct task *creator)
+static struct user_namespace *create(const struct task_struct *creator)
 {
     struct user_namespace *ns = NULL;
     assert(!user_namespace_create(creator, &ns) && ns);
@@ -35,7 +35,7 @@ static struct user_namespace *create(const struct task *creator)
 }
 
 static struct user_namespace_file open_control(struct user_namespace *ns,
-                                               const struct task *opener,
+                                               const struct task_struct *opener,
                                                enum user_namespace_file_kind kind)
 {
     struct user_namespace_file file;
@@ -43,7 +43,7 @@ static struct user_namespace_file open_control(struct user_namespace *ns,
     return file;
 }
 
-static int write_text(const struct user_namespace_file *file, const struct task *writer,
+static int write_text(const struct user_namespace_file *file, const struct task_struct *writer,
                       const char *text)
 {
     uint32_t length = strlen(text), written = 99;
@@ -98,7 +98,7 @@ static void test_maps_and_lifetime(void)
     struct user_namespace_file policy = open_control(ns, &root, USER_NAMESPACE_SETGROUPS);
     assert(write_text(&policy, &root, "deny\n") == -LINUX_EPERM);
     expect_text(&policy, "allow\n");
-    user_namespace_put(ns);
+    put_user_ns(ns);
     expect_text(&uid, "        10       1000          3\n         0        500          2\n");
     user_namespace_file_close(&uid);
     user_namespace_file_close(&gid);
@@ -133,7 +133,7 @@ static void test_validation_and_rollback(void)
     assert(!write_text(&file, &root, "\t0 0 4294967295 \r\n"));
     assert(user_namespace_id_to_kernel(ns, false, 4294967294u) == 4294967294u);
     assert(user_namespace_id_to_kernel(ns, false, UINT32_MAX) == UINT32_MAX);
-    user_namespace_file_close(&file); user_namespace_put(ns);
+    user_namespace_file_close(&file); put_user_ns(ns);
 
     ns = create(&root);
     file = open_control(ns, &root, USER_NAMESPACE_GID_MAP);
@@ -145,14 +145,14 @@ static void test_validation_and_rollback(void)
     assert(!write_text(&file, &root, lines));
     assert(user_namespace_id_from_kernel(ns, true, 339) == 339);
     assert(user_namespace_id_from_kernel(ns, true, 340) == UINT32_MAX);
-    user_namespace_file_close(&file); user_namespace_put(ns);
+    user_namespace_file_close(&file); put_user_ns(ns);
     assert(!allocations);
 }
 
 /* Opener credentials, parent authority and irreversible deny prevent ID escalation. */
 static void test_owner_authority(void)
 {
-    struct task owner = {.euid = 1000, .egid = 2000};
+    struct task_struct owner = {.euid = 1000, .egid = 2000};
     struct user_namespace *ns = create(&owner);
     struct user_namespace_file uid = open_control(ns, &owner, USER_NAMESPACE_UID_MAP);
     struct user_namespace_file gid = open_control(ns, &owner, USER_NAMESPACE_GID_MAP);
@@ -170,26 +170,26 @@ static void test_owner_authority(void)
     assert(!write_text(&gid, &owner, "0 2000 1\n"));
     assert(!user_namespace_may_setgroups(ns));
     expect_text(&policy, "deny\n");
-    struct task member = {.user_ns = ns, .euid = 1000, .egid = 2000, .cap_effective = ALL_CAPS};
+    struct task_struct member = {.user_ns = ns, .euid = 1000, .egid = 2000, .cap_effective = ALL_CAPS};
     struct user_namespace_file own = open_control(ns, &member, USER_NAMESPACE_UID_MAP);
     expect_text(&own, "         0       1000          1\n");
     struct user_namespace *nested = create(&member);
     struct user_namespace_file inherited = open_control(nested, &member, USER_NAMESPACE_SETGROUPS);
     expect_text(&inherited, "deny\n");
     assert(write_text(&inherited, &member, "allow\n") == -LINUX_EPERM);
-    user_namespace_file_close(&inherited); user_namespace_put(nested);
+    user_namespace_file_close(&inherited); put_user_ns(nested);
     user_namespace_file_close(&own); user_namespace_file_close(&policy);
-    user_namespace_file_close(&uid); user_namespace_file_close(&gid); user_namespace_put(ns);
+    user_namespace_file_close(&uid); user_namespace_file_close(&gid); put_user_ns(ns);
     assert(!allocations);
 
-    owner = (struct task){.euid = 1000, .egid = 1000};
+    owner = (struct task_struct){.euid = 1000, .egid = 1000};
     ns = create(&owner);
-    struct task unprivileged = {.euid = 2000};
+    struct task_struct unprivileged = {.euid = 2000};
     assert(user_namespace_file_open(ns, &unprivileged, USER_NAMESPACE_SETGROUPS, true, &policy) == -LINUX_EACCES);
     uid = open_control(ns, &root, USER_NAMESPACE_UID_MAP);
     assert(write_text(&uid, &unprivileged, "0 1234 2\n") == -LINUX_EPERM);
     assert(!write_text(&uid, &root, "0 1234 2\n"));
-    user_namespace_file_close(&uid); user_namespace_put(ns);
+    user_namespace_file_close(&uid); put_user_ns(ns);
     assert(!allocations);
 }
 
@@ -200,7 +200,7 @@ static void test_nested_maps_and_root_guard(void)
     struct user_namespace_file file = open_control(parent, &root, USER_NAMESPACE_UID_MAP);
     assert(!write_text(&file, &root, "0 1000 2\n5 2000 3\n"));
     user_namespace_file_close(&file);
-    struct task member = {.user_ns = parent, .euid = 1000, .egid = 2000, .cap_effective = ALL_CAPS};
+    struct task_struct member = {.user_ns = parent, .euid = 1000, .egid = 2000, .cap_effective = ALL_CAPS};
     struct user_namespace *child = create(&member);
     file = open_control(child, &member, USER_NAMESPACE_UID_MAP);
     assert(write_text(&file, &member, "0 1 2\n") == -LINUX_EPERM);
@@ -211,15 +211,15 @@ static void test_nested_maps_and_root_guard(void)
     assert(user_namespace_id_to_kernel(child, false, 2) == 2002);
     assert(user_namespace_id_from_kernel(child, false, 1000) == 10);
     expect_text(&file, "         0          5          3\n        10          0          1\n");
-    struct task own_member = {.user_ns = child, .euid = 2000, .cap_effective = ALL_CAPS};
+    struct task_struct own_member = {.user_ns = child, .euid = 2000, .cap_effective = ALL_CAPS};
     struct user_namespace_file own = open_control(child, &own_member, USER_NAMESPACE_UID_MAP);
     expect_text(&own, "         0          5          3\n        10          0          1\n");
     user_namespace_file_close(&own); user_namespace_file_close(&file);
-    user_namespace_put(child); user_namespace_put(parent);
+    put_user_ns(child); put_user_ns(parent);
 
-    struct task limited = {.cap_effective = ALL_CAPS & ~(UINT64_C(1) << CAP_SETFCAP)};
+    struct task_struct limited = {.cap_effective = ALL_CAPS & ~(UINT64_C(1) << CAP_SETFCAP)};
     child = create(&limited);
-    member = (struct task){.user_ns = child, .cap_effective = ALL_CAPS};
+    member = (struct task_struct){.user_ns = child, .cap_effective = ALL_CAPS};
     file = open_control(child, &member, USER_NAMESPACE_UID_MAP);
     assert(write_text(&file, &member, "0 0 1\n") == -LINUX_EPERM);
     assert(write_text(&file, &member, "0 1 1\n") == -LINUX_EPERM);
@@ -227,7 +227,7 @@ static void test_nested_maps_and_root_guard(void)
     file = open_control(child, &limited, USER_NAMESPACE_UID_MAP);
     assert(write_text(&file, &root, "0 0 1\n") == -LINUX_EPERM);
     assert(!write_text(&file, &limited, "0 42 1\n"));
-    user_namespace_file_close(&file); user_namespace_put(child);
+    user_namespace_file_close(&file); put_user_ns(child);
     assert(!allocations);
 }
 

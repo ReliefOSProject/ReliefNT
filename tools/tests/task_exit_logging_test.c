@@ -7,6 +7,17 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <linux/spinlock.h>
+
+/* Observe the scheduler's IRQ-excluding critical sections and the interleave
+ * injected immediately after one of them is released. */
+#ifndef PRESSURE_WAIT_FIXTURE
+static void fixture_spin_lock_irqsave(raw_spinlock_t *lock, unsigned long *flags);
+static void fixture_spin_unlock_irqrestore(raw_spinlock_t *lock, unsigned long flags);
+#undef raw_spin_lock_irqsave
+#define raw_spin_lock_irqsave(lock, flags) fixture_spin_lock_irqsave((lock), &(flags))
+#define raw_spin_unlock_irqrestore(lock, flags) fixture_spin_unlock_irqrestore((lock), (flags))
+#endif
 
 #ifndef TASK_EXIT_SCHED_SOURCE
 #define TASK_EXIT_SCHED_SOURCE "modules/scheduler.h"
@@ -32,6 +43,7 @@ static size_t console_log_len;
 
 static uint32_t fixture_current_cpu;
 static uint32_t fixture_online_cpus = 1;
+struct uts_namespace init_uts_ns = { .ns = { .count = REFCOUNT_INIT(2) } };
 uint64_t fixture_uptime_us;
 uint32_t smp_current_cpu(void) { return fixture_current_cpu; }
 uint32_t smp_cpu_count(void) { return fixture_online_cpus; }
@@ -50,11 +62,11 @@ uint64_t time_uptime_ms(void) { return 0; }
 
 #ifndef PRESSURE_WAIT_FIXTURE
 #ifdef RELIEFNT_FIXTURE_REAL_GROUPS
-extern struct kernel_spinlock cgroup_account_lock;
+extern raw_spinlock_t cgroup_account_lock;
 static bool account_locked;
 #endif
 
-void kernel_spin_lock_irqsave(struct kernel_spinlock *lock, uint64_t *flags)
+static void fixture_spin_lock_irqsave(raw_spinlock_t *lock, unsigned long *flags)
 {
 #ifdef RELIEFNT_FIXTURE_REAL_GROUPS
     assert(!account_locked);
@@ -72,7 +84,7 @@ void kernel_spin_lock_irqsave(struct kernel_spinlock *lock, uint64_t *flags)
     interrupts_enabled = false;
 }
 
-void kernel_spin_unlock_irqrestore(struct kernel_spinlock *lock, uint64_t flags)
+static void fixture_spin_unlock_irqrestore(raw_spinlock_t *lock, unsigned long flags)
 {
 #ifdef RELIEFNT_FIXTURE_REAL_GROUPS
     if (lock == &cgroup_account_lock) {
@@ -129,7 +141,7 @@ void console_log(enum console_log_level level, const char *format, ...)
 }
 
 #ifndef PRESSURE_REAL_SIGNAL
-int kernel_signal_fatal_pending(const struct task *task) { (void)task; return 0; }
+int kernel_signal_fatal_pending(const struct task_struct *task) { (void)task; return 0; }
 #endif
 #ifdef PRESSURE_REAL_SIGNAL
 static bool fixture_forbid_malloc;
@@ -154,7 +166,7 @@ void device_mapping_retire_end(struct device_mapping *mapping)
 /* The real SysV release returns immediately for an unattached VMA.  This
  * fixture exercises precisely that case; refuse an attached VMA rather than
  * modeling segment ownership.  File and device puts are unreachable here. */
-void sysv_shm_vma_release(struct task *task, struct task_vma *vma)
+void sysv_shm_vma_release(struct task_struct *task, struct task_vma *vma)
 { (void)task; if (vma && vma->sysv_shm_attachment) abort(); }
 void device_mapping_put(struct device_mapping *mapping)
 { (void)mapping; abort(); }
@@ -162,7 +174,7 @@ void task_file_put(struct task_file *description)
 { (void)description; abort(); }
 int storage_inode_put(struct storage_inode_ref *reference) { (void)reference; return 0; }
 #ifndef RELIEFNT_FIXTURE_REAL_GROUPS
-void task_groups_release(struct task *task) { (void)task; }
+void task_groups_release(struct task_struct *task) { (void)task; }
 #endif
 __attribute__((noreturn)) void bugcheck_panic(const char *message)
 {
@@ -186,9 +198,9 @@ void storage_drain_task_io(uint32_t pid)
 { (void)pid; assert(!scheduler_lock_depth); ++io_drains; }
 void storage_pause_task_io(uint32_t pid)
 { (void)pid; assert(!scheduler_lock_depth); }
-void syscall_record_lock_cancel(struct task *task) { (void)task; }
+void syscall_record_lock_cancel(struct task_struct *task) { (void)task; }
 #ifndef PRESSURE_WAIT_FIXTURE
-void kernel_wait_queue_remove(struct kernel_wait_queue *queue, struct task *task)
+void kernel_wait_queue_remove(struct kernel_wait_queue *queue, struct task_struct *task)
 { (void)queue; (void)task; }
 #endif
 #ifndef TASK_EXIT_REAL_POLL_QUEUE
@@ -196,25 +208,40 @@ void kernel_wait_queue_remove(struct kernel_wait_queue *queue, struct task *task
  * happen outside scheduler_lock because the production queue wakes tasks. */
 void kernel_poll_readiness_notify(void) { assert(!scheduler_lock_depth); }
 #endif
-uint64_t task_socket_cancel_receive(struct task *task) { (void)task; return 0; }
+uint64_t task_socket_cancel_receive(struct task_struct *task) { (void)task; return 0; }
 #ifndef TASK8_WAIT_FRAME_TEST
-void task_release_syscall_file(struct task *task) { (void)task; }
+void task_release_syscall_file(struct task_struct *task) { (void)task; }
 #endif
-void task_sysv_sem_exit(struct task *task) { (void)task; }
-void futex_task_exit(struct task *task) { (void)task; }
-void pty_process_session_exit(uint32_t tgid) { (void)tgid; }
-void syscall_release_task_files(struct task *task)
-{ (void)task; assert(!scheduler_lock_depth); ++file_releases; }
+void task_sysv_sem_exit(struct task_struct *task) { (void)task; }
+void futex_exit_release(struct task_struct *task) { assert(task); }
+void tty_exit_session(struct task_struct *task) { assert(!task->signal || !task->signal->tty); }
+void tty_kref_put(struct tty_struct *tty) { assert(!tty); }
+void device_vma_close(struct task_vma *vma) { assert(!vma->device_mapping); }
+#ifndef RELIEFNT_FIXTURE_REAL_GROUPS
+void exit_task_namespaces(struct task_struct *task) { assert(!task->nsproxy); }
+void put_mnt_ns(struct mnt_namespace *ns) { assert(!ns); }
+#endif
+void syscall_release_task_files(struct task_struct *task)
+{
+    assert(!scheduler_lock_depth);
+#ifdef RELIEFNT_FIXTURE_REAL_GROUPS
+    put_files_struct(task->files);
+    task->files = NULL;
+#else
+    (void)task;
+#endif
+    ++file_releases;
+}
 #ifdef PRESSURE_DESTROY_HOOK
 /** @brief Observe modeled address-space destruction at real last-holder cleanup.
  * @param as Borrowed MM immediately before the modeled destruction returns.
  */
-void pressure_destroy_hook(struct address_space *as);
+void pressure_destroy_hook(struct mm_struct *as);
 #endif
 /** @brief Model destruction, optionally observing the last-holder boundary.
  * @param as Borrowed MM destroyed by the real scheduler cleanup path.
  */
-void address_space_destroy(struct address_space *as)
+void address_space_destroy(struct mm_struct *as)
 {
 #ifdef PRESSURE_DESTROY_HOOK
     pressure_destroy_hook(as);
@@ -225,14 +252,14 @@ void address_space_destroy(struct address_space *as)
 
 void pty_process_exit(uint32_t pid) { (void)pid; }
 #ifndef PRESSURE_REAL_SIGNAL
-void kernel_signal_flush(struct task *task, bool process, uint64_t mask)
+void kernel_signal_flush(struct task_struct *task, bool process, uint64_t mask)
 {
     uint64_t *pending = process ? sched_task_process_pending(task) : &task->pending_signals;
     *pending &= ~mask;
 }
 void kernel_signal_timer_release(struct kernel_sigqueue_entry *entry, bool discard)
 { (void)discard; assert(!entry); }
-int kernel_signal_enqueue(struct task *task, bool process, int sig,
+int kernel_signal_enqueue(struct task_struct *task, bool process, int sig,
                           const struct linux_siginfo *info)
 {
     (void)info;
@@ -241,15 +268,15 @@ int kernel_signal_enqueue(struct task *task, bool process, int sig,
     return 0;
 }
 #endif
-int kernel_signal_queue_task(struct task *task, int signal_number)
+int kernel_signal_queue_task(struct task_struct *task, int signal_number)
 { (void)task; (void)signal_number; return 0; }
-int kernel_signal_queue_task_info(struct task *task, int sig,
+int kernel_signal_queue_task_info(struct task_struct *task, int sig,
                                   const struct linux_siginfo *info)
 { (void)task; (void)sig; (void)info; return 0; }
 #ifndef PRESSURE_REAL_SIGNAL
 bool kernel_signal_default_ignored(int sig) { (void)sig; return false; }
 #endif
-void task_sysv_sem_stop(struct task *task) { (void)task; }
+void task_sysv_sem_stop(struct task_struct *task) { (void)task; }
 
 static void reset_console_log(void)
 {
@@ -260,9 +287,9 @@ static void reset_console_log(void)
     console_log_buffer[0] = 0;
 }
 
-static struct task *fixture_task(uint32_t pid, const char *name)
+static struct task_struct *fixture_task(uint32_t pid, const char *name)
 {
-    struct task *task = calloc(1, sizeof(struct sched_task_object));
+    struct task_struct *task = calloc(1, sizeof(struct sched_task_object));
     assert(task);
     task->pid = pid;
     task->tgid = pid;
@@ -278,7 +305,7 @@ static struct task *fixture_task(uint32_t pid, const char *name)
     return task;
 }
 
-static void install_tasks(struct task **table, uint32_t count)
+static void install_tasks(struct task_struct **table, uint32_t count)
 {
     tasks = table;
     task_count = count;
@@ -314,7 +341,7 @@ static void check_one_exit_log(uint32_t pid, uint64_t code, const char *name)
     check(strstr(console_log_buffer, expected) != NULL, "exit snapshot pid/name/code");
 }
 
-static struct task *snapshot_task;
+static struct task_struct *snapshot_task;
 static void mutate_after_unlock(void)
 {
     snapshot_task->pid = 141;
@@ -331,11 +358,11 @@ static void repeat_after_unlock(void)
  * consumes the group leader. Exercise the real allocator and pidfd wait path. */
 static void check_retired_thread_usage(void)
 {
-    struct task *parent = fixture_task(60, "usage-parent");
-    struct task *leader = fixture_task(61, "usage-leader");
-    struct task *first = fixture_task(62, "usage-thread-1");
-    struct task *second = fixture_task(63, "usage-thread-2");
-    struct task *table[] = {parent, leader, first, second};
+    struct task_struct *parent = fixture_task(60, "usage-parent");
+    struct task_struct *leader = fixture_task(61, "usage-leader");
+    struct task_struct *first = fixture_task(62, "usage-thread-1");
+    struct task_struct *second = fixture_task(63, "usage-thread-2");
+    struct task_struct *table[] = {parent, leader, first, second};
     install_tasks(table, 4);
     current_task[0] = NULL;
     leader->parent_pid = parent->pid;
@@ -349,7 +376,7 @@ static void check_retired_thread_usage(void)
     first->cpu_system_ticks = 4 * RELIEFNT_TICK_HZ;
     second->cpu_user_ticks = 5 * RELIEFNT_TICK_HZ;
     second->cpu_system_ticks = 6 * RELIEFNT_TICK_HZ;
-    struct task_identity *identity;
+    struct pid *identity;
     uint64_t ino;
     sched_task_identity_bind(leader, sched_task_identity_prepare());
     identity = leader->identity_token;
@@ -363,9 +390,9 @@ static void check_retired_thread_usage(void)
 
     for (unsigned i = 0; i < 2; ++i) {
         uint64_t flags;
-        kernel_spin_lock_irqsave(&scheduler_lock, &flags);
-        struct task *recycled = alloc_task_slot();
-        kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
+        raw_spin_lock_irqsave(&scheduler_lock, flags);
+        struct task_struct *recycled = alloc_task_slot();
+        raw_spin_unlock_irqrestore(&scheduler_lock, flags);
         assert(recycled == (i == 0 ? first : second));
         recycled->pid = recycled->tgid = 70 + i;
         recycled->state = TASK_READY;
@@ -397,8 +424,8 @@ static void check_retired_thread_usage(void)
 
 int main(void)
 {
-    struct task *exiting = fixture_task(40, "fixture-exit");
-    struct task *exit_table[] = {exiting};
+    struct task_struct *exiting = fixture_task(40, "fixture-exit");
+    struct task_struct *exit_table[] = {exiting};
     install_tasks(exit_table, 1);
     current_pid[0] = exiting->pid;
 
@@ -422,8 +449,8 @@ int main(void)
     sched_exit(404, 0);
     check_log("unknown pid", 0);
 
-    struct task *remote = fixture_task(41, "remote-exit");
-    struct task *remote_table[] = {remote};
+    struct task_struct *remote = fixture_task(41, "remote-exit");
+    struct task_struct *remote_table[] = {remote};
     install_tasks(remote_table, 1);
     remote->running_cpu = 1;
     snapshot_task = remote;
@@ -444,8 +471,8 @@ int main(void)
     assert(remote->flags & TASK_FLAG_RESOURCES_RELEASED);
     assert(remote->exit_code == 26 && file_releases == 2 && io_drains == 2);
 
-    struct task *nested = fixture_task(42, "nested-exit");
-    struct task *nested_table[] = {nested};
+    struct task_struct *nested = fixture_task(42, "nested-exit");
+    struct task_struct *nested_table[] = {nested};
     install_tasks(nested_table, 1);
     snapshot_task = nested;
     after_scheduler_unlock = repeat_after_unlock;
@@ -455,8 +482,8 @@ int main(void)
     check_one_exit_log(42, 23, "nested-exit");
     assert(nested->exit_code == 24 && file_releases == 3 && io_drains == 3);
 
-    struct task *bounded = fixture_task(43, "bounded-exit");
-    struct task *bounded_table[] = {bounded};
+    struct task_struct *bounded = fixture_task(43, "bounded-exit");
+    struct task_struct *bounded_table[] = {bounded};
     char long_name[128];
     memset(long_name, 'x', sizeof(long_name));
     long_name[sizeof(long_name) - 1] = 0;
@@ -473,13 +500,13 @@ int main(void)
              "[reliefnt] scheduler task exited pid=43 name=%s code=27\n", truncated);
     check(strcmp(console_log_buffer, expected) == 0, "bounded NUL-terminated exit name");
 
-    struct task *waiter = fixture_task(50, "fixture-waiter");
-    struct task *child = fixture_task(51, "fixture-child");
+    struct task_struct *waiter = fixture_task(50, "fixture-waiter");
+    struct task_struct *child = fixture_task(51, "fixture-child");
     child->parent_pid = waiter->pid;
     child->parent_exit_signal = 17;
     child->state = TASK_EXITED;
     child->exit_code = 7;
-    struct task *wait_table[] = {waiter, child};
+    struct task_struct *wait_table[] = {waiter, child};
     install_tasks(wait_table, 2);
 
     const uint32_t child_pid = child->pid;
@@ -531,8 +558,8 @@ int main(void)
     /* Unlock must restore rather than unconditionally enable an IRQ-disabled
      * caller. The contract excludes scheduler-lock-induced console latency,
      * not interrupt suppression that the caller already owned. */
-    struct task *irq_disabled = fixture_task(52, "irq-disabled-caller");
-    struct task *irq_table[] = {irq_disabled};
+    struct task_struct *irq_disabled = fixture_task(52, "irq-disabled-caller");
+    struct task_struct *irq_table[] = {irq_disabled};
     install_tasks(irq_table, 1);
     reset_console_log();
     interrupts_enabled = false;

@@ -19,12 +19,13 @@ with tempfile.TemporaryDirectory(prefix="fat-async-read-", dir=temporary) as dir
     subprocess.run([
         "cc", "-std=c11", "-O1", "-g", "-fsanitize=address,undefined",
         "-fno-sanitize-recover=all", "--param=asan-globals=0", "-ffunction-sections", "-fdata-sections",
-        "-Wl,--gc-sections", "-DRELIEFOS_STORAGE_STANDALONE_TU", "-Iinclude", "-Iinclude/uapi",
+        "-Wl,--gc-sections", "-DRELIEFOS_STORAGE_STANDALONE_TU", "-D__KERNEL__",
+        "-Itools/tests/host-include", "-Iinclude", "-Iinclude/uapi",
         '-DRELIEFNT_FAT_NATIVE_SOURCE="' + str(args.native_source.resolve()) + '"',
         "-I" + str(ROOT / "fs/fat"),
         "-I" + str(ROOT / "block/core"), "tools/tests/fat_read_split_test.c",
         "block/core/storage_state.c", "block/core/device_number.c", "block/core/storage_state_data.c",
-        "block/device/registry.c", str(args.block_source.resolve()),
+        "block/device/registry.c", str(args.block_source.resolve()), "tools/tests/host_spinlock_fixture.c",
         "fs/fat/fat32_io.c", "fs/fat/fat32_name.c", "fs/fat/fat32_dir.c", "lib/text_utf16.c",
         "-o", str(binary),
     ], cwd=ROOT, check=True)

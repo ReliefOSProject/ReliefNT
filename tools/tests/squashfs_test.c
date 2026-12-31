@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include "../../block/core/storage_internal.h"
+#include <linux/kdev_t.h>
 #include <reliefnt/storage_context.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -128,16 +129,16 @@ static void good(const char *path, const unsigned char *data, size_t size, bool 
     check_xattrs(ops, &volume, &file, xattrs);
     CHECK(ops->lookup(&volume, &root, "hardlink", &other) == 0);
     CHECK(file.first_cluster == other.first_cluster && file.entry_id == other.entry_id);
-    struct linux_stat_abi status;
+    struct kstat status;
     CHECK(ops->stat(&volume, &file, &status) == 0);
-    CHECK(status.st_dev == 0x101 && status.st_ino == file.first_cluster && status.st_nlink == 2);
-    CHECK(status.st_mode == (LINUX_S_IFREG | 0640) && status.st_uid == 1234 && status.st_gid == 4321);
-    CHECK(status.mtime_sec == 1700000000 && status.st_size == (int64_t)size);
+    CHECK(status.dev == MKDEV(1, 1) && status.ino == file.first_cluster && status.nlink == 2);
+    CHECK(status.mode == (S_IFREG | 0640) && status.uid.val == 1234 && status.gid.val == 4321);
+    CHECK(status.mtime.tv_sec == 1700000000 && status.size == (int64_t)size);
     struct reliefos_permissions permissions;
     CHECK(ops->permissions(&volume, &file, &permissions, false) == 0);
     CHECK(permissions.mode == 0640 && permissions.uid == 1234 && permissions.gid == 4321);
     CHECK(ops->permissions(&volume, &file, &permissions, true) == -EROFS);
-    struct linux_statfs_abi fsstatus = {0};
+    struct kstatfs fsstatus = {0};
     CHECK(ops->statfs(&volume, &fsstatus) == 0 && fsstatus.f_type == 0x73717368 && fsstatus.f_bsize == 4096);
     unsigned char *buffer = malloc(size);
     uint32_t count;

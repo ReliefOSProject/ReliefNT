@@ -9,7 +9,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def main():
-    tmp = Path(os.environ.get("TMPDIR", str(Path(os.environ.get("TMPDIR", str(ROOT / "out" / "tmp"))))))
+    tmp = Path(os.environ.get("TMPDIR", ROOT / "out" / "tmp"))
     tmp.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="reliefos-vdso-time-", dir=tmp) as directory:
         binary = Path(directory) / "timekeeper-test"
@@ -20,11 +20,10 @@ def main():
                 "-pthread",
                 "-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections",
                 "-DRELIEFNT_TIME_HOST_TEST",
-                "-Iinclude", "-Iinclude",
-                "-Iinclude/uapi",
-                "-Iinclude",
+                "-Itools/tests/host-include", "-Iinclude", "-Iinclude/uapi",
                 "tools/tests/vdso_timekeeper_test.c",
                 "kernel/time/time_discipline.c",
+                "drivers/rtc/lib.c",
                 "-o", str(binary),
             ],
             cwd=ROOT,

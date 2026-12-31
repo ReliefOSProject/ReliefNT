@@ -9,7 +9,7 @@
 #include "paging_cpu_fixture.h"
 #include "../../arch/x86_64/mm/paging.c"
 #undef address_space_map_user_page
-bool address_space_map_user_page(struct address_space *, uint64_t, uint64_t, uint64_t);
+bool address_space_map_user_page(struct mm_struct *, uint64_t, uint64_t, uint64_t);
 #include "../../kernel/exec/vdso.c"
 
 __asm__(".pushsection .rodata\n"
@@ -26,7 +26,7 @@ static unsigned entropy;
 static int map_budget = -1;
 static bool fail_metadata;
 
-bool address_space_map_user_page(struct address_space *as, uint64_t address,
+bool address_space_map_user_page(struct mm_struct *as, uint64_t address,
                                  uint64_t physical, uint64_t flags)
 {
     if (!map_budget) return false;
@@ -110,9 +110,9 @@ void time_vdso_bind(struct reliefnt_vdso_data *data)
 
 /* The real sched VMA accessors only allocate metadata, not pages. The fixture
  * moves the extra store on growth, catching retained-pointer mistakes. */
-uint32_t sched_task_vma_capacity(const struct task *task)
+uint32_t sched_task_vma_capacity(const struct task_struct *task)
 { return SCHED_TASK_VMA_MAX + sched_task_mm(task)->vma_extra_count; }
-struct task_vma *sched_task_vma_at(struct task *task, uint32_t index)
+struct task_vma *sched_task_vma_at(struct task_struct *task, uint32_t index)
 {
     if (index < SCHED_TASK_VMA_MAX) return &task->vmas[index];
     index -= SCHED_TASK_VMA_MAX;
@@ -131,9 +131,9 @@ struct task_vma *sched_task_vma_at(struct task *task, uint32_t index)
     return &mm->vma_extra[index];
 }
 
-static struct task *new_task(void)
+static struct task_struct *new_task(void)
 {
-    struct task *task = calloc(1, sizeof(*task));
+    struct task_struct *task = calloc(1, sizeof(*task));
     assert(task);
     task->kind = TASK_KIND_USER;
     task->stack_top = RELIEFNT_USER_TOP - 4096;
@@ -141,7 +141,7 @@ static struct task *new_task(void)
     return task;
 }
 
-static void destroy_task(struct task *task)
+static void destroy_task(struct task_struct *task)
 {
     address_space_destroy(sched_task_as(task));
     free(task->vma_extra);
@@ -151,7 +151,7 @@ static void destroy_task(struct task *task)
 int main(void)
 {
     nx_enabled = true;
-    struct task *task = new_task();
+    struct task_struct *task = new_task();
     uint64_t ehdr = 123;
     unsigned before = live_pages();
     allocation_budget = 1;
@@ -183,7 +183,7 @@ int main(void)
         }
     }
     assert(found == 2);
-    struct address_space child = {0};
+    struct mm_struct child = {0};
     assert(address_space_clone_cow(sched_task_as(task), &child));
     assert(references(data) == 3 && references(text) == 3);
     assert(!address_space_handle_cow_fault(&child, ehdr - 4096));
@@ -194,7 +194,7 @@ int main(void)
     destroy_task(task);
     assert(references(data) == 1 && references(text) == 1);
 
-    struct task *other = new_task();
+    struct task_struct *other = new_task();
     /* Occupied VMA at the randomly selected address must never be overwritten. */
     other->vmas[0] = (struct task_vma){.used = 1, .start = ehdr - 4096, .end = ehdr + 4096};
     uint64_t next;
@@ -203,7 +203,7 @@ int main(void)
     assert(next + 4096 <= ehdr - 4096 || next - 4096 >= ehdr + 4096);
     destroy_task(other);
 
-    struct task *failed = new_task();
+    struct task_struct *failed = new_task();
     before = live_pages();
     allocation_budget = 0;
     ehdr = 123;

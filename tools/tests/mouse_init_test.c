@@ -1,112 +1,103 @@
+/* SPDX-License-Identifier: Apache-2.0 */
 #include <assert.h>
 #include <stdio.h>
+#include <linux/array_size.h>
+#include "../../drivers/input/mouse/psmouse-base.c"
+#include "../../drivers/input/mouse/vmmouse.c"
 
-#include "../../drivers/input/mouse/mouse_main.c"
+struct recorded_event {
+    struct input_dev *device;
+    unsigned int type, code;
+    int value;
+};
 
-void console_log(enum console_log_level level, const char *format, ...)
+static struct recorded_event events[16];
+static size_t event_count;
+static size_t vmware_packets_read;
+
+void input_event(struct input_dev *device, unsigned int type, unsigned int code, int value)
 {
-    (void)level;
-    (void)format;
-}
-
-static uint8_t aux_next;
-static uint8_t ack_pending;
-static uint8_t mouse_bytes[16];
-static unsigned mouse_count;
-static const uint8_t wheel_packets[] = {0x18, 56, 200, 1, 0x08, 0, 0, 0x0f};
-static unsigned packet_read = sizeof(wheel_packets);
-static int32_t wheel_events[2];
-static unsigned wheel_count;
-static unsigned motion_count;
-static struct input_vmmouse_packet vmware_packet;
-
-static uint8_t controller_inb(uint16_t port)
-{
-    if (port == PS2_STATUS)
-        return ack_pending || packet_read < sizeof(wheel_packets) ? 0x21 : 0;
-    if (port == PS2_DATA && packet_read < sizeof(wheel_packets))
-        return wheel_packets[packet_read++];
-    assert(port == PS2_DATA && ack_pending);
-    ack_pending = 0;
-    return 0xfa;
-}
-
-static void pointer_event(int32_t x, int32_t y, int32_t dx, int32_t dy, uint8_t buttons)
-{
-    assert(x == 0 && y == 0 && buttons == 0);
-    assert(dx == (motion_count ? 0 : -200));
-    assert(dy == (motion_count ? 0 : -200));
-    ++motion_count;
-}
-
-void input_push_vmmouse(const struct input_vmmouse_packet *packet)
-{
-    vmware_packet = *packet;
-}
-
-static void wheel_event(int32_t x, int32_t y, int32_t wheel, uint8_t buttons)
-{
-    (void)x; (void)y; (void)buttons;
-    assert(wheel_count < 2);
-    wheel_events[wheel_count++] = wheel;
-}
-
-static void controller_outb(uint16_t port, uint8_t value)
-{
-    if (port == PS2_COMMAND) {
-        assert(value == 0xd4);
-        aux_next = 1;
-        return;
+    assert(event_count < ARRAY_SIZE(events));
+    events[event_count++] = (struct recorded_event){device, type, code, value};
+    if (type == EV_KEY) {
+        if (value) set_bit(code, device->key);
+        else clear_bit(code, device->key);
     }
-    assert(port == PS2_DATA);
-    if (aux_next) {
-        assert(mouse_count < sizeof(mouse_bytes));
-        mouse_bytes[mouse_count++] = value;
+}
+
+unsigned long vmware_hypercall_slow(unsigned long command, unsigned long in1, unsigned long in3,
+                                    unsigned long in4, unsigned long in5, u32 *out1,
+                                    u32 *out2, u32 *out3, u32 *out4, u32 *out5)
+{
+    assert(!in3 && !in4 && !in5 && !out4 && !out5);
+    if (command == VMWARE_CMD_ABSPOINTER_STATUS) {
+        assert(!in1 && !out1 && !out2 && !out3);
+        return vmware_packets_read < 2 ? 4 : 0;
     }
-    /* Both devices ACK writes, so an ACK alone cannot prove routing. */
-    aux_next = 0;
-    ack_pending = 1;
+    assert(command == VMWARE_CMD_ABSPOINTER_DATA && in1 == 4 && out1 && out2 && out3);
+    assert(vmware_packets_read < 2);
+    if (vmware_packets_read++ == 0) {
+        *out1 = 65535;
+        *out2 = 32768;
+        *out3 = 0xff;
+        return VMMOUSE_LEFT_BUTTON;
+    }
+    *out1 = 25;
+    *out2 = 12;
+    *out3 = 3;
+    return VMMOUSE_RELATIVE_PACKET;
+}
+
+static void expect_event(size_t index, struct input_dev *dev,
+                         unsigned int type, unsigned int code, int value)
+{
+    assert(index < event_count && events[index].device == dev);
+    assert(events[index].type == type && events[index].code == code && events[index].value == value);
 }
 
 int main(void)
 {
-    static const struct reliefos_driver_kernel_api api = {
-        .inb = controller_inb, .outb = controller_outb,
-        .input_push_mouse = pointer_event, .input_push_mouse_wheel = wheel_event,
-    };
-    static const uint8_t expected[] = {0xe8, 3, 0xf3, 200, 0xf4};
-    kernel_api = &api;
-    assert(mouse_write_param(0xe8, 3));
-    assert(mouse_write_param(0xf3, 200));
-    assert(mouse_write_ack(0xf4));
-    if (mouse_count != sizeof(expected)) {
-        fprintf(stderr, "mouse received %u bytes, expected 5: parameters went to keyboard\n",
-                mouse_count);
-        return 1;
-    }
-    for (unsigned i = 0; i < sizeof(expected); ++i) assert(mouse_bytes[i] == expected[i]);
-    assert(vmware_axis_position(0, 1280) == 0);
-    assert(vmware_axis_position(65535, 1280) == 1279);
-    assert(vmware_axis_position(65535, 800) == 799);
-    assert(vmware_axis_position(32768, 1280) == 639);
-    assert(vmware_axis_position(65535, 1) == 0);
-    assert(vmware_axis_position(65535, 0) == 0);
-    assert(vmware_wheel_delta(3) == -3 && vmware_wheel_delta(0xfe) == 2);
-    state.x = state.y = 0;
-    packet_size = 4;
-    packet_read = 0;
-    mouse_hardware_poll();
-    assert(wheel_count == 2 && wheel_events[0] == -1 && wheel_events[1] == 1);
-    assert(motion_count == 2);
-    struct vmware_call_regs data = {.ebx = 65535, .ecx = 32768, .edx = 0xff};
-    vmware_publish_packet(&data, 1024, 768);
-    assert(vmware_packet.absolute && vmware_packet.absolute_x == 65535 &&
-           vmware_packet.absolute_y == 32768 && vmware_packet.wheel == 1);
-    assert(vmware_packet.motion.x == 1023 && vmware_packet.motion.y == 383);
-    data = (struct vmware_call_regs){.eax = VMMOUSE_RELATIVE_PACKET, .ebx = 25, .ecx = 12};
-    vmware_publish_packet(&data, 1024, 768);
-    assert(!vmware_packet.absolute && vmware_packet.motion.dx == 25 && vmware_packet.motion.dy == -12);
-    assert(vmware_packet.motion.x == 1023 && vmware_packet.motion.y == 371);
-    puts("Mouse initialization tests passed: command parameters reach the auxiliary port");
+    struct input_dev relative = {.id.product = PSMOUSE_IMEX};
+    struct psmouse mouse = {.dev = &relative, .pktsize = 4,
+                            .protocol_handler = psmouse_process_byte};
+    const u8 explorer_packet[] = {0x18, 56, 200, 1};
+    const u8 reverse_packet[] = {0x08, 0, 0, 0x0f};
+    const u8 intellimouse_packet[] = {0x08, 0, 0, 0xff};
+
+    for (size_t i = 0; i < ARRAY_SIZE(explorer_packet) - 1; ++i)
+        psmouse_receive_byte(&mouse.ps2dev, explorer_packet[i]);
+    assert(!event_count);
+    psmouse_receive_byte(&mouse.ps2dev, explorer_packet[3]);
+    assert(event_count == 9 && !mouse.pktcnt);
+    expect_event(0, &relative, EV_REL, REL_WHEEL, -1);
+    expect_event(6, &relative, EV_REL, REL_X, -200);
+    expect_event(7, &relative, EV_REL, REL_Y, -200);
+    expect_event(8, &relative, EV_SYN, SYN_REPORT, 0);
+
+    event_count = 0;
+    for (size_t i = 0; i < ARRAY_SIZE(reverse_packet); ++i)
+        psmouse_receive_byte(&mouse.ps2dev, reverse_packet[i]);
+    expect_event(0, &relative, EV_REL, REL_WHEEL, 1);
+    event_count = 0;
+    relative.id.product = PSMOUSE_IMPS;
+    for (size_t i = 0; i < ARRAY_SIZE(intellimouse_packet); ++i)
+        psmouse_receive_byte(&mouse.ps2dev, intellimouse_packet[i]);
+    expect_event(0, &relative, EV_REL, REL_WHEEL, 1);
+
+    struct input_dev absolute = {0};
+    struct vmmouse_data vmware = {.abs_dev = &absolute};
+    mouse.private = &vmware;
+    event_count = 0;
+    assert(vmmouse_process_byte(&mouse) == PSMOUSE_FULL_PACKET);
+    assert(event_count == 16);
+    expect_event(0, &absolute, EV_ABS, ABS_X, 65535);
+    expect_event(1, &absolute, EV_ABS, ABS_Y, 32768);
+    expect_event(2, &relative, EV_REL, REL_WHEEL, 1);
+    expect_event(3, &absolute, EV_KEY, BTN_LEFT, 1);
+    expect_event(8, &relative, EV_REL, REL_X, 25);
+    expect_event(9, &relative, EV_REL, REL_Y, -12);
+    expect_event(10, &relative, EV_REL, REL_WHEEL, -3);
+    expect_event(11, &absolute, EV_KEY, BTN_LEFT, 0);
+    puts("PS/2 and VMware mouse motion, wheel signs and device routing passed");
     return 0;
 }

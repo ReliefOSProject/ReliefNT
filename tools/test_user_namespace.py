@@ -11,7 +11,8 @@ with tempfile.TemporaryDirectory(prefix="reliefnt-user-namespace-") as directory
         "cc", "-std=c11", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
         "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
         "-fno-pie", "-no-pie", "-Iinclude", "-Iinclude/uapi",
-        "tools/tests/user_namespace_test.c", "kernel/sched/user_namespace.c",
+        "tools/tests/user_namespace_test.c", "kernel/user_namespace.c",
+        "tools/tests/user_namespace_fixture.c",
         "-o", executable,
     ], cwd=ROOT, check=True)
     subprocess.run([executable], cwd=ROOT, check=True, timeout=30)

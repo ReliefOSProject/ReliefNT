@@ -2,22 +2,28 @@
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <reliefnt/console.h>
 #include <reliefnt/smp.h>
 #include <reliefnt/vdso_data.h>
+#define sched_param kernel_sched_param
+#define sched_setscheduler kernel_sched_setscheduler
+#define timer_delete kernel_timer_delete
 #include "../../kernel/time/time.c"
+#undef timer_delete
+#undef sched_setscheduler
+#undef sched_param
 
-void kernel_poll_readiness_notify(void) { }
-
-static unsigned held;
+_Thread_local unsigned long test_irq_flags = 1UL << 9;
+static unsigned int preempt_depth;
 /** @brief Keep CPU-clock dispatch independent of the timekeeper fixture. */
 int sched_cpu_clock_get(int32_t clock, bool resolution, struct linux_timespec *value)
 {
     (void)clock;
     (void)resolution;
     (void)value;
-    assert(!held);
+    assert(!preempt_depth);
     return -LINUX_EINVAL;
 }
 
@@ -32,29 +38,30 @@ static int64_t expected_realtime_minus_monotonic_ns;
 
 uint64_t time_test_rdtsc(void) { return fake_tsc; }
 bool time_test_tsc_safe(void) { return fake_tsc_safe; }
-uint8_t x86_64_inb(uint16_t port)
+uint8_t inb(uint16_t port)
 { (void)port; assert(!"unexpected PIT/CMOS access in counter fixture"); return 0; }
-void x86_64_outb(uint8_t value, uint16_t port)
+void outb(uint8_t value, uint16_t port)
 { (void)value; (void)port; assert(!"unexpected PIT/CMOS access in counter fixture"); }
 
-void kernel_spin_lock_irqsave(struct kernel_spinlock *lock, uint64_t *flags)
+void preempt_count_add(int depth)
 {
-    (void)lock;
-    assert(held++ == 0);
-    *flags = 0;
+    assert(!preempt_depth && depth == 1);
+    preempt_depth += depth;
 }
-void kernel_spin_unlock_irqrestore(struct kernel_spinlock *lock, uint64_t flags)
+void preempt_count_sub(int depth)
 {
-    (void)lock;
-    (void)flags;
-    assert(held-- == 1);
+    assert(preempt_depth == 1 && depth == 1);
+    preempt_depth -= depth;
 }
-void sound_service_tick(void) { assert(!held); }
-void usb_poll(void) { assert(!held); }
-void sched_on_tick(void) { assert(!held); }
-void kthread_tick(void) { assert(!held); }
-void kernel_workqueue_tick(void) { assert(!held); }
-void console_display_tick(void) { assert(!held); }
+void queued_spin_lock_slowpath(struct qspinlock *lock, u32 value)
+{ (void)lock; (void)value; abort(); }
+void hrtimer_run_queues(void) { assert(!preempt_depth); }
+void run_local_timers(void) { assert(!preempt_depth); }
+void sched_on_tick(void) { assert(!preempt_depth); }
+void task_epoll_notify_fallback_sources(void) { assert(!preempt_depth); }
+void kernel_poll_readiness_notify(void) { assert(!preempt_depth); }
+void kthread_tick(void) { assert(!preempt_depth); }
+u64 clocksource_read_ns(void) { return 0; }
 void console_printf(const char *format, ...) { (void)format; }
 void console_log(enum console_log_level level, const char *format, ...)
 {
@@ -532,7 +539,7 @@ int main(void)
     time_on_tick();
     assert(data.clock_mode == RELIEFNT_VDSO_MODE_NONE);
 
-    assert(!held);
+    assert(!preempt_depth && !irqs_disabled());
     puts("PASS real timekeeper/vvar: continuous tick and adjtime, settime, coarse data, and unsafe fallback");
     return 0;
 }

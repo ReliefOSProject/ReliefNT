@@ -7,7 +7,10 @@
 #include "../../kernel/syscall/ipc/socket.c"
 #include "../../kernel/syscall/ipc/socket_batch.c"
 
-static struct task current;
+static struct nsproxy namespaces;
+static struct task_struct current = {.nsproxy = &namespaces};
+static struct task_file *received_file;
+static uint32_t received_flags;
 static struct unix_socket peers[2];
 static struct task_file endpoints[2], passed;
 #ifdef CONFIG_SWAP
@@ -17,18 +20,18 @@ static bool swap_replace_passed;
 static uint64_t readonly;
 static unsigned allocations;
 static long allocation_budget = -1;
-static unsigned pty_holds;
+static struct task_file passed_pty;
 static struct linux_timespec fixture_realtime = {100, 123456789};
 static bool netlink_credentials_fixture;
 static bool netlink_pktinfo_fixture;
 static unsigned netlink_receive_calls;
 static const struct ucred netlink_sender = {41, 1002, 3003};
 static bool interface_ioctl_expected;
-static struct net_namespace *interface_ioctl_scope;
+static struct net *interface_ioctl_scope;
 static uint32_t interface_ioctl_request;
 static uint64_t interface_ioctl_address;
 /** @brief Check UNIX ioctl dispatch without substituting interface policy. */
-int net_interface_ioctl(struct net_namespace *ns, uint32_t request, uint64_t address)
+int net_interface_ioctl(struct net *ns, uint32_t request, uint64_t address)
 {
     assert(interface_ioctl_expected && ns == interface_ioctl_scope);
     assert(request == interface_ioctl_request && address == interface_ioctl_address);
@@ -108,27 +111,6 @@ bool task_netlink_pktinfo(const struct task_file *file)
 int net_socket_error(int32_t h, bool c) { (void)h; (void)c; abort(); }
 int net_socket_recv(struct reliefos_net_socket_io *r, uint32_t p) { (void)r; (void)p; abort(); }
 int net_socket_send(struct reliefos_net_socket_io *r, uint32_t p) { (void)r; (void)p; abort(); }
-int task_pty_export_fd(struct task *task, int fd, struct task_pty_fd *out)
-{
-    (void)task;
-    if (fd != 0) return -LINUX_EBADF;
-    *out = (struct task_pty_fd){.used = 1, .pty_id = 7, .endpoint = TASK_PTY_ENDPOINT_SLAVE};
-    ++pty_holds;
-    return 0;
-}
-void task_pty_release_entry(struct task_pty_fd *entry)
-{
-    if (!entry || !entry->used) return;
-    assert(entry->pty_id == 7 && entry->endpoint == TASK_PTY_ENDPOINT_SLAVE && pty_holds);
-    --pty_holds;
-    *entry = (struct task_pty_fd){0};
-}
-int task_pty_import_fd(struct task *task, const struct task_pty_fd *source, uint32_t flags)
-{
-    (void)task; (void)flags;
-    assert(source->pty_id == 7 && pty_holds);
-    return 7;
-}
 void *kernel_malloc(size_t size)
 {
     if (allocation_budget == 0) return NULL;
@@ -138,9 +120,9 @@ void *kernel_malloc(size_t size)
     return p;
 }
 void kernel_free(void *p) { if (p) { assert(allocations); --allocations; free(p); } }
-struct task *sched_current_task(void) { return &current; }
+struct task_struct *sched_current_task(void) { return &current; }
 uint32_t sched_current_pid(void) { return current.pid; }
-struct task *sched_find(uint32_t pid) { return pid == current.pid ? &current : NULL; }
+struct task_struct *sched_find(uint32_t pid) { return pid == current.pid ? &current : NULL; }
 uint64_t time_ticks(void) { return 100; }
 int time_clock_get(int32_t id, struct linux_timespec *out)
 {
@@ -158,9 +140,9 @@ bool user_range_ok(uint64_t p, uint64_t size) {
 int user_range_readable(uint64_t p, uint64_t size)
 { return user_range_ok(p, size) ? 0 : -LINUX_EFAULT; }
 bool user_range_writable(uint64_t p, uint64_t size) { return user_range_ok(p, size) && p != readonly; }
-int user_copy_to_task(struct task *task, uint64_t p, const void *source, uint64_t size)
+int user_copy_to_task(struct task_struct *task, uint64_t p, const void *source, uint64_t size)
 { assert(task == &current); if (!user_range_writable(p, size)) return -LINUX_EFAULT; memcpy((void *)p, source, size); return 0; }
-int user_copy_from_task(struct task *task, void *destination, uint64_t p, uint64_t size)
+int user_copy_from_task(struct task_struct *task, void *destination, uint64_t p, uint64_t size)
 {
     assert(task == &current);
     if (!user_range_ok(p, size)) return -LINUX_EFAULT;
@@ -170,31 +152,69 @@ int user_copy_from_task(struct task *task, void *destination, uint64_t p, uint64
 struct kernel_object_table *kernel_objects(void) { return NULL; }
 void *kernel_object_lookup(struct kernel_object_table *table, uint32_t id, enum kernel_object_type type)
 { (void)table; assert(type == KERNEL_OBJECT_SOCKET); return id >= 1 && id <= 2 ? &peers[id - 1] : NULL; }
-struct task_file *task_file_for_fd(struct task *task, int fd)
+struct task_file *task_file_for_fd(struct task_struct *task, int fd)
 {
     (void)task;
 #ifdef CONFIG_SWAP
     if(fd==5 && swap_replace_passed)return &passed_replacement;
 #endif
+    if (fd == 0)
+        return &passed_pty;
+    if (fd == 6)
+        return received_file;
     return fd == 3 ? &endpoints[0] : fd == 4 ? &endpoints[1] : fd == 5 ? &passed : NULL;
 }
-struct task_file *task_file_for_io(struct task *task, int fd)
+struct task_file *task_file_for_io(struct task_struct *task, int fd)
 { return task->syscall_file ? task->syscall_file : task_file_for_fd(task, fd); }
-struct task_file *task_file_get(struct task_file *file) { ++file->references; return file; }
-void task_file_put(struct task_file *file) { assert(file->references); --file->references; }
-int task_file_reference(struct task_file *destination, struct task_file *source)
-{ *destination = (struct task_file){.used = 1, .description = task_file_get(source)}; return 0; }
-int task_allocate_fd(struct task *task, int minimum, struct task_file **slot)
-{ assert(minimum == 0); *slot = &task->files[0]; return 6; }
-/* This fixture does not reserve real OFDs; accounting is covered by descriptors. */
-void proc_account_file(int delta) { (void)delta; abort(); }
-struct task_file *task_descriptor_for_fd(struct task *task, int fd) { assert(fd == 6); return &task->files[0]; }
-void clear_task_file(struct task_file *file) { task_file_put(file->description); *file = (struct task_file){0}; }
-int kernel_wait_queue_add(struct kernel_wait_queue *queue, struct task *task)
+
+int sched_task_fs_join_namespace(struct task_struct *task, struct mnt_namespace *ns)
+{
+    (void)task;
+    (void)ns;
+    abort();
+}
+
+struct task_file *task_file_get(struct task_file *file)
+{
+    assert(file_count(&file->filp) > 0);
+    atomic_long_inc(&file->filp.f_count);
+    return file;
+}
+
+void task_file_put(struct task_file *file)
+{
+    assert(file_count(&file->filp) > 1);
+    atomic_long_dec(&file->filp.f_count);
+}
+
+int task_install_fd_reference(struct task_struct *task, int minimum, struct task_file *source,
+                              uint32_t flags)
+{
+    assert(task == &current && minimum == 0 && !received_file);
+    received_file = task_file_get(source);
+    received_flags = flags;
+    return 6;
+}
+
+int task_fd_set_descriptor_flags(struct task_struct *task, int fd, uint32_t flags)
+{
+    assert(task == &current && fd == 6 && received_file);
+    received_flags = flags;
+    return 0;
+}
+
+static void clear_received_file(void)
+{
+    task_file_put(received_file);
+    received_file = NULL;
+    received_flags = 0;
+}
+
+int kernel_wait_queue_add(struct kernel_wait_queue *queue, struct task_struct *task)
 { task->waiting_queue = queue; return 0; }
 uint32_t kernel_wait_queue_wake_all(struct kernel_wait_queue *queue)
 { if (current.waiting_queue == queue) { current.waiting_queue = NULL; current.state = TASK_READY; return 1; } return 0; }
-void kernel_wait_queue_remove(struct kernel_wait_queue *queue, struct task *task)
+void kernel_wait_queue_remove(struct kernel_wait_queue *queue, struct task_struct *task)
 { if (task->waiting_queue == queue) task->waiting_queue = NULL; }
 /* Socket-only fixture cannot own physical storage commands. */
 void storage_drain_task_io(uint32_t pid){assert(pid==current.pid);}
@@ -288,7 +308,7 @@ static void check_unix_timestamps(void)
     assert(stamp.tv_sec == 102 && stamp.tv_usec == 234567 && !allocations);
 
     peers[1].passcred = 1;
-    passed = (struct task_file){.used = 1, .references = 1};
+    passed = (struct task_file){.used = 1, .filp.f_count = ATOMIC_LONG_INIT(1)};
     unsigned char outgoing[CMSG_SPACE(sizeof(int))] __attribute__((aligned(8))) = {0};
     header = (void *)outgoing;
     *header = (struct cmsghdr){CMSG_LEN(sizeof(int)), SOL_SOCKET, SCM_RIGHTS};
@@ -306,9 +326,9 @@ static void check_unix_timestamps(void)
     header = CMSG_NXTHDR(&receive.msg_hdr, header);
     assert(header && header->cmsg_type == SCM_RIGHTS);
     memcpy(&fd, CMSG_DATA(header), sizeof(fd));
-    assert(fd == 6 && current.files[0].description == &passed);
-    clear_task_file(&current.files[0]);
-    assert(passed.references == 1 && !allocations);
+    assert(fd == 6 && received_file == &passed);
+    clear_received_file();
+    assert(file_count(&passed.filp) == 1 && !allocations);
 
     peers[1].passcred = 0;
     for (unsigned capacity = 0; capacity <= 32; capacity += 8) {
@@ -375,7 +395,7 @@ static void check_unix_stream_outq(void)
 /** @brief Publish nonidentity UID/GID maps through the actual proc controls. */
 static struct user_namespace *socket_test_user_namespace(void)
 {
-    struct task root = {.cap_effective = UINT64_MAX};
+    struct task_struct root = {.cap_effective = UINT64_MAX};
     struct user_namespace *ns = NULL;
     struct user_namespace_file control;
     uint32_t written;
@@ -395,6 +415,7 @@ static void check_namespace_credentials(void)
 {
     assert(!allocations);
     struct user_namespace *ns = socket_test_user_namespace();
+    const unsigned namespace_allocations = allocations;
     current.user_ns = ns;
     current.uid = 1000; current.euid = 1001; current.suid = 1002;
     current.gid = 3000; current.egid = 3001; current.sgid = 3002;
@@ -429,7 +450,7 @@ static void check_namespace_credentials(void)
         bool explicit;
         current.cap_effective = cases[i].caps;
         assert(unix_message_rights(&current, &message, &rights, &credentials, &explicit) == cases[i].error);
-        assert(!rights && allocations == 3);
+        assert(!rights && allocations == namespace_allocations);
         if (!cases[i].error)
             assert(explicit && credentials.pid == 10 && credentials.uid == cases[i].uid &&
                    credentials.gid == cases[i].gid);
@@ -494,7 +515,7 @@ static void check_namespace_credentials(void)
     }
     netlink_credentials_fixture = false;
     current.user_ns = NULL;
-    user_namespace_put(ns);
+    put_user_ns(ns);
     assert(!allocations);
     puts("PASS namespace socket credentials: input authority, overflow, PEEK snapshots, peer and netlink copyout");
 }
@@ -566,12 +587,14 @@ static void check_netlink_packet_info(void)
 static void check_interface_ioctl_scope(void)
 {
     assert(!allocations);
-    struct net_namespace *creating, *receiving;
-    assert(!net_namespace_create(NULL, &creating));
-    assert(!net_namespace_create(NULL, &receiving));
-    peers[0].net_ns = net_namespace_get(creating);
-    net_namespace_put(creating);
-    current.net_ns = receiving;
+    struct net *creating, *receiving;
+    creating = copy_net_ns(CLONE_NEWNET, NULL, NULL);
+    assert(!IS_ERR(creating));
+    receiving = copy_net_ns(CLONE_NEWNET, NULL, NULL);
+    assert(!IS_ERR(receiving));
+    peers[0].net_ns = get_net(creating);
+    put_net(creating);
+    namespaces.net_ns = receiving;
     struct ifreq request = {0};
     for (unsigned i = 0; i < 2; ++i) {
         interface_ioctl_scope = i ? NULL : creating;
@@ -582,11 +605,12 @@ static void check_interface_ioctl_scope(void)
                -LINUX_EOPNOTSUPP);
         assert(!interface_ioctl_expected);
     }
-    net_namespace_put(peers[0].net_ns);
+    put_net(peers[0].net_ns);
     peers[0].net_ns = NULL;
-    current.net_ns = NULL;
-    net_namespace_put(receiving);
+    namespaces.net_ns = NULL;
+    put_net(receiving);
     interface_ioctl_scope = NULL;
+    net_namespace_reap();
     assert(!allocations);
     puts("PASS UNIX interface ioctl dispatch: moved caller and retained socket network scope");
 }
@@ -624,7 +648,7 @@ int main(void)
         peers[i] = (struct unix_socket){.used = 1, .refs = 1, .handle = i + 1,
             .type = SOCK_DGRAM, .state = UNIX_SOCKET_CONNECTED, .peer_handle = 2 - i,
             .receive_timeout = UINT64_MAX, .send_timeout = UINT64_MAX};
-        endpoints[i] = (struct task_file){.used = 1, .references = 1, .aux = i + 1,
+        endpoints[i] = (struct task_file){.used = 1, .filp.f_count = ATOMIC_LONG_INIT(1), .aux = i + 1,
             .flags = TASK_FILE_FLAG_SOCKET | TASK_FILE_FLAG_SOCKET_UNIX | RELIEFOS_O_RDWR};
     }
     check_interface_ioctl_scope();
@@ -692,24 +716,24 @@ int main(void)
     assert(batch(false, sends, 1, MSG_NOSIGNAL) == 1);
     assert(batch(true, receives, 1, MSG_DONTWAIT) == -LINUX_EFAULT && !peers[1].packet_count);
     rx[0].iov_base = good_buffer;
-    passed = (struct task_file){.used = 1, .references = 1};
+    passed = (struct task_file){.used = 1, .filp.f_count = ATOMIC_LONG_INIT(1)};
     unsigned char ancillary[CMSG_SPACE(sizeof(int))] __attribute__((aligned(8))) = {0};
     struct cmsghdr *header = (void *)ancillary;
     *header = (struct cmsghdr){CMSG_LEN(sizeof(int)), SOL_SOCKET, SCM_RIGHTS};
     int fd = 5;
     memcpy(CMSG_DATA(header), &fd, sizeof(fd));
     sends[0].msg_hdr.msg_control = ancillary; sends[0].msg_hdr.msg_controllen = sizeof(ancillary);
-    assert(batch(false, sends, 1, MSG_NOSIGNAL) == 1 && passed.references == 2 && passed.scm_references == 1);
+    assert(batch(false, sends, 1, MSG_NOSIGNAL) == 1 && file_count(&passed.filp) == 2 && passed.scm_references == 1);
     unsigned char control[32] __attribute__((aligned(8)));
     receives[0].msg_hdr.msg_control = control; receives[0].msg_hdr.msg_controllen = sizeof(control);
     assert(batch(true, receives, 1, MSG_CMSG_CLOEXEC) == 1);
     header = (void *)control;
     memcpy(&fd, CMSG_DATA(header), sizeof(fd));
-    assert(fd == 6 && current.files[0].description == &passed && current.files[0].fd_flags == RELIEFOS_FD_CLOEXEC);
+    assert(fd == 6 && received_file == &passed && received_flags == RELIEFOS_FD_CLOEXEC);
     assert(receives[0].msg_hdr.msg_flags & MSG_CMSG_CLOEXEC);
-    assert(passed.references == 2 && !passed.scm_references);
-    clear_task_file(&current.files[0]);
-    assert(passed.references == 1 && !allocations);
+    assert(file_count(&passed.filp) == 2 && !passed.scm_references);
+    clear_received_file();
+    assert(file_count(&passed.filp) == 1 && !allocations);
     /* A stream batch stops after a short send and retains the unsent slots. */
     peers[0].type = peers[1].type = SOCK_STREAM;
     peers[1].receive_lowwater = 1;
@@ -735,7 +759,7 @@ int main(void)
     assert(batch(true, receives, 1, MSG_WAITALL | MSG_CMSG_CLOEXEC) == 1);
     assert(receives[0].msg_len == 3 && receives[0].msg_hdr.msg_controllen == 0);
     assert(receives[0].msg_hdr.msg_flags == MSG_CMSG_CLOEXEC && !allocations);
-    assert(!current.socket_receive_file && endpoints[1].references == 1);
+    assert(!current.socket_receive_file && file_count(&endpoints[1].filp) == 1);
     peers[0].shutdown_write = 0;
     peers[1].receive_timeout = 1;
     current.socket_io_deadline = 0;
@@ -751,6 +775,9 @@ int main(void)
     struct cmsghdr *pty_header = (void *)pty_control;
     *pty_header = (struct cmsghdr){.cmsg_len = CMSG_LEN(sizeof(int)),
         .cmsg_level = SOL_SOCKET, .cmsg_type = SCM_RIGHTS};
+    passed_pty = (struct task_file){
+        .used = 1, .filp.f_count = ATOMIC_LONG_INIT(1), .node.type = RELIEFOS_FS_TYPE_DEVICE,
+    };
     int input_fd = 0;
     memcpy(CMSG_DATA(pty_header), &input_fd, sizeof(input_fd));
     struct msghdr pty_message = {.msg_control = pty_control, .msg_controllen = sizeof(pty_control)};
@@ -758,24 +785,27 @@ int main(void)
     struct ucred credential;
     bool explicit;
     assert(unix_message_rights(&current, &pty_message, &held, &credential, &explicit) == 0);
-    assert(held && held->count == 1 && !held->files[0] && pty_holds == 1);
+    assert(held && held->count == 1 && held->files[0] == &passed_pty && file_count(&passed_pty.filp) == 2);
     unix_rights_free(held);
-    assert(!pty_holds && !allocations);
+    assert(file_count(&passed_pty.filp) == 1 && !allocations);
     input_fd = 12345;
     memcpy(CMSG_DATA(pty_header), &input_fd, sizeof(input_fd));
     assert(unix_message_rights(&current, &pty_message, &held, &credential, &explicit) == -LINUX_EBADF);
-    assert(!held && !pty_holds && !allocations);
+    assert(!held && file_count(&passed_pty.filp) == 1 && !allocations);
     input_fd = 0;
     memcpy(CMSG_DATA(pty_header), &input_fd, sizeof(input_fd));
     sends[0].msg_hdr.msg_control = pty_control;
     sends[0].msg_hdr.msg_controllen = sizeof(pty_control);
     receives[0].msg_hdr.msg_control = control;
     receives[0].msg_hdr.msg_controllen = sizeof(control);
-    assert(batch(false, sends, 1, MSG_NOSIGNAL) == 1 && pty_holds == 1);
+    assert(batch(false, sends, 1, MSG_NOSIGNAL) == 1 && file_count(&passed_pty.filp) == 2);
     assert(batch(true, receives, 1, MSG_DONTWAIT | MSG_CMSG_CLOEXEC) == 1);
     int received_pty;
     memcpy(&received_pty, CMSG_DATA((struct cmsghdr *)control), sizeof(received_pty));
-    assert(received_pty == 7 && !pty_holds && !allocations);
+    assert(received_pty == 6 && received_file == &passed_pty && received_flags == RELIEFOS_FD_CLOEXEC);
+    assert(file_count(&passed_pty.filp) == 2 && !passed_pty.scm_references);
+    clear_received_file();
+    assert(file_count(&passed_pty.filp) == 1 && !allocations);
     current.uid = current.euid = current.suid = 0;
     current.gid = current.egid = current.sgid = 0;
     const struct { uint64_t caps; struct ucred sent; int error; } credential_cases[] = {
@@ -811,8 +841,8 @@ int main(void)
 /* Real counted UNIX address parsing runs in this fixture. Only filesystem
  * endpoint resolution is outside its scope and must abort if ever reached;
  * actual inode/DAC/bind cases live in mount_backend_test and the native probe. */
-int syscall_unix_path(struct vfs_namespace *ns,struct task *task,const char *name,
-                          int mode,struct vfs_path *out)
+int syscall_unix_path(struct mnt_namespace *ns,struct task_struct *task,const char *name,
+                          int mode,struct path *out)
 { (void)ns;(void)task;(void)name;(void)mode;(void)out;abort(); }
 
 /* These socket/return fixtures never create an executable guard. Scope

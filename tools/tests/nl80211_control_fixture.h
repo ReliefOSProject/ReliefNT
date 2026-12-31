@@ -268,7 +268,7 @@ static unsigned wireless_scan_receive(int fd, const struct net_wlan_station *sta
  */
 static void wireless_supplicant_requests(int fd, struct net_interface *iface)
 {
-    struct task saved = current;
+    struct task_struct saved = current;
     current.cap_effective = 1ULL << CAP_NET_ADMIN;
     struct {
         struct nlmsghdr header;
@@ -602,7 +602,7 @@ static void wireless_key_requests(int fd, struct net_interface *iface)
 static void check_wireless_connection(void)
 {
     unsigned baseline = allocations;
-    struct task saved = current;
+    struct task_struct saved = current;
     current.cap_effective = 1ULL << CAP_NET_ADMIN;
     struct net_interface *iface = net_interface_get(NULL, 2);
     assert(iface && !iface->wlan && iface->up);
@@ -713,7 +713,7 @@ static void check_wireless_connection(void)
 static void check_wireless_security(void)
 {
     unsigned baseline = allocations;
-    struct task saved = current;
+    struct task_struct saved = current;
     current.cap_effective = 1ULL << CAP_NET_ADMIN;
     wireless_admit = true;
     struct net_interface *iface = net_interface_get(NULL, 2);
@@ -909,7 +909,7 @@ static void wireless_auth_put(struct wireless_auth_message *message, uint16_t ty
 static void check_wireless_external_auth(void)
 {
     unsigned baseline = allocations;
-    struct task saved = current;
+    struct task_struct saved = current;
     current.cap_effective = 1ULL << CAP_NET_ADMIN;
     wireless_admit = true;
     struct net_interface *iface = net_interface_get(NULL, 2);
@@ -1064,7 +1064,7 @@ static void check_wireless_external_auth(void)
 static void check_wireless_key_lifetime(void)
 {
     unsigned baseline = allocations;
-    struct task saved = current;
+    struct task_struct saved = current;
     current.cap_effective = 1ULL << CAP_NET_ADMIN;
     wireless_admit = true;
     struct net_interface *iface = net_interface_get(NULL, 2);

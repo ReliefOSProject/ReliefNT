@@ -3,12 +3,10 @@
 #include <stdio.h>
 #include "../../kernel/time/time.c"
 
-void kernel_poll_readiness_notify(void) { }
-static unsigned held;
 /** @brief Supply scheduler-owned CPU times and check timekeeper lock ordering. */
 int sched_cpu_clock_get(int32_t clock, bool resolution, struct linux_timespec *value)
 {
-    assert(!held);
+    assert(!raw_spin_is_locked(&clock_lock));
     if (clock != LINUX_CLOCK_PROCESS_CPUTIME_ID &&
         clock != LINUX_CLOCK_THREAD_CPUTIME_ID)
         return -LINUX_EINVAL;
@@ -18,17 +16,14 @@ int sched_cpu_clock_get(int32_t clock, bool resolution, struct linux_timespec *v
     }
     return 0;
 }
-void kernel_spin_lock_irqsave(struct kernel_spinlock *lock, uint64_t *flags)
-{ (void)lock; assert(held++ == 0); *flags=0; }
-void kernel_spin_unlock_irqrestore(struct kernel_spinlock *lock, uint64_t flags)
-{ (void)lock; (void)flags; assert(held-- == 1); }
-void usb_poll(void) { assert(!held); }
-void sched_on_tick(void) { assert(!held); }
-void kthread_tick(void) { assert(!held); }
-void kernel_workqueue_tick(void) { assert(!held); }
-void sound_service_tick(void) { assert(!held); }
+void hrtimer_run_queues(void) { assert(!raw_spin_is_locked(&clock_lock)); }
+void run_local_timers(void) { assert(!raw_spin_is_locked(&clock_lock)); }
+void sched_on_tick(void) { assert(!raw_spin_is_locked(&clock_lock)); }
+void kthread_tick(void) { assert(!raw_spin_is_locked(&clock_lock)); }
+void kernel_poll_readiness_notify(void) { assert(!raw_spin_is_locked(&clock_lock)); }
 /* This existing test covers the PIT discipline; the dedicated vDSO fixture
  * exercises trusted TSC interpolation with a controlled counter. */
+u64 clocksource_read_ns(void) { return 0; }
 uint32_t smp_cpu_count(void) { return 2; }
 bool smp_cpu_online(uint32_t cpu) { return cpu < 2; }
 void console_printf(const char *format, ...) { (void)format; }
@@ -65,6 +60,6 @@ int main(void)
     assert(time_clock_get(LINUX_CLOCK_REALTIME,&wall)==0);
     assert(wall.tv_sec==1700000101 && wall.tv_nsec==10004999);
     assert(time_set_wall_clock_ns(1700000100,1000000000)==-1);
-    assert(!held);
+    assert(!raw_spin_is_locked(&clock_lock) && !preempt_count());
     puts("PASS real timekeeper: disciplined realtime/monotonic, unchanged RAW, atomic steps and lock boundaries");
 }

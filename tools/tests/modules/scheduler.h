@@ -2,6 +2,7 @@
 #ifndef RELIEFNT_TEST_MODULE_SCHEDULER_H
 #define RELIEFNT_TEST_MODULE_SCHEDULER_H
 #include <reliefnt/types.h>
+#include <linux/fcntl.h>
 #ifndef RELIEFNT_TEST_SCHED_CLOCK
 /* Most scheduler fixtures deliberately model the legacy clock fallback. */
 bool power_acpi_pm_timer_read(uint32_t *count, uint32_t *mask)
@@ -25,9 +26,9 @@ static void fixture_exec_other_exit(uint32_t pid, uint64_t code);
 #include "../../../kernel/sched/fair.c"
 #include "../../../kernel/sched/fs.c"
 #include "../../../kernel/sched/identity.c"
-#include "../../../kernel/sched/user_namespace.c"
-#include "../../../kernel/init/uts.c"
-#include "../../../net/namespace/namespace.c"
+#include "../../../kernel/user_namespace.c"
+#include "../../../kernel/utsname.c"
+#include "../../../net/core/net_namespace.c"
 #include "../../../net/ipv6/state.c"
 #include "../../../kernel/sched/user_namespace_task.c"
 #include "../../../kernel/sched/tables.c"

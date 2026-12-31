@@ -10,6 +10,9 @@
 #include <reliefnt/text_stream.h>
 #include <linux/poll.h>
 #include "../../fs/cgroup/internal.h"
+#include "../../fs/mount.h"
+#include <linux/mnt_namespace.h>
+#include <linux/fdtable.h>
 
 static bool fail_clone_setup;
 
@@ -17,41 +20,41 @@ static bool fail_clone_setup;
 uint64_t mm_total_memory_kib(void) { return 65536; }
 uint64_t time_ticks(void) { return scheduler_ticks; }
 /** @brief Give each modeled address space a nonzero root; no pages are accessed. */
-bool address_space_create(struct address_space *as)
+bool address_space_create(struct mm_struct *as)
 { as->cr3 = 0x2000; return true; }
 /** @brief Count fixture-owned mapped pages for memory.current assertions. */
-uint64_t address_space_user_resident_kib(const struct address_space *as)
+uint64_t address_space_user_resident_kib(const struct mm_struct *as)
 { return as ? as->user_page_count * 4 : 0; }
 /** @brief Accept only a stack on a created address space. */
-bool address_space_map_user_stack(struct address_space *as, uint64_t top)
+bool address_space_map_user_stack(struct mm_struct *as, uint64_t top)
 { assert(as->cr3 && top); return true; }
 /** @brief Model successful MM duplication; fork still runs its real scheduler path. */
-bool address_space_clone_cow(struct address_space *from, struct address_space *to)
+bool address_space_clone_cow(struct mm_struct *from, struct mm_struct *to)
 { assert(from->cr3 && !to->cr3); return address_space_create(to); }
 /** @brief Supply a generation without allocating a host page table. */
-int mm_context_ensure_generation(struct address_space *as, uint64_t *generation)
+int mm_context_ensure_generation(struct mm_struct *as, uint64_t *generation)
 { assert(as->cr3 && !scheduler_lock_depth); *generation = 1; return 0; }
 /** @brief The fixture never writes through a Linux clone TID pointer. */
 bool user_range_writable(uint64_t address, uint64_t length)
 { (void)address; (void)length; abort(); }
 /** @brief Reject unexpected user-memory writes. */
-int user_copy_to_task(struct task *task, uint64_t address, const void *source, uint64_t length)
+int user_copy_to_task(struct task_struct *task, uint64_t address, const void *source, uint64_t length)
 { (void)task; (void)address; (void)source; (void)length; abort(); }
 /** @brief Reject unexpected page-permission queries. */
-bool address_space_user_page_writable(const struct address_space *as, uint64_t address)
+bool address_space_user_page_writable(const struct mm_struct *as, uint64_t address)
 { (void)as; (void)address; abort(); }
 /** @brief Reject unexpected COW faults. */
-bool address_space_handle_cow_fault(struct address_space *as, uint64_t address)
+bool address_space_handle_cow_fault(struct mm_struct *as, uint64_t address)
 { (void)as; (void)address; abort(); }
 /** @brief No host FPU state is needed for scheduler accounting. */
 void arch_fpu_task_init(void *state) { assert(state); }
 /** @brief No host FPU state is needed when cloning an abstract task. */
 void arch_fpu_save(void *state) { assert(state); }
 /** @brief Only empty descriptor tables are modeled. */
-int syscall_clone_task_files(const struct task *parent, struct task *child)
-{ assert(!parent->file_extra_count && !child->file_extra_count && !parent->pty_fd_count); return 0; }
+int syscall_clone_task_files(const struct task_struct *parent, struct task_struct *child)
+{ assert(parent->files && !parent->files->next_fd && child->files && !child->files->next_fd); return 0; }
 /** @brief Inject a failure after fork has reserved its slot and cloned descriptors. */
-int task_sysv_sem_clone(struct task *parent, struct task *child, uint64_t flags)
+int task_sysv_sem_clone(struct task_struct *parent, struct task_struct *child, uint64_t flags)
 { assert(!parent->sysv_undo && !child->sysv_undo && flags == 17); return fail_clone_setup ? -ENOMEM : 0; }
 /** @brief No executable inode is installed in the modeled MM. */
 void storage_inode_retain(struct storage_inode_ref *inode) { assert(!inode); }
@@ -65,7 +68,7 @@ int device_mapping_get(struct device_mapping *mapping) { (void)mapping; abort();
 int device_mapping_retain_range(struct device_mapping *mapping, uint64_t offset, uint64_t length)
 { (void)mapping; (void)offset; (void)length; abort(); }
 /** @brief The modeled address space has no SysV shared-memory attachments. */
-int sysv_shm_vma_clone(struct task *task, struct task_vma *dst, const struct task_vma *src)
+int sysv_shm_vma_clone(struct task_struct *task, struct task_vma *dst, const struct task_vma *src)
 { assert(task && dst && src && !src->sysv_shm_attachment); return 0; }
 /** @brief Scheduling work may wake tasks and must not hold the scheduler lock. */
 void kernel_deferred_request(enum kernel_deferred_service service)
@@ -80,26 +83,34 @@ bool fsnotify_has_watches(void) { return false; }
 void fsnotify_delete(const struct fsnotify_key *key) { (void)key; abort(); }
 
 /** @brief Create and pin a child through the mounted cgroup backend. */
-static struct vfs_path make_group(const struct vfs_path *parent, const char *name)
+static struct path make_group(const struct path *parent, const char *name)
 {
     const struct reliefos_permissions mode = {.mode = 0755};
-    struct vfs_path path;
-    assert(!vfs_path_create_node(parent, name, LINUX_S_IFDIR, &mode, NULL, &path));
+    struct path path;
+    assert(!vfs_path_create_node(parent, name, S_IFDIR, &mode, NULL, &path));
     return path;
 }
 
-/** @brief Read or write a cgroup control and check the exact returned bytes. */
-static void control(const struct vfs_path *group, const char *name, const char *text, bool write)
+/** @brief Remove an empty group through the mounted cgroup backend. */
+static void remove_group(const struct path *path)
 {
-    struct vfs_path path;
+    struct mount *mount = real_mount(path->mnt);
+    assert(!mount->ops->remove_node(mount->context, path, true));
+}
+
+/** @brief Read or write a cgroup control and check the exact returned bytes. */
+static void control(const struct path *group, const char *name, const char *text, bool write)
+{
+    struct path path;
     char bytes[128];
     uint32_t count = 0;
     assert(!vfs_path_lookup_child(group, name, &path));
+    struct mount *mount = real_mount(path.mnt);
     struct storage_node node = *vfs_path_node(&path);
     if (write)
-        assert(!path.mount->ops->write(path.mount->context, &node, 0, text, strlen(text), &count));
+        assert(!mount->ops->write(mount->context, &node, 0, text, strlen(text), &count));
     else
-        assert(!path.mount->ops->read(path.mount->context, &node, 0, bytes, sizeof(bytes), &count, 0));
+        assert(!mount->ops->read(mount->context, &node, 0, bytes, sizeof(bytes), &count, 0));
     if (count != strlen(text) || (!write && memcmp(bytes, text, count))) {
         fprintf(stderr, "cgroup control %s returned %u bytes '%.*s', expected '%s'\n",
                 name, count, (int)count, bytes, text);
@@ -109,7 +120,7 @@ static void control(const struct vfs_path *group, const char *name, const char *
 }
 
 /** @brief Check the real membership emitter, including its deleted-path suffix. */
-static void membership(const struct task *task, const char *expected)
+static void membership(const struct task_struct *task, const char *expected)
 {
     char bytes[80];
     struct text_stream text = {.buffer = bytes, .capacity = sizeof(bytes)};
@@ -118,29 +129,30 @@ static void membership(const struct task *task, const char *expected)
 }
 
 /** @brief Check exact hierarchical CPU microseconds through the real VFS reader. */
-static void cpu_stat(const struct vfs_path *group, uint64_t user, uint64_t system)
+static void cpu_stat(const struct path *group, uint64_t user, uint64_t system)
 {
     char expected[128];
     snprintf(expected, sizeof(expected), "usage_usec %llu\nuser_usec %llu\nsystem_usec %llu\n",
              (unsigned long long)(user + system), (unsigned long long)user,
              (unsigned long long)system);
-    struct vfs_path path;
+    struct path path;
     char bytes[256];
     uint32_t count = 0;
     assert(!vfs_path_lookup_child(group, "cpu.stat", &path));
-    assert(!path.mount->ops->read(path.mount->context, vfs_path_node(&path), 0,
+    struct mount *mount = real_mount(path.mnt);
+    assert(!mount->ops->read(mount->context, vfs_path_node(&path), 0,
                                   bytes, sizeof(bytes), &count, 0));
     assert(count >= strlen(expected) && !memcmp(bytes, expected, strlen(expected)));
     vfs_path_put(&path);
 }
 
 /** @brief Exercise SMP settlement, migration, exit tails and retained ancestor history. */
-static void check_cpu_accounting(const struct vfs_path *root, struct task *actor)
+static void check_cpu_accounting(const struct path *root, struct task_struct *actor)
 {
     fixture_online_cpus = 2;
-    struct vfs_path parent = make_group(root, "cpu-jobs");
-    struct vfs_path left = make_group(&parent, "left");
-    struct vfs_path right = make_group(&parent, "right");
+    struct path parent = make_group(root, "cpu-jobs");
+    struct path left = make_group(&parent, "left");
+    struct path right = make_group(&parent, "right");
     cpu_stat(root, 0, 0);
     cpu_stat(&left, 0, 0);
     control(&parent, "cgroup.controllers", "pids\n", false);
@@ -149,7 +161,7 @@ static void check_cpu_accounting(const struct vfs_path *root, struct task *actor
     int64_t pid = sched_create_user_task("cpu-worker", RELIEFNT_USER_BASE, USER_STACK_TOP,
                                         actor->pid, 0);
     assert(pid > 0 && !sched_publish_user_task((uint32_t)pid));
-    struct task *child = sched_find((uint32_t)pid);
+    struct task_struct *child = sched_find((uint32_t)pid);
     assert(child && !(child->flags & TASK_FLAG_WAITABLE_CHILD));
     char number[16];
     snprintf(number, sizeof(number), "%u", child->pid);
@@ -189,7 +201,7 @@ static void check_cpu_accounting(const struct vfs_path *root, struct task *actor
     assert(child->cgroup && child->running_cpu == 1);
     control(&left, "cgroup.events", "populated 0\nfrozen 0\n", false);
     control(&parent, "pids.current", "2\n", false);
-    assert(!left.mount->ops->remove_node(left.mount->context, &left, true));
+    remove_group(&left);
     scheduler_ticks += 2;
     cpu_stat(&parent, 170000, 70000);
     cpu_stat(&right, 70000, 0);
@@ -206,8 +218,8 @@ static void check_cpu_accounting(const struct vfs_path *root, struct task *actor
     cpu_stat(&parent, 170000, 70000);
 
     control(root, "cgroup.procs", "0", true);
-    assert(!right.mount->ops->remove_node(right.mount->context, &right, true));
-    assert(!parent.mount->ops->remove_node(parent.mount->context, &parent, true));
+    remove_group(&right);
+    remove_group(&parent);
     vfs_path_put(&left);
     vfs_path_put(&right);
     vfs_path_put(&parent);
@@ -217,17 +229,17 @@ static void check_cpu_accounting(const struct vfs_path *root, struct task *actor
     parent = make_group(root, "cpu-jobs");
     cpu_stat(&parent, 0, 0);
     cpu_stat(root, 200000, 70000);
-    assert(!parent.mount->ops->remove_node(parent.mount->context, &parent, true));
+    remove_group(&parent);
     vfs_path_put(&parent);
     puts("PASS cgroup2 CPU: SMP user/system, migration, retirement, idle and deleted history");
 }
 
 /** @brief Exercise cpu.max throttling and memory.max page-charge events. */
-static void check_resource_controllers(const struct vfs_path *root, struct task *actor)
+static void check_resource_controllers(const struct path *root, struct task_struct *actor)
 {
     control(root, "cgroup.controllers", "cpu memory pids\n", false);
     control(root, "cgroup.subtree_control", "+cpu +memory", true);
-    struct vfs_path group = make_group(root, "limited");
+    struct path group = make_group(root, "limited");
     control(&group, "cgroup.controllers", "cpu memory pids\n", false);
     control(&group, "cpu.max", "1000 5000", true);
     control(&group, "cpu.max", "1000", true);
@@ -237,9 +249,9 @@ static void check_resource_controllers(const struct vfs_path *root, struct task 
     control(&group, "cgroup.procs", "0", true);
 
     uint64_t flags;
-    kernel_spin_lock_irqsave(&scheduler_lock, &flags);
+    raw_spin_lock_irqsave(&scheduler_lock, flags);
     uint64_t now = fair_now(), refill = UINT64_MAX;
-    struct task *parallel[] = {actor, actor};
+    struct task_struct *parallel[] = {actor, actor};
     assert(cgroup2_cpu_budget(actor, now, parallel, 2, NULL) == 500);
     fixture_uptime_us += 625;
     cgroup2_account_cpu(actor, now, now + 625, false);
@@ -248,17 +260,18 @@ static void check_resource_controllers(const struct vfs_path *root, struct task 
     cgroup2_account_cpu(actor, now + 625, now + 1000, true);
     assert(!cgroup2_cpu_budget(actor, now + 1000, NULL, 0, &refill));
     assert(refill == now + 5000);
-    kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
+    raw_spin_unlock_irqrestore(&scheduler_lock, flags);
     fixture_uptime_us += 4250;
-    kernel_spin_lock_irqsave(&scheduler_lock, &flags);
+    raw_spin_lock_irqsave(&scheduler_lock, flags);
     cgroup2_account_cpu(actor, now + 4750, now + 5250, false);
     assert(cgroup2_cpu_budget(actor, now + 5250, NULL, 0, NULL) == 500);
-    kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
-    struct vfs_path cpu_stat_path;
+    raw_spin_unlock_irqrestore(&scheduler_lock, flags);
+    struct path cpu_stat_path;
     char cpu_stat_text[256] = {0};
     uint32_t cpu_stat_bytes = 0;
     assert(!vfs_path_lookup_child(&group, "cpu.stat", &cpu_stat_path));
-    assert(!cpu_stat_path.mount->ops->read(cpu_stat_path.mount->context,
+    struct mount *mount = real_mount(cpu_stat_path.mnt);
+    assert(!mount->ops->read(mount->context,
         vfs_path_node(&cpu_stat_path), 0, cpu_stat_text, sizeof(cpu_stat_text) - 1,
         &cpu_stat_bytes, 0));
     cpu_stat_text[cpu_stat_bytes] = 0;
@@ -283,26 +296,27 @@ static void check_resource_controllers(const struct vfs_path *root, struct task 
     control(&group, "memory.current", "4096\n", false);
     cgroup2_memory_uncharge(charge, 1);
     control(&group, "memory.current", "0\n", false);
-    assert(!group.mount->ops->remove_node(group.mount->context, &group, true));
+    remove_group(&group);
     vfs_path_put(&group);
     puts("PASS cgroup2 cpu.max throttling and memory.max resident-page enforcement");
 }
 
 /** @brief Ensure a cgroup freezer removes CPU reservations and resumes on thaw. */
-static void check_freezer(const struct vfs_path *root, struct task *actor)
+static void check_freezer(const struct path *root, struct task_struct *actor)
 {
-    struct vfs_path parent = make_group(root, "freeze-parent");
-    struct vfs_path leaf = make_group(&parent, "freeze-leaf");
-    struct vfs_path event_path;
+    struct path parent = make_group(root, "freeze-parent");
+    struct path leaf = make_group(&parent, "freeze-leaf");
+    struct path event_path;
     assert(!vfs_path_lookup_child(&parent, "cgroup.events", &event_path));
+    struct mount *mount = real_mount(event_path.mnt);
     struct storage_node event_node = *vfs_path_node(&event_path);
     void *event_state = NULL;
-    assert(!event_path.mount->ops->file_open(event_path.mount->context, &event_node,
+    assert(!mount->ops->file_open(mount->context, &event_node,
                                               LINUX_O_RDONLY, &event_state));
     assert(event_state);
     short ready = 0;
     uint64_t generation = 0;
-    assert(event_path.mount->ops->file_poll(event_path.mount->context, &event_node,
+    assert(mount->ops->file_poll(mount->context, &event_node,
                                             event_state, POLLPRI, false,
                                             &generation, &ready));
     assert(!(ready & POLLPRI));
@@ -312,15 +326,15 @@ static void check_freezer(const struct vfs_path *root, struct task *actor)
     assert(actor->running_cpu == 0 && actor->cgroup->running == 1);
     control(&parent, "cgroup.freeze", "1", true);
     assert(actor->cgroup->freeze_effective);
-    assert(event_path.mount->ops->file_poll(event_path.mount->context, &event_node,
+    assert(mount->ops->file_poll(mount->context, &event_node,
                                             event_state, POLLPRI, false,
                                             &generation, &ready));
     assert(ready & POLLPRI);
     char events_text[64];
     uint32_t events_length = 0;
-    assert(!event_path.mount->ops->file_read(event_path.mount->context, &event_node,
+    assert(!mount->ops->file_read(mount->context, &event_node,
         event_state, 0, events_text, sizeof(events_text), &events_length, 0));
-    assert(event_path.mount->ops->file_poll(event_path.mount->context, &event_node,
+    assert(mount->ops->file_poll(mount->context, &event_node,
                                             event_state, POLLPRI, false,
                                             &generation, &ready));
     assert(!(ready & POLLPRI));
@@ -330,18 +344,18 @@ static void check_freezer(const struct vfs_path *root, struct task *actor)
     control(&leaf, "cgroup.events", "populated 1\nfrozen 1\n", false);
     control(&parent, "cgroup.freeze", "0", true);
     assert(!actor->cgroup->freeze_effective);
-    assert(event_path.mount->ops->file_poll(event_path.mount->context, &event_node,
+    assert(mount->ops->file_poll(mount->context, &event_node,
                                             event_state, POLLPRI, false,
                                             &generation, &ready));
     assert(ready & POLLPRI);
-    event_path.mount->ops->file_close(event_path.mount->context, &event_node, event_state);
+    mount->ops->file_close(mount->context, &event_node, event_state);
     vfs_path_put(&event_path);
     assert(sched_select_next_user() == actor);
     assert(actor->running_cpu == 0 && actor->cgroup->running == 1);
     control(root, "cgroup.procs", "0", true);
     assert(!actor->cgroup);
-    assert(!leaf.mount->ops->remove_node(leaf.mount->context, &leaf, true));
-    assert(!parent.mount->ops->remove_node(parent.mount->context, &parent, true));
+    remove_group(&leaf);
+    remove_group(&parent);
     vfs_path_put(&leaf);
     vfs_path_put(&parent);
     puts("PASS cgroup2 freezer: inherited requests, CPU retirement and thaw");
@@ -351,23 +365,25 @@ static void check_freezer(const struct vfs_path *root, struct task *actor)
 int main(void)
 {
     next_pid = 200;
+    /* Reserve PID 1 without introducing another runnable task. */
+    assert(sched_create_user_task("init", RELIEFNT_USER_BASE, USER_STACK_TOP, 0, 0) == 1);
     uint32_t published = proc_created;
     int64_t actor_pid = sched_create_user_task("actor", RELIEFNT_USER_BASE, USER_STACK_TOP, 0, 0);
     assert(actor_pid > 1 && !sched_publish_user_task((uint32_t)actor_pid));
-    struct task *actor = sched_find((uint32_t)actor_pid);
+    struct task_struct *actor = sched_find((uint32_t)actor_pid);
     assert(actor && actor->state == TASK_READY && proc_created == published + 1);
     current_task[0] = actor;
     current_pid[0] = actor->pid;
 
-    struct vfs_mount *mount = NULL;
-    struct vfs_namespace ns = {0};
-    struct vfs_path root;
+    struct mount *mount = NULL;
+    struct mnt_namespace ns = {0};
+    struct path root;
     assert(!cgroup2_create_vfs_mount(NULL, 0, NULL, &mount));
     assert(!vfs_namespace_init(&ns, mount) && !vfs_namespace_root(&ns, &root));
     vfs_mount_put(mount);
-    struct vfs_path parent = make_group(&root, "jobs");
-    struct vfs_path caller = make_group(&parent, "caller");
-    struct vfs_path worker = make_group(&parent, "worker");
+    struct path parent = make_group(&root, "jobs");
+    struct path caller = make_group(&parent, "caller");
+    struct path worker = make_group(&parent, "worker");
     control(&root, "cgroup.subtree_control", "+pids", true);
     control(&parent, "cgroup.subtree_control", "+pids", true);
     control(&parent, "pids.max", "2", true);
@@ -382,7 +398,7 @@ int main(void)
     assert(proc_created == published + 1);
 
     int64_t child_pid = sched_clone_current(&actor->frame, 17, 0, 0, 0, 0);
-    struct task *child = child_pid > 0 ? sched_find((uint32_t)child_pid) : NULL;
+    struct task_struct *child = child_pid > 0 ? sched_find((uint32_t)child_pid) : NULL;
     assert(child && child->state == TASK_READY && proc_created == published + 2);
     membership(child, "0::/jobs/caller\n");
     char pid[16];
@@ -408,7 +424,7 @@ int main(void)
     assert(sched_wait_reap(actor->pid, (int32_t)child_pid, LINUX_WEXITED | LINUX_WNOWAIT,
                            &status, NULL) == child_pid && status == 23 << 8);
     assert(sched_clone_current(&actor->frame, 17, 0, 0, 0, 0) == -EAGAIN);
-    assert(!worker.mount->ops->remove_node(worker.mount->context, &worker, true));
+    remove_group(&worker);
     membership(child, "0::/jobs/worker (deleted)\n");
 
     /* A retained zombie is not a valid source of membership at publication. */
@@ -428,8 +444,8 @@ int main(void)
     sched_exit((uint32_t)draft, 0);
     control(&caller, "pids.current", "1\n", false);
     control(&root, "cgroup.procs", "0", true);
-    assert(!caller.mount->ops->remove_node(caller.mount->context, &caller, true));
-    assert(!parent.mount->ops->remove_node(parent.mount->context, &parent, true));
+    remove_group(&caller);
+    remove_group(&parent);
     vfs_path_put(&worker);
     vfs_path_put(&caller);
     vfs_path_put(&parent);
@@ -446,8 +462,13 @@ int main(void)
     sched_release_task_resources(actor);
     kernel_execution_unlock_irqrestore(flags);
     for (uint32_t i = 0; i < task_count; ++i) {
+        put_files_struct(tasks[i]->files);
+        if (tasks[i]->signal)
+            put_signal_struct(tasks[i]->signal);
+        exit_task_namespaces(tasks[i]);
         sched_task_identity_detach(tasks[i]);
-        free(tasks[i]);
+        if (tasks[i] != &init_task_storage.task)
+            free(tasks[i]);
     }
     free(tasks);
     tasks = NULL;

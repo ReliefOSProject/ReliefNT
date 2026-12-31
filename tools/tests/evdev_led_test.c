@@ -1,160 +1,157 @@
+/* SPDX-License-Identifier: Apache-2.0 */
 #include <assert.h>
 #include <stdio.h>
-#include <string.h>
-#include "modules/syscall_dispatch.h"
-#include "../../drivers/tty/input/input.c"
+#include <stdlib.h>
+#include <uapi/linux/fcntl.h>
+#include <uapi/linux/time.h>
+#include <linux/init.h>
 
-void drm_file_close(struct task_file *file)
-{ if (file) file->drm_file = NULL; }
+#define O_NONBLOCK LINUX_O_NONBLOCK
+#define CLOCK_REALTIME LINUX_CLOCK_REALTIME
+#define CLOCK_MONOTONIC LINUX_CLOCK_MONOTONIC
+#define CLOCK_BOOTTIME LINUX_CLOCK_BOOTTIME
+/* This fixture calls the ioctl directly and does not boot the kernel. */
+#undef device_initcall
+#define device_initcall(fn) _Static_assert(__builtin_types_compatible_p(__typeof__(&fn), initcall_t), "initcall signature")
+#include "../../drivers/input/evdev.c"
 
-static bool output_writable = true;
-bool user_range_ok(uint64_t address, uint64_t length)
-{ return address != 0 || length == 0; }
-bool user_range_writable(uint64_t address, uint64_t length)
-{ return output_writable && user_range_ok(address, length); }
-uint32_t sched_current_pid(void) { return 1; }
-uint64_t time_uptime_us(void) { return 0; }
-void kernel_spin_lock_irqsave(struct kernel_spinlock *lock, uint64_t *flags)
-{ (void)lock; *flags = 0; }
-void kernel_spin_unlock_irqrestore(struct kernel_spinlock *lock, uint64_t flags)
-{ (void)lock; (void)flags; }
-static unsigned poll_notifications;
-void kernel_poll_readiness_notify(void) { ++poll_notifications; }
-uint32_t kernel_wait_queue_wake_one_interruptible(struct kernel_wait_queue *queue)
+static bool writable = true;
+
+unsigned long copy_to_user(void *to, const void *from, unsigned long count)
 {
-    (void)queue;
-    assert(!"unexpected epoll notification in evdev LED test");
+    if (!writable || !to) return count;
+    memcpy(to, from, count);
     return 0;
 }
 
-static void check_touchpad(struct task_file *file)
+unsigned long copy_from_user(void *to, const void *from, unsigned long count)
 {
-    input_init();
-    const uint32_t kind = STORAGE_DEV_KIND_TOUCHPAD;
-    assert(!input_evdev_present(kind) && !input_evdev_identity(kind));
-    struct input_touchpad_info info = {
-        .id = {BUS_I2C, 0x06cb, 0x7e92, 0x100},
-        .name = "DELL0870 Touchpad", .phys = "i2c-DELL0870:00/input0",
-        .x = {.minimum = 16, .maximum = 4095, .resolution = 37},
-        .y = {.minimum = 32, .maximum = 4095, .resolution = 68},
-        .slots = 3, .buttons = 1, .buttonpad = true, .confidence = true,
+    if (!from) return count;
+    memcpy(to, from, count);
+    return 0;
+}
+
+unsigned long clear_user(void *to, unsigned long count)
+{
+    if (!writable || !to) return count;
+    memset(to, 0, count);
+    return 0;
+}
+
+void *kernel_malloc(uint64_t bytes) { return malloc(bytes); }
+void kernel_free(void *ptr) { free(ptr); }
+
+int time_clock_get(int clock, struct linux_timespec *now)
+{
+    (void)clock;
+    *now = (struct linux_timespec){0};
+    return 0;
+}
+
+void input_inject_event(struct input_handle *handle, unsigned int type, unsigned int code, int value)
+{ (void)handle; (void)type; (void)code; (void)value; abort(); }
+int input_get_keycode(struct input_dev *dev, struct input_keymap_entry *key)
+{ (void)dev; (void)key; abort(); }
+int input_set_keycode(struct input_dev *dev, const struct input_keymap_entry *key)
+{ (void)dev; (void)key; abort(); }
+int input_grab_device(struct input_handle *handle) { (void)handle; abort(); }
+void input_release_device(struct input_handle *handle) { (void)handle; abort(); }
+int input_flush_device(struct input_handle *handle, struct file *file)
+{ (void)handle; (void)file; abort(); }
+int __wake_up(wait_queue_head_t *head, unsigned int mode, int count, void *key)
+{ (void)head; (void)mode; (void)count; (void)key; abort(); }
+
+static void query_leds(struct file *file, struct input_dev *dev, struct evdev_client *client)
+{
+    unsigned char bytes[16];
+    memset(bytes, 0xaa, sizeof(bytes));
+    assert(evdev_do_ioctl(file, EVIOCGLED(sizeof(bytes)), bytes) == sizeof(dev->led));
+    for (size_t i = 0; i < sizeof(dev->led); ++i) assert(bytes[i] == 0);
+    for (size_t i = sizeof(dev->led); i < sizeof(bytes); ++i) assert(bytes[i] == 0xaa);
+
+    set_bit(LED_CAPSL, dev->led);
+    const struct input_event pending[] = {
+        {.type = EV_LED, .code = LED_CAPSL, .value = 0},
+        {.type = EV_KEY, .code = KEY_A, .value = 1},
+        {.type = EV_SYN, .code = SYN_REPORT},
     };
-    assert(input_touchpad_register(&info) == 0);
-    assert(input_evdev_present(kind));
-    assert(input_touchpad_register(&info) == -RELIEFOS_EBUSY);
-    file->node.first_cluster = kind;
+    for (size_t i = 0; i < sizeof(pending) / sizeof(pending[0]); ++i)
+        evdev_queue_event(client, &pending[i]);
+    assert(evdev_do_ioctl(file, EVIOCGLED(1), bytes) == 1);
+    assert(bytes[0] == 1U << LED_CAPSL);
+    assert(client->head == 2 && client->packet_head == 2);
+    assert(client->buffer[0].type == EV_KEY && client->buffer[1].type == EV_SYN);
+
+    writable = false;
+    assert(evdev_do_ioctl(file, EVIOCGLED(1), bytes) == -EFAULT);
+    assert(client->buffer[2].type == EV_SYN && client->buffer[2].code == SYN_DROPPED);
+    assert(evdev_do_ioctl(file, EVIOCGLED(0), NULL) == 0);
+    writable = true;
+    assert(evdev_do_ioctl(file, EVIOCGLED(1), NULL) == -EFAULT);
+}
+
+static void query_touchpad(struct file *file, struct input_dev *dev)
+{
+    const unsigned int slot_count = 3;
+    struct input_mt *mt = calloc(1, sizeof(*mt) + slot_count * sizeof(mt->slots[0]));
+    struct input_absinfo absinfo[ABS_CNT] = {};
+    assert(mt);
+    mt->num_slots = slot_count;
+    dev->mt = mt;
+    dev->absinfo = absinfo;
+    dev->id = (struct input_id){BUS_I2C, 0x06cb, 0x7e92, 0x100};
+    absinfo[ABS_MT_POSITION_Y] = (struct input_absinfo){.minimum = 32, .maximum = 4095, .resolution = 68};
+    set_bit(INPUT_PROP_POINTER, dev->propbit);
+    set_bit(INPUT_PROP_BUTTONPAD, dev->propbit);
+    set_bit(ABS_MT_SLOT, dev->absbit);
+    set_bit(ABS_MT_TOOL_TYPE, dev->absbit);
+    input_mt_set_value(&mt->slots[0], ABS_MT_TRACKING_ID, 7);
+    input_mt_set_value(&mt->slots[1], ABS_MT_TRACKING_ID, 3);
+    input_mt_set_value(&mt->slots[2], ABS_MT_TRACKING_ID, -1);
+
     struct input_id id;
-    assert(task_evdev_ioctl(file, EVIOCGID, (uintptr_t)&id) == 0);
+    assert(!evdev_do_ioctl(file, EVIOCGID, &id));
     assert(id.bustype == BUS_I2C && id.product == 0x7e92);
-    uint32_t props = 0;
-    assert(task_evdev_ioctl(file, EVIOCGPROP(sizeof(props)), (uintptr_t)&props) == sizeof(props));
-    assert(props == (1u << INPUT_PROP_POINTER | 1u << INPUT_PROP_BUTTONPAD));
-    uint64_t axes = 0;
-    assert(task_evdev_ioctl(file, EVIOCGBIT(EV_ABS, sizeof(axes)), (uintptr_t)&axes) == 0);
-    assert(axes & (1ull << ABS_MT_SLOT));
-    assert(axes & (1ull << ABS_MT_TOOL_TYPE));
+    u32 properties = 0;
+    assert(evdev_do_ioctl(file, EVIOCGPROP(sizeof(properties)), &properties) == sizeof(properties));
+    assert(properties == (BIT(INPUT_PROP_POINTER) | BIT(INPUT_PROP_BUTTONPAD)));
+    unsigned long axes = 0;
+    assert(evdev_do_ioctl(file, EVIOCGBIT(EV_ABS, sizeof(axes)), &axes) == sizeof(axes));
+    assert(axes & BIT(ABS_MT_SLOT) && axes & BIT(ABS_MT_TOOL_TYPE));
     struct input_absinfo axis;
-    assert(task_evdev_ioctl(file, EVIOCGABS(ABS_MT_POSITION_Y), (uintptr_t)&axis) == 0);
-    assert(axis.value == 32 && axis.minimum == 32 && axis.resolution == 68);
-
-    int32_t slots[6] = {ABS_MT_TRACKING_ID, 42, 42, 42, 42, 42};
-    assert(task_evdev_ioctl(file, EVIOCGMTSLOTS(sizeof(slots)), (uintptr_t)slots) == 0);
-    assert(slots[1] == -1 && slots[2] == -1 && slots[3] == -1 && slots[4] == 42 && slots[5] == 42);
+    assert(!evdev_do_ioctl(file, EVIOCGABS(ABS_MT_POSITION_Y), &axis));
+    assert(axis.minimum == 32 && axis.resolution == 68);
+    int slots[] = {ABS_MT_TRACKING_ID, 42, 42, 42, 42, 42};
+    assert(!evdev_do_ioctl(file, EVIOCGMTSLOTS(sizeof(slots)), slots));
+    assert(slots[1] == 7 && slots[2] == 3 && slots[3] == -1 && slots[4] == 42 && slots[5] == 42);
+    input_mt_set_value(&mt->slots[0], ABS_MT_TRACKING_ID, -1);
+    assert(!evdev_do_ioctl(file, EVIOCGMTSLOTS(sizeof(slots)), slots));
+    assert(slots[1] == -1 && slots[2] == 3 && slots[3] == -1);
     slots[0] = ABS_X;
-    assert(task_evdev_ioctl(file, EVIOCGMTSLOTS(sizeof(slots)), (uintptr_t)slots) == -RELIEFOS_EINVAL);
-    assert(task_evdev_ioctl(file, EVIOCGMTSLOTS(3), (uintptr_t)slots) == -RELIEFOS_EINVAL);
+    assert(evdev_do_ioctl(file, EVIOCGMTSLOTS(sizeof(slots)), slots) == -EINVAL);
+    assert(evdev_do_ioctl(file, EVIOCGMTSLOTS(3), slots) == -EINVAL);
     slots[0] = ABS_MT_TRACKING_ID;
-    output_writable = false;
-    assert(task_evdev_ioctl(file, EVIOCGMTSLOTS(sizeof(slots)), (uintptr_t)slots) == -RELIEFOS_EFAULT);
-    output_writable = true;
-
-    struct input_touchpad_contact contacts[] = {{7, 400, 800, false}, {3, 700, 1200, true}};
-    uint64_t cursor = input_evdev_cursor_now();
-    unsigned notifications = poll_notifications;
-    input_touchpad_report(contacts, 2, 1);
-    assert(poll_notifications == notifications + 1);
-    struct input_event packet[64];
-    int bytes = input_evdev_read(kind, &cursor, packet, sizeof(packet), 0);
-    assert(bytes > 0 && bytes % sizeof(*packet) == 0);
-    assert(packet[0].code == BTN_TOUCH && packet[0].type == EV_KEY && packet[0].value == 1);
-    assert(packet[bytes / sizeof(*packet) - 1].type == EV_SYN);
-    assert(task_evdev_ioctl(file, EVIOCGMTSLOTS(sizeof(slots)), (uintptr_t)slots) == 0);
-    int32_t tracking = slots[2];
-    assert(tracking >= 0 && tracking != slots[1] && slots[3] == -1);
-
-    /* Moving a remaining contact keeps its slot and tracking ID. */
-    contacts[1].x += 12;
-    input_touchpad_report(contacts + 1, 1, 0);
-    assert(task_evdev_ioctl(file, EVIOCGMTSLOTS(sizeof(slots)), (uintptr_t)slots) == 0);
-    assert(slots[1] == -1 && slots[2] == tracking);
-    slots[0] = ABS_MT_TOOL_TYPE;
-    assert(task_evdev_ioctl(file, EVIOCGMTSLOTS(sizeof(slots)), (uintptr_t)slots) == 0);
-    assert(slots[2] == MT_TOOL_PALM);
-
-    input_set_graphical_vt(1);
-    cursor = input_evdev_cursor_now();
-    input_set_graphical_vt(0);
-    input_touchpad_report(NULL, 0, 0);
-    assert(!input_evdev_available_vt(kind, cursor, 0, 1));
-    input_set_graphical_vt(1);
-    bytes = input_evdev_read_vt(kind, &cursor, packet, sizeof(packet), 0, 1);
-    assert(bytes > 0 && packet[0].code == BTN_TOUCH && !packet[0].value);
-    slots[0] = ABS_MT_TRACKING_ID;
-    assert(task_evdev_ioctl(file, EVIOCGMTSLOTS(sizeof(slots)), (uintptr_t)slots) == 0);
-    assert(slots[1] == -1 && slots[2] == -1 && slots[3] == -1);
+    writable = false;
+    assert(evdev_do_ioctl(file, EVIOCGMTSLOTS(sizeof(slots)), slots) == -EFAULT);
+    writable = true;
+    free(mt);
 }
 
 int main(void)
 {
-    struct task_file file = {.flags = TASK_FILE_FLAG_DEV_NODE};
-    file.node.first_cluster = STORAGE_DEV_KIND_KEYBOARD;
-    uint8_t buffer[16];
-    input_init();
-    memset(buffer, 0xaa, sizeof(buffer));
-    assert(task_evdev_ioctl(&file, EVIOCGLED(16), (uintptr_t)buffer) == 8);
-    for (unsigned i = 0; i < 8; ++i) assert(buffer[i] == 0);
-    for (unsigned i = 8; i < sizeof(buffer); ++i) assert(buffer[i] == 0xaa);
-    input_push_key(KEY_CAPSLOCK, 1);
-    assert(task_evdev_ioctl(&file, EVIOCGLED(1), (uintptr_t)buffer) == 1);
-    assert(buffer[0] == 1U << LED_CAPSL);
-    input_push_key(KEY_CAPSLOCK, 1);
-    assert(task_evdev_ioctl(&file, EVIOCGLED(1), (uintptr_t)buffer) == 1);
-    assert(buffer[0] == 1U << LED_CAPSL);
-    output_writable = false;
-    assert(task_evdev_ioctl(&file, EVIOCGLED(1), (uintptr_t)buffer) == -RELIEFOS_EFAULT);
-    assert(task_evdev_ioctl(&file, EVIOCGLED(0), 0) == 0);
-    output_writable = true;
-    assert(task_evdev_ioctl(&file, EVIOCGLED(1), 0) == -RELIEFOS_EFAULT);
-    uint32_t scope = 7;
-    assert(task_evdev_ioctl(&file, RELIEFOS_EVIOCSVT, (uintptr_t)&scope) == -RELIEFOS_EINVAL);
-    scope = 1;
-    assert(task_evdev_ioctl(&file, RELIEFOS_EVIOCSVT, (uintptr_t)&scope) == 0);
-    assert(file.input_vt == 1 && file.aux == input_evdev_cursor_now());
-    input_set_graphical_vt(0);
-    input_push_key(30, 1);
-    assert(!input_evdev_available_vt(STORAGE_DEV_KIND_KEYBOARD, file.aux, 0, 1));
-    assert(input_evdev_available(STORAGE_DEV_KIND_KEYBOARD, file.aux, 0));
-    file.node.first_cluster = STORAGE_DEV_KIND_MOUSE;
-    assert(task_evdev_ioctl(&file, EVIOCGLED(1), (uintptr_t)buffer) == 1);
-    assert(buffer[0] == 0);
-    struct input_absinfo axis = {.value = -1};
-    assert(task_evdev_ioctl(&file, EVIOCGABS(ABS_X), (uintptr_t)&axis) == -RELIEFOS_EINVAL);
-    assert(axis.value == -1);
-    file.node.first_cluster = STORAGE_DEV_KIND_MOUSE_ABSOLUTE;
-    const struct input_vmmouse_packet motion = {
-        .motion.type = INPUT_EVENT_MOUSE, .absolute = true, .absolute_x = 45000,
-    };
-    input_push_vmmouse(&motion);
-    assert(task_evdev_ioctl(&file, EVIOCGABS(ABS_X), (uintptr_t)&axis) == 0);
-    assert(axis.value == 45000 && axis.minimum == 0 && axis.maximum == 65535);
-    assert(task_evdev_ioctl(&file, EVIOCGABS(ABS_Z), (uintptr_t)&axis) == 0);
-    assert(axis.value == 0 && axis.maximum == 0);
-    output_writable = false;
-    assert(task_evdev_ioctl(&file, EVIOCGABS(ABS_X), (uintptr_t)&axis) == -RELIEFOS_EFAULT);
-    output_writable = true;
-    check_touchpad(&file);
-    puts("EVIOCGLED passed: real input state, bitmap size, untouched tail and EFAULT");
+    const unsigned int capacity = 16;
+    struct input_dev device = {0};
+    struct evdev evdev = {.handle.dev = &device};
+    struct evdev_client *client = calloc(1, sizeof(*client) + capacity * sizeof(client->buffer[0]));
+    assert(client);
+    client->evdev = &evdev;
+    client->bufsize = capacity;
+    struct file file = {.private_data = client};
+    spin_lock_init(&device.event_lock);
+    spin_lock_init(&client->buffer_lock);
+    query_leds(&file, &device, client);
+    query_touchpad(&file, &device);
+    free(client);
+    puts("evdev ioctl LED snapshots, queue consistency, touchpad capabilities and slots passed");
     return 0;
 }
-
-uint32_t pty_vt_id(uint32_t number) { return number >= 1 && number <= 6 ? number : 0; }

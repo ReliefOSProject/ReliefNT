@@ -6,7 +6,7 @@
 #include <linux/filter.h>
 #include <linux/neighbour.h>
 #include <linux/nexthop.h>
-#include <reliefnt/net_namespace.h>
+#include <net/net_namespace.h>
 #if __has_include("../../net/socket/netlink.c")
 #include "../../net/socket/netlink.c"
 #include "veth_control_fixture.h"
@@ -16,8 +16,10 @@
 #include "../../net/interface/config.c"
 #include "../../net/proc.c"
 
-static struct task current;
+static struct nsproxy namespaces;
+static struct task_struct current = {.nsproxy = &namespaces};
 static struct task_file files[4];
+static uint32_t fd_flags[4];
 static unsigned allocations, updates, link_changes;
 static int allocation_fail_after = -1;
 static bool additional_address;
@@ -25,14 +27,14 @@ static bool nic_ready=true;
 static bool nic_present=true;
 static bool neighbor_entries;
 static struct {
-    struct net_namespace *ns;
+    struct net *ns;
     uint32_t ifindex;
     int mode, error;
     unsigned updates;
 } addrgen_control;
 
 /** @brief Model address-generation controls while exercising real rtnetlink dispatch. */
-int net_ipv6_control_get(struct net_namespace *ns, uint32_t index,
+int net_ipv6_control_get(struct net *ns, uint32_t index,
                          enum net_ipv6_control control, int *value)
 {
     assert(control == NET_IPV6_ADDR_GEN_MODE);
@@ -41,7 +43,7 @@ int net_ipv6_control_get(struct net_namespace *ns, uint32_t index,
 }
 
 /** @brief Capture the creating network selected by the rtnetlink control request. */
-int net_ipv6_control_set(struct net_namespace *ns, uint32_t index,
+int net_ipv6_control_set(struct net *ns, uint32_t index,
                          enum net_ipv6_control control, int value)
 {
     assert(control == NET_IPV6_ADDR_GEN_MODE);
@@ -56,14 +58,14 @@ int net_ipv6_control_set(struct net_namespace *ns, uint32_t index,
 }
 /* Enabled only by the scoped control regression. */
 static struct {
-    struct net_namespace *ns;
+    struct net *ns;
     struct net_ipv6_address address;
     struct net_ipv6_route route;
     bool has_address, has_route;
     unsigned mutations;
 } scoped_ipv6[2];
 struct net_socket *net_sockets;
-struct task *sched_current_task(void) { return &current; }
+struct task_struct *sched_current_task(void) { return &current; }
 void *kernel_malloc(size_t bytes)
 {
     if (allocation_fail_after == 0) return NULL;
@@ -80,7 +82,7 @@ void sched_sleep_current_until(uint64_t tick) { (void)tick; }
 void kernel_poll_readiness_notify(void) {}
 bool user_range_ok(uint64_t address, uint64_t size) { (void)size; return address > 4096; }
 bool user_range_writable(uint64_t address, uint64_t size) { return user_range_ok(address, size); }
-int task_allocate_fd(struct task *task, int minimum, struct task_file **out)
+int task_allocate_fd(struct task_struct *task, int minimum, struct task_file **out)
 {
     (void)task;
     for (unsigned i = (unsigned)minimum; i < 4; ++i) if (!files[i].used) {
@@ -88,16 +90,76 @@ int task_allocate_fd(struct task *task, int minimum, struct task_file **out)
     }
     return -LINUX_EMFILE;
 }
-struct task_file *task_file_for_fd(struct task *task, int fd)
+struct task_file *task_file_for_fd(struct task_struct *task, int fd)
 { (void)task; return fd >= 0 && fd < 4 && files[fd].used ? &files[fd] : NULL; }
+int task_fd_set_descriptor_flags(struct task_struct *task, int fd, uint32_t flags)
+{
+    assert(task == &current && fd >= 0 && fd < 4 && files[fd].used);
+    fd_flags[fd] = flags;
+    return 0;
+}
 int e1000_is_ready(void) { return nic_ready; }
 const uint8_t *e1000_mac(void) { static const uint8_t mac[6] = {2,3,4,5,6,7}; return mac; }
-void e1000_get_info(struct e1000_info *info) { *info = (struct e1000_info){.present=nic_present,.active=nic_ready,.mac={2,3,4,5,6,7}}; }
+void e1000_get_info(struct netdev_identity *info) { *info = (struct netdev_identity){.present=nic_present,.active=nic_ready,.mac={2,3,4,5,6,7}}; }
 uint32_t netdev_next(uint32_t after) { return nic_present && after<2 ? 2 : 0; }
 int netdev_is_ready(uint32_t index) { return index==2 && nic_present && nic_ready; }
 const uint8_t *netdev_mac(uint32_t index) { (void)index; return e1000_mac(); }
-void netdev_get_info(uint32_t index,struct e1000_info *info)
+void netdev_get_info(uint32_t index,struct netdev_identity *info)
 { if (index==2) e1000_get_info(info); else memset(info,0,sizeof(*info)); }
+static struct net_device fixture_devices[] = {
+    {.ifindex = 2, .name = "eth0", .mtu = 1500,
+     .state = BIT(__LINK_STATE_START), .name_assign_type = NET_NAME_ENUM},
+    {.ifindex = 3, .name = "eth1", .mtu = 1500,
+     .state = BIT(__LINK_STATE_START), .name_assign_type = NET_NAME_ENUM},
+};
+
+struct net_device *__dev_get_by_index(struct net *net, int index)
+{
+    if ((!net || net == &init_net) && index >= 2 && index <= 3 && nic_present)
+        return &fixture_devices[index - 2];
+    return NULL;
+}
+
+struct net_device *dev_get_by_index(struct net *net, int index)
+{
+    return __dev_get_by_index(net, index);
+}
+
+void dev_put(struct net_device *dev) { assert(!dev || (dev == &fixture_devices[0] || dev == &fixture_devices[1])); }
+
+int dev_open(struct net_device *dev, struct netlink_ext_ack *ack)
+{
+    assert((dev == &fixture_devices[0] || dev == &fixture_devices[1]) && !ack);
+    set_bit(__LINK_STATE_START, &dev->state);
+    return 0;
+}
+
+void dev_close(struct net_device *dev)
+{
+    assert((dev == &fixture_devices[0] || dev == &fixture_devices[1]));
+    clear_bit(__LINK_STATE_START, &dev->state);
+}
+
+void netdev_describe(struct net_device *dev, struct netdev_identity *out)
+{
+    assert((dev == &fixture_devices[0] || dev == &fixture_devices[1]));
+    e1000_get_info(out);
+}
+
+int dev_new_index(struct net *net)
+{
+    if (!net)
+        net = &init_net;
+    do {
+        ++net->ifindex;
+    } while (__dev_get_by_index(net, net->ifindex) ||
+             net_interface_get(net == &init_net ? NULL : net, net->ifindex));
+    return net->ifindex;
+}
+
+const struct reliefos_system_info *reliefnt_system_info(void) { abort(); }
+int netdev_get_drvinfo(uint32_t index, struct ethtool_drvinfo *info)
+{ (void)index; (void)info; abort(); }
 void netdev_counters(uint32_t index,struct net_proc_counters *out)
 { (void)index; memset(out,0,sizeof(*out)); }
 void net_memcpy(void *dst,const void *src,uint32_t size) { memcpy(dst,src,size); }
@@ -107,7 +169,7 @@ void net_put_u32(uint8_t *p,uint32_t value) { p[0]=value>>24;p[1]=value>>16;p[2]
 void net_arp_cache_clear(void) {}
 void net_arp_cache_clear_on(uint32_t index) { (void)index; }
 /** @brief Supply copied IPv4 neighbor data for the scoped dump fixture. */
-uint32_t net_ipv4_neighbors(struct net_namespace *ns, struct net_ipv4_neighbor *out,
+uint32_t net_ipv4_neighbors(struct net *ns, struct net_ipv4_neighbor *out,
                             uint32_t capacity)
 {
     if (ns || !neighbor_entries) return 0;
@@ -116,7 +178,7 @@ uint32_t net_ipv4_neighbors(struct net_namespace *ns, struct net_ipv4_neighbor *
     return 1;
 }
 /** @brief Supply copied IPv6 neighbor data for the scoped dump fixture. */
-uint32_t net_ipv6_neighbors(struct net_namespace *ns, struct net_ipv6_neighbor *out,
+uint32_t net_ipv6_neighbors(struct net *ns, struct net_ipv6_neighbor *out,
                             uint32_t capacity)
 {
     if (ns || !neighbor_entries) return 0;
@@ -126,21 +188,21 @@ uint32_t net_ipv6_neighbors(struct net_namespace *ns, struct net_ipv6_neighbor *
     return 1;
 }
 void net_ipv6_link_changed(bool up) { (void)up; ++link_changes; }
-int net_ipv6_link_changed_on(struct net_namespace *ns, uint32_t index,bool up) { (void)ns; (void)index; (void)up; ++link_changes; return 0; }
+int net_ipv6_link_changed_on(struct net *ns, uint32_t index,bool up) { (void)ns; (void)index; (void)up; ++link_changes; return 0; }
 void net_device_counters(struct net_proc_counters *out) { memset(out,0,sizeof(*out)); }
-void net_loopback_proc_emit(struct net_namespace *ns, struct text_stream *stream)
+void net_loopback_proc_emit(struct net *ns, struct text_stream *stream)
 { (void)ns; text_string(stream, "    lo: 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n"); }
-void net_arp_proc_emit(struct net_namespace *ns, struct text_stream *stream) { (void)ns; (void)stream; }
-void net_udp_proc_emit(struct net_namespace *ns, struct text_stream *stream) { (void)ns; (void)stream; }
-void net_udp6_proc_emit(struct net_namespace *ns, struct text_stream *stream) { (void)ns; (void)stream; }
-void net_tcp6_proc_emit(struct net_namespace *ns, struct text_stream *stream)
+void net_arp_proc_emit(struct net *ns, struct text_stream *stream) { (void)ns; (void)stream; }
+void net_udp_proc_emit(struct net *ns, struct text_stream *stream) { (void)ns; (void)stream; }
+void net_udp6_proc_emit(struct net *ns, struct text_stream *stream) { (void)ns; (void)stream; }
+void net_tcp6_proc_emit(struct net *ns, struct text_stream *stream)
 { (void)ns; text_string(stream,"tcp6\n"); }
 void unix_proc_emit(struct text_stream *stream) { (void)stream; }
 void net_ipv6_transport_proc_emit(struct text_stream *stream,const char *leaf)
 { text_string(stream,leaf); text_string(stream,"\n"); }
-void net_ipv6_transport_proc_emit_on(struct net_namespace *ns, struct text_stream *stream,const char *leaf)
+void net_ipv6_transport_proc_emit_on(struct net *ns, struct text_stream *stream,const char *leaf)
 { (void)ns; text_string(stream,leaf); text_string(stream,"\n"); }
-uint32_t net_ipv6_addresses(struct net_namespace *ns, struct net_ipv6_address *out, uint32_t capacity)
+uint32_t net_ipv6_addresses(struct net *ns, struct net_ipv6_address *out, uint32_t capacity)
 {
     for (unsigned i = 0; ns && i < 2; ++i) {
         if (scoped_ipv6[i].ns != ns) continue;
@@ -159,7 +221,7 @@ uint32_t net_ipv6_addresses(struct net_namespace *ns, struct net_ipv6_address *o
     }
     return 1+additional_address;
 }
-uint32_t net_ipv6_routes(struct net_namespace *ns, struct net_ipv6_route *out, uint32_t capacity)
+uint32_t net_ipv6_routes(struct net *ns, struct net_ipv6_route *out, uint32_t capacity)
 {
     for (unsigned i = 0; ns && i < 2; ++i) {
         if (scoped_ipv6[i].ns != ns) continue;
@@ -172,7 +234,7 @@ uint32_t net_ipv6_routes(struct net_namespace *ns, struct net_ipv6_route *out, u
     if (capacity) *out = r;
     return 1;
 }
-int net_ipv6_address_update(struct net_namespace *ns, const struct net_ipv6_address *address, bool remove)
+int net_ipv6_address_update(struct net *ns, const struct net_ipv6_address *address, bool remove)
 {
     for (unsigned i = 0; ns && i < 2; ++i) {
         if (scoped_ipv6[i].ns != ns) continue;
@@ -187,7 +249,7 @@ int net_ipv6_address_update(struct net_namespace *ns, const struct net_ipv6_addr
     ++updates;
     return 0;
 }
-int net_ipv6_route_update(struct net_namespace *ns, const struct net_ipv6_route *route, bool remove)
+int net_ipv6_route_update(struct net *ns, const struct net_ipv6_route *route, bool remove)
 {
     for (unsigned i = 0; ns && i < 2; ++i) {
         if (scoped_ipv6[i].ns != ns) continue;
@@ -203,7 +265,7 @@ int net_ipv6_route_update(struct net_namespace *ns, const struct net_ipv6_route 
 }
 
 /** @brief Model IPv6 route-table mutation below the real scoped nexthop and socket entry. */
-void net_ipv6_nexthop_changed(struct net_namespace *ns, uint32_t id,
+void net_ipv6_nexthop_changed(struct net *ns, uint32_t id,
                               const struct net_nexthop *next)
 {
     for (unsigned i=0;i<2;++i) {
@@ -407,17 +469,17 @@ static void check_neighbor_dumps(int fd)
     assert(receive(fd, output, sizeof(output)) == NLMSG_LENGTH(sizeof(int)));
     assert(((struct nlmsghdr *)output)->nlmsg_type == NLMSG_DONE);
     request.neighbor.ndm_flags = 0;
-    struct net_namespace *scope;
-    assert(!net_namespace_create(NULL, &scope));
-    current.net_ns = scope;
+    struct net *scope;
+    assert(!IS_ERR(scope = copy_net_ns(CLONE_NEWNET, NULL, NULL)));
+    current.nsproxy->net_ns = scope;
     int isolated = (int)call(__NR_socket, AF_NETLINK, SOCK_RAW | SOCK_NONBLOCK, NETLINK_ROUTE, 0, 0);
     assert(isolated >= 0);
-    current.net_ns = NULL;
+    current.nsproxy->net_ns = NULL;
     assert(send_req(isolated, &request, sizeof(request)) == sizeof(request));
     assert(receive(isolated, output, sizeof(output)) == NLMSG_LENGTH(sizeof(int)));
     assert(((struct nlmsghdr *)output)->nlmsg_type == NLMSG_DONE);
     task_netlink_release(&files[isolated]); files[isolated] = (struct task_file){0};
-    net_namespace_put(scope);
+    put_net(scope);
     neighbor_entries = false;
     puts("PASS neighbor dump snapshots, byte order, family/interface/proxy filters and creating scope");
 }
@@ -471,14 +533,14 @@ static void check_netlink_namespace_ports(void)
 {
     const int protocols[] = {NETLINK_ROUTE, NETLINK_KOBJECT_UEVENT, NETLINK_GENERIC};
     for (unsigned i = 0; i < sizeof(protocols) / sizeof(protocols[0]); ++i) {
-        struct net_namespace *scope;
-        assert(!net_namespace_create(NULL, &scope));
+        struct net *scope;
+        assert(!IS_ERR(scope = copy_net_ns(CLONE_NEWNET, NULL, NULL)));
         const struct sockaddr_nl address = {.nl_family = AF_NETLINK, .nl_pid = 42};
         const struct sockaddr_nl automatic = {.nl_family = AF_NETLINK};
         int initial = (int)call(__NR_socket, AF_NETLINK, SOCK_RAW, protocols[i], 0, 0);
         assert(initial >= 0);
         assert(!call(__NR_bind, initial, (uintptr_t)&address, sizeof(address), 0, 0));
-        current.net_ns = scope;
+        current.nsproxy->net_ns = scope;
         int isolated = (int)call(__NR_socket, AF_NETLINK, SOCK_RAW, protocols[i], 0, 0);
         int duplicate = (int)call(__NR_socket, AF_NETLINK, SOCK_RAW, protocols[i], 0, 0);
         assert(isolated >= 0 && duplicate >= 0);
@@ -492,18 +554,20 @@ static void check_netlink_namespace_ports(void)
         assert(assigned.nl_pid && assigned.nl_pid != 42);
         task_netlink_release(&files[duplicate]); files[duplicate] = (struct task_file){0};
         task_netlink_release(&files[initial]); files[initial] = (struct task_file){0};
-        current.net_ns = NULL;
+        current.nsproxy->net_ns = NULL;
         initial = (int)call(__NR_socket, AF_NETLINK, SOCK_RAW, protocols[i], 0, 0);
         assert(initial >= 0);
         assert(!call(__NR_bind, initial, (uintptr_t)&automatic, sizeof(automatic), 0, 0));
         size = sizeof(assigned);
         assert(!call(__NR_getsockname, initial, (uintptr_t)&assigned, (uintptr_t)&size, 0, 0));
         assert(assigned.nl_pid == 42);
-        assert(scope->references == 2);
-        net_namespace_put(scope); /* The moved socket now owns the last reference. */
+        assert(refcount_read(&scope->ns.count) == 2);
+        put_net(scope); /* The moved socket now owns the last reference. */
         task_netlink_release(&files[isolated]); files[isolated] = (struct task_file){0};
         task_netlink_release(&files[initial]); files[initial] = (struct task_file){0};
-        current = (struct task){0};
+        namespaces.net_ns = NULL;
+        current = (struct task_struct){.nsproxy = &namespaces};
+        net_namespace_reap();
         assert(!allocations);
     }
     puts("PASS netlink namespace ports: explicit, automatic, moved FD and retained identity");
@@ -512,9 +576,9 @@ static void check_netlink_namespace_ports(void)
 /** @brief Keep processed udev unicast and multicast in the sender socket's scope. */
 static void check_netlink_namespace_delivery(void)
 {
-    struct net_namespace *first, *second;
-    assert(!net_namespace_create(NULL, &first));
-    assert(!net_namespace_create(NULL, &second));
+    struct net *first, *second;
+    assert(!IS_ERR(first = copy_net_ns(CLONE_NEWNET, NULL, NULL)));
+    assert(!IS_ERR(second = copy_net_ns(CLONE_NEWNET, NULL, NULL)));
     current.pid = 651;
     current.cap_effective = 1ULL << CAP_NET_ADMIN;
     const struct sockaddr_nl sender_address = {.nl_family = AF_NETLINK, .nl_pid = 42, .nl_groups = 2};
@@ -522,13 +586,13 @@ static void check_netlink_namespace_delivery(void)
     const struct sockaddr_nl multicast = {.nl_family = AF_NETLINK, .nl_groups = 2};
     const struct sockaddr_nl unicast = {.nl_family = AF_NETLINK, .nl_pid = 77};
     const struct sockaddr_nl absent = {.nl_family = AF_NETLINK, .nl_pid = 78};
-    current.net_ns = first;
+    current.nsproxy->net_ns = first;
     int sender = (int)call(__NR_socket, AF_NETLINK, SOCK_RAW, NETLINK_KOBJECT_UEVENT, 0, 0);
     int receiver = (int)call(__NR_socket, AF_NETLINK, SOCK_RAW, NETLINK_KOBJECT_UEVENT, 0, 0);
     assert(sender >= 0 && receiver >= 0);
     assert(!call(__NR_bind, sender, (uintptr_t)&sender_address, sizeof(sender_address), 0, 0));
     assert(!call(__NR_bind, receiver, (uintptr_t)&receiver_address, sizeof(receiver_address), 0, 0));
-    current.net_ns = second;
+    current.nsproxy->net_ns = second;
     int other_sender = (int)call(__NR_socket, AF_NETLINK, SOCK_RAW, NETLINK_KOBJECT_UEVENT, 0, 0);
     int other_receiver = (int)call(__NR_socket, AF_NETLINK, SOCK_RAW, NETLINK_KOBJECT_UEVENT, 0, 0);
     assert(other_sender >= 0 && other_receiver >= 0);
@@ -552,13 +616,15 @@ static void check_netlink_namespace_delivery(void)
                             (uintptr_t)&unicast, sizeof(unicast)) == -LINUX_ECONNREFUSED);
     assert(task_netlink_send(&files[sender], payload, sizeof(payload), 0,
                             (uintptr_t)&absent, sizeof(absent)) == -LINUX_ECONNREFUSED);
-    current.net_ns = NULL;
+    current.nsproxy->net_ns = NULL;
     for (int fd = 0; fd < 4; ++fd) {
         task_netlink_release(&files[fd]); files[fd] = (struct task_file){0};
     }
-    assert(first->references == 1 && second->references == 1);
-    net_namespace_put(first); net_namespace_put(second);
-    current = (struct task){0};
+    assert(refcount_read(&first->ns.count) == 1 && refcount_read(&second->ns.count) == 1);
+    put_net(first); put_net(second);
+    namespaces.net_ns = NULL;
+    current = (struct task_struct){.nsproxy = &namespaces};
+    net_namespace_reap();
     assert(!allocations);
     puts("PASS netlink namespace delivery: same-port unicast, multicast and moved sender FD");
 }
@@ -596,16 +662,16 @@ static void check_ipv4_address_flags(void)
 static void check_netlink_namespace_events(void)
 {
     struct user_namespace *owner;
-    struct net_namespace *root_owned, *user_owned;
+    struct net *root_owned, *user_owned;
     assert(!user_namespace_create(&current, &owner));
-    assert(!net_namespace_create(NULL, &root_owned));
-    assert(!net_namespace_create(owner, &user_owned));
-    user_namespace_put(owner);
-    struct net_namespace *scopes[] = {NULL, root_owned, user_owned};
+    assert(!IS_ERR(root_owned = copy_net_ns(CLONE_NEWNET, NULL, NULL)));
+    assert(!IS_ERR(user_owned = copy_net_ns(CLONE_NEWNET, owner, NULL)));
+    put_user_ns(owner);
+    struct net *scopes[] = {NULL, root_owned, user_owned};
     int subscribers[3];
     const struct sockaddr_nl kernel_group = {.nl_family = AF_NETLINK, .nl_groups = 1};
     for (unsigned i = 0; i < 3; ++i) {
-        current.net_ns = scopes[i];
+        current.nsproxy->net_ns = scopes[i];
         subscribers[i] = (int)call(__NR_socket, AF_NETLINK, SOCK_RAW, NETLINK_KOBJECT_UEVENT, 0, 0);
         assert(subscribers[i] >= 0);
         assert(!call(__NR_bind, subscribers[i], (uintptr_t)&kernel_group, sizeof(kernel_group), 0, 0));
@@ -651,7 +717,7 @@ static void check_netlink_namespace_events(void)
     }
     const struct sockaddr_nl route_group = {.nl_family = AF_NETLINK, .nl_groups = RTMGRP_IPV6_IFADDR};
     for (unsigned i = 0; i < 3; ++i) {
-        current.net_ns = scopes[i];
+        current.nsproxy->net_ns = scopes[i];
         subscribers[i] = (int)call(__NR_socket, AF_NETLINK, SOCK_RAW, NETLINK_ROUTE, 0, 0);
         assert(subscribers[i] >= 0);
         assert(!call(__NR_bind, subscribers[i], (uintptr_t)&route_group, sizeof(route_group), 0, 0));
@@ -667,15 +733,17 @@ static void check_netlink_namespace_events(void)
     assert(receive(subscribers[0], output, sizeof(output)) == -LINUX_ENOBUFS);
     assert(receive(subscribers[1], output, sizeof(output)) == -LINUX_EAGAIN);
     assert(receive(subscribers[2], output, sizeof(output)) == -LINUX_EAGAIN);
-    current.net_ns = NULL;
+    current.nsproxy->net_ns = NULL;
     for (unsigned i = 0; i < 3; ++i) {
         task_netlink_release(&files[subscribers[i]]);
         files[subscribers[i]] = (struct task_file){0};
     }
-    assert(root_owned->references == 1 && user_owned->references == 1);
-    net_namespace_put(root_owned); net_namespace_put(user_owned);
+    assert(refcount_read(&root_owned->ns.count) == 1 && refcount_read(&user_owned->ns.count) == 1);
+    put_net(root_owned); put_net(user_owned);
     additional_address = false;
-    current = (struct task){0};
+    namespaces.net_ns = NULL;
+    current = (struct task_struct){.nsproxy = &namespaces};
+    net_namespace_reap();
     assert(!allocations);
     puts("PASS netlink namespace events: route notifications, overruns and device-event user owner");
 }
@@ -683,23 +751,24 @@ static void check_netlink_namespace_events(void)
 /** @brief Balance namespace references on socket allocation and FD-table failures. */
 static void check_netlink_namespace_failures(void)
 {
-    struct net_namespace *scope;
-    assert(!net_namespace_create(NULL, &scope));
-    current.net_ns = scope;
+    struct net *scope;
+    assert(!IS_ERR(scope = copy_net_ns(CLONE_NEWNET, NULL, NULL)));
+    current.nsproxy->net_ns = scope;
     allocation_fail_after = 0;
     assert(call(__NR_socket, AF_NETLINK, SOCK_RAW, NETLINK_ROUTE, 0, 0) == -LINUX_ENOMEM);
     allocation_fail_after = -1;
-    assert(scope->references == 1);
+    assert(refcount_read(&scope->ns.count) == 1);
     for (unsigned i = 0; i < 4; ++i)
         assert(call(__NR_socket, AF_NETLINK, SOCK_RAW, NETLINK_ROUTE, 0, 0) == i);
-    assert(scope->references == 5);
+    assert(refcount_read(&scope->ns.count) == 5);
     assert(call(__NR_socket, AF_NETLINK, SOCK_RAW, NETLINK_ROUTE, 0, 0) == -LINUX_EMFILE);
-    assert(scope->references == 5);
-    current.net_ns = NULL;
-    net_namespace_put(scope);
+    assert(refcount_read(&scope->ns.count) == 5);
+    current.nsproxy->net_ns = NULL;
+    put_net(scope);
     for (unsigned i = 0; i < 4; ++i) {
         task_netlink_release(&files[i]); files[i] = (struct task_file){0};
     }
+    net_namespace_reap();
     assert(!allocations);
     puts("PASS netlink namespace cleanup: ENOMEM, EMFILE and final socket release");
 }
@@ -756,6 +825,7 @@ static void check_netlink_buffers(void)
         task_netlink_release(&files[other]); files[other] = (struct task_file){0};
         task_netlink_release(&files[fd]); files[fd] = (struct task_file){0};
     }
+    net_namespace_reap();
     assert(!allocations);
 }
 
@@ -813,6 +883,7 @@ static void check_netlink_buffer_limits(void)
     assert(!call(__NR_setsockopt, fd, SOL_SOCKET, 7, (uintptr_t)&value, sizeof(value)));
     assert(send_req(fd, payload, 8196) == -LINUX_EMSGSIZE);
     task_netlink_release(&files[fd]); files[fd] = (struct task_file){0};
+    net_namespace_reap();
     assert(!allocations);
     puts("PASS netlink buffer limits: doubling/clamp/minimum, independent options, queue shrink/drain, dump reservation and send boundary");
 }
@@ -848,6 +919,7 @@ static void check_netlink_reuseaddr(void)
         task_netlink_release(&files[other]); files[other] = (struct task_file){0};
         task_netlink_release(&files[fd]); files[fd] = (struct task_file){0};
     }
+    net_namespace_reap();
     assert(!allocations);
     puts("PASS route and kobject netlink SO_REUSEADDR: state and exclusive port binding");
 }
@@ -887,6 +959,7 @@ static void check_network_service_groups(void)
                  (uintptr_t)&groups, (uintptr_t)&size));
     assert(groups == (uint32_t)expected);
     task_netlink_release(&files[fd]); files[fd] = (struct task_file){0};
+    net_namespace_reap();
     assert(!nl_snapshots && allocations == baseline);
     puts("PASS official network service route groups and 64-bit membership query");
 }
@@ -954,6 +1027,7 @@ static void check_netlink_metadata_options(void)
         task_netlink_release(&files[other]); files[other] = (struct task_file){0};
         task_netlink_release(&files[fd]); files[fd] = (struct task_file){0};
     }
+    net_namespace_reap();
     assert(allocations == baseline);
     puts("PASS netlink metadata options: per-OFD state, short buffers and membership lifecycle");
 }
@@ -1070,7 +1144,9 @@ static void check_uevent_userspace_delivery(void)
         task_netlink_release(&files[fd]);
         files[fd] = (struct task_file){0};
     }
-    current = (struct task){0};
+    namespaces.net_ns = NULL;
+    current = (struct task_struct){.nsproxy = &namespaces};
+    net_namespace_reap();
     assert(!allocations);
     puts("PASS kobject uevent: coldplug bursts, receive budgets, group isolation and sender metadata");
 }
@@ -1232,13 +1308,13 @@ static void check_scoped_loopback(int fd, bool up)
 static void check_netlink_interface_scopes(void)
 {
     unsigned baseline = allocations;
-    struct net_namespace *first, *second;
-    assert(!net_namespace_create(NULL, &first));
-    assert(!net_namespace_create(NULL, &second));
-    current.net_ns = first;
+    struct net *first, *second;
+    assert(!IS_ERR(first = copy_net_ns(CLONE_NEWNET, NULL, NULL)));
+    assert(!IS_ERR(second = copy_net_ns(CLONE_NEWNET, NULL, NULL)));
+    current.nsproxy->net_ns = first;
     int first_fd = (int)call(__NR_socket, AF_NETLINK, SOCK_RAW, NETLINK_ROUTE, 0, 0);
     assert(first_fd >= 0);
-    current.net_ns = second;
+    current.nsproxy->net_ns = second;
     int second_fd = (int)call(__NR_socket, AF_NETLINK, SOCK_RAW, NETLINK_ROUTE, 0, 0);
     assert(second_fd >= 0);
     check_scoped_loopback(first_fd, false);
@@ -1275,10 +1351,12 @@ static void check_netlink_interface_scopes(void)
     assert(header->nlmsg_type == RTM_NEWROUTE);
     assert(((struct rtmsg *)(header + 1))->rtm_dst_len == 8);
     assert(NLMSG_ALIGN(header->nlmsg_len) == (unsigned)bytes);
-    current = (struct task){0};
+    namespaces.net_ns = NULL;
+    current = (struct task_struct){.nsproxy = &namespaces};
     task_netlink_release(&files[first_fd]); files[first_fd] = (struct task_file){0};
     task_netlink_release(&files[second_fd]); files[second_fd] = (struct task_file){0};
-    net_namespace_put(first); net_namespace_put(second);
+    put_net(first); put_net(second);
+    net_namespace_reap();
     assert(allocations == baseline);
     puts("PASS network-scoped interface dumps, loopback state, IPv4 routes and moved netlink FD");
 }
@@ -1291,18 +1369,18 @@ static void check_netlink_interface_authority(void)
     current.euid = 1000;
     assert(!user_namespace_create(&current, &owner));
     assert(!user_namespace_create(&current, &other_owner));
-    struct net_namespace *owned, *other;
-    assert(!net_namespace_create(owner, &owned));
-    assert(!net_namespace_create(other_owner, &other));
-    struct net_namespace *scopes[] = {owned, other, NULL};
+    struct net *owned, *other;
+    assert(!IS_ERR(owned = copy_net_ns(CLONE_NEWNET, owner, NULL)));
+    assert(!IS_ERR(other = copy_net_ns(CLONE_NEWNET, other_owner, NULL)));
+    struct net *scopes[] = {owned, other, NULL};
     int sockets[3];
     for (unsigned i = 0; i < 3; ++i) {
-        current.net_ns = scopes[i];
+        current.nsproxy->net_ns = scopes[i];
         sockets[i] = (int)call(__NR_socket, AF_NETLINK, SOCK_RAW, NETLINK_ROUTE, 0, 0);
         assert(sockets[i] >= 0);
     }
     current.user_ns = owner;
-    current.net_ns = other;
+    current.nsproxy->net_ns = other;
     current.cap_effective = 1ULL << CAP_NET_ADMIN;
     struct ifreq request = {.ifr_name = "lo", .data.flags = IFF_UP};
     assert(!task_netlink_ioctl(&files[sockets[0]], SIOCSIFFLAGS, (uintptr_t)&request));
@@ -1330,16 +1408,19 @@ static void check_netlink_interface_authority(void)
     assert(send_req(sockets[0], &change, sizeof(change)) == sizeof(change));
     assert(receive(sockets[0], output, sizeof(output)) > 0);
     assert(((struct nlmsgerr *)((struct nlmsghdr *)(void *)output + 1))->error == -LINUX_EPERM);
-    current = (struct task){.euid = 2000, .cap_effective = 1ULL << CAP_NET_ADMIN};
+    namespaces.net_ns = NULL;
+    current = (struct task_struct){.nsproxy = &namespaces, .euid = 2000, .cap_effective = 1ULL << CAP_NET_ADMIN};
     request.data.flags = IFF_UP;
     assert(!task_netlink_ioctl(&files[sockets[1]], SIOCSIFFLAGS, (uintptr_t)&request));
-    current = (struct task){0};
+    namespaces.net_ns = NULL;
+    current = (struct task_struct){.nsproxy = &namespaces};
     for (unsigned i = 0; i < 3; ++i) {
         task_netlink_release(&files[sockets[i]]);
         files[sockets[i]] = (struct task_file){0};
     }
-    net_namespace_put(owned); net_namespace_put(other);
-    user_namespace_put(owner); user_namespace_put(other_owner);
+    put_net(owned); put_net(other);
+    put_user_ns(owner); put_user_ns(other_owner);
+    net_namespace_reap();
     assert(allocations == baseline);
     puts("PASS interface authority: creating scope, local and ancestor admin, cross-owner denial");
 }
@@ -1348,9 +1429,9 @@ static void check_netlink_interface_authority(void)
 static void check_scoped_ipv4_routes(void)
 {
     unsigned baseline = allocations;
-    struct net_namespace *first, *second;
-    assert(!net_namespace_create(NULL, &first));
-    assert(!net_namespace_create(NULL, &second));
+    struct net *first, *second;
+    assert(!IS_ERR(first = copy_net_ns(CLONE_NEWNET, NULL, NULL)));
+    assert(!IS_ERR(second = copy_net_ns(CLONE_NEWNET, NULL, NULL)));
     assert(!net_interface_set_up(first, NET_IF_LOOPBACK, true));
     assert(!net_interface_set_up(second, NET_IF_LOOPBACK, true));
     struct net_ipv4_route route = {.destination = 0xc6336400u, .mask = 0xffffff00u,
@@ -1372,9 +1453,9 @@ static void check_scoped_ipv4_routes(void)
     assert(first->ipv4_routes->route.metric == 20);
     char text[2048] = {0};
     struct text_stream stream = {.buffer = text, .capacity = sizeof(text) - 1};
-    current.net_ns = first;
+    current.nsproxy->net_ns = first;
     assert(!net_proc_emit(&stream, "route") && strstr(text, "006433c6"));
-    current.net_ns = second;
+    current.nsproxy->net_ns = second;
     memset(text, 0, sizeof(text));
     stream = (struct text_stream){.buffer = text, .capacity = sizeof(text) - 1};
     assert(!net_proc_emit(&stream, "route") && !strstr(text, "006433c6"));
@@ -1390,8 +1471,10 @@ static void check_scoped_ipv4_routes(void)
     assert(net_ipv4_route_update(second, &route, true, false) == -LINUX_ESRCH);
     assert(!net_ipv4_route_update(first, &route, true, false) && !first->ipv4_routes);
     assert(!net_ipv4_route_update(first, &route, false, false));
-    current = (struct task){0};
-    net_namespace_put(first); net_namespace_put(second);
+    namespaces.net_ns = NULL;
+    current = (struct task_struct){.nsproxy = &namespaces};
+    put_net(first); put_net(second);
+    net_namespace_reap();
     assert(allocations == baseline);
     puts("PASS scoped IPv4 routes and proc: isolation, OOM, replacement, removal and final cleanup");
 }
@@ -1400,14 +1483,14 @@ static void check_scoped_ipv4_routes(void)
 static void check_scoped_link_events(void)
 {
     unsigned baseline = allocations;
-    struct net_namespace *first, *second;
-    assert(!net_namespace_create(NULL, &first));
-    assert(!net_namespace_create(NULL, &second));
-    struct net_namespace *scopes[] = {NULL, first, second};
+    struct net *first, *second;
+    assert(!IS_ERR(first = copy_net_ns(CLONE_NEWNET, NULL, NULL)));
+    assert(!IS_ERR(second = copy_net_ns(CLONE_NEWNET, NULL, NULL)));
+    struct net *scopes[] = {NULL, first, second};
     int sockets[3];
     struct sockaddr_nl address = {.nl_family = AF_NETLINK, .nl_groups = RTMGRP_LINK};
     for (unsigned i = 0; i < 3; ++i) {
-        current.net_ns = scopes[i];
+        current.nsproxy->net_ns = scopes[i];
         sockets[i] = (int)call(__NR_socket, AF_NETLINK, SOCK_RAW, NETLINK_ROUTE, 0, 0);
         assert(sockets[i] >= 0);
         unsigned before = allocations;
@@ -1440,7 +1523,7 @@ static void check_scoped_link_events(void)
     assert(receive(sockets[1], output, sizeof(output)) > 0);
     header = (void *)output;
     assert(header->nlmsg_type == RTM_NEWLINK && !(((struct ifinfomsg *)(header + 1))->ifi_flags & IFF_UP));
-    current.net_ns = first;
+    current.nsproxy->net_ns = first;
     int duplicate = (int)call(__NR_socket, AF_NETLINK, SOCK_RAW, NETLINK_ROUTE, 0, 0);
     assert(duplicate >= 0);
     assert(!call(__NR_bind, duplicate, (uintptr_t)&address, sizeof(address), 0, 0));
@@ -1450,12 +1533,14 @@ static void check_scoped_link_events(void)
     assert(!call(__NR_setsockopt, duplicate, SOL_NETLINK, NETLINK_DROP_MEMBERSHIP,
                  (uintptr_t)&group, sizeof(group)));
     assert(!nl_find_snapshot(first) && nl_find_snapshot(second) && nl_find_snapshot(NULL));
-    current = (struct task){0};
+    namespaces.net_ns = NULL;
+    current = (struct task_struct){.nsproxy = &namespaces};
     task_netlink_release(&files[duplicate]); files[duplicate] = (struct task_file){0};
     for (unsigned i = 0; i < 3; i += 2) {
         task_netlink_release(&files[sockets[i]]); files[sockets[i]] = (struct task_file){0};
     }
-    net_namespace_put(first); net_namespace_put(second);
+    put_net(first); put_net(second);
+    net_namespace_reap();
     assert(!nl_snapshots && allocations == baseline);
     puts("PASS scoped link events: capture rollback, delivery, overrun, retry and last subscriber");
 }
@@ -1497,21 +1582,21 @@ static void check_ipv4_event(int fd, uint16_t type, uint32_t expected, uint32_t 
 static void check_scoped_ipv4_events(void)
 {
     unsigned baseline = allocations;
-    struct net_namespace *first, *second;
-    assert(!net_namespace_create(NULL, &first));
-    assert(!net_namespace_create(NULL, &second));
+    struct net *first, *second;
+    assert(!IS_ERR(first = copy_net_ns(CLONE_NEWNET, NULL, NULL)));
+    assert(!IS_ERR(second = copy_net_ns(CLONE_NEWNET, NULL, NULL)));
     assert(!net_interface_set_up(first, NET_IF_LOOPBACK, true));
     assert(!net_interface_set_up(second, NET_IF_LOOPBACK, true));
-    struct net_namespace *scopes[] = {first, second, NULL};
+    struct net *scopes[] = {first, second, NULL};
     int sockets[3];
     struct sockaddr_nl address = {.nl_family = AF_NETLINK, .nl_groups = 0x50};
     for (unsigned i = 0; i < 3; ++i) {
-        current.net_ns = scopes[i];
+        current.nsproxy->net_ns = scopes[i];
         sockets[i] = (int)call(__NR_socket, AF_NETLINK, SOCK_RAW, NETLINK_ROUTE, 0, 0);
         assert(sockets[i] >= 0);
         assert(!call(__NR_bind, sockets[i], (uintptr_t)&address, sizeof(address), 0, 0));
     }
-    current.net_ns = second;
+    current.nsproxy->net_ns = second;
     assert(!net_interface_configure_ipv4(first, 1, 0xc6336401u, 0xffffff00u, 0xc63364ffu));
     check_ipv4_event(sockets[0], RTM_DELADDR, 0x7f000001u, 1);
     check_ipv4_event(sockets[0], RTM_NEWADDR, 0xc6336401u, 1);
@@ -1557,8 +1642,10 @@ static void check_scoped_ipv4_events(void)
         assert(receive(sockets[i], output, sizeof(output)) == -LINUX_EAGAIN);
         task_netlink_release(&files[sockets[i]]); files[sockets[i]] = (struct task_file){0};
     }
-    current = (struct task){0};
-    net_namespace_put(first); net_namespace_put(second);
+    namespaces.net_ns = NULL;
+    current = (struct task_struct){.nsproxy = &namespaces};
+    put_net(first); put_net(second);
+    net_namespace_reap();
     assert(!nl_snapshots && allocations == baseline);
     puts("PASS IPv4 notifications: scope, address/route replacement, OOM retry and detached interface");
 }
@@ -1624,7 +1711,7 @@ static void check_scoped_ipv6_control(void)
     current.euid = 1000;
     for (unsigned i = 0; i < 2; ++i) {
         assert(!user_namespace_create(&current, &owners[i]));
-        assert(!net_namespace_create(owners[i], &scoped_ipv6[i].ns));
+        assert(!IS_ERR(scoped_ipv6[i].ns = copy_net_ns(CLONE_NEWNET, owners[i], NULL)));
         scoped_ipv6[i].address = (struct net_ipv6_address){
             .address.s6_addr = {0x20, 1, 0x0d, 0xb8, 0, i + 1},
             .ifindex = 1, .prefix_length = 64, .flags = NET_IPV6_ADDR_PERMANENT,
@@ -1635,20 +1722,20 @@ static void check_scoped_ipv6_control(void)
             .flags = RTF_UP, .valid_until = UINT64_MAX};
         scoped_ipv6[i].has_address = scoped_ipv6[i].has_route = true;
     }
-    struct net_namespace *scopes[] = {scoped_ipv6[0].ns, scoped_ipv6[1].ns, NULL};
+    struct net *scopes[] = {scoped_ipv6[0].ns, scoped_ipv6[1].ns, NULL};
     int listeners[3];
     const struct sockaddr_nl subscription = {.nl_family = AF_NETLINK,
         .nl_groups = RTMGRP_IPV6_IFADDR | RTMGRP_IPV6_ROUTE};
     for (unsigned i = 0; i < 3; ++i) {
-        current.net_ns = scopes[i];
+        current.nsproxy->net_ns = scopes[i];
         listeners[i] = (int)call(__NR_socket, AF_NETLINK, SOCK_RAW, NETLINK_ROUTE, 0, 0);
         assert(listeners[i] >= 0);
         assert(!call(__NR_bind, listeners[i], (uintptr_t)&subscription, sizeof(subscription), 0, 0));
     }
-    current.net_ns = scopes[0];
+    current.nsproxy->net_ns = scopes[0];
     int command = (int)call(__NR_socket, AF_NETLINK, SOCK_RAW, NETLINK_ROUTE, 0, 0);
     assert(command >= 0);
-    current.net_ns = scopes[1];
+    current.nsproxy->net_ns = scopes[1];
     current.user_ns = owners[0];
     current.cap_effective = 1ULL << CAP_NET_ADMIN;
     unsigned char output[2048];
@@ -1669,7 +1756,7 @@ static void check_scoped_ipv6_control(void)
     const char *leaves[] = {"if_inet6", "ipv6_route"};
     const char *markers[] = {"20010db8000100000000000000000000", "20010db8000200000000000000000000"};
     for (unsigned i = 0; i < 2; ++i) {
-        current.net_ns = scopes[i];
+        current.nsproxy->net_ns = scopes[i];
         for (unsigned j = 0; j < 2; ++j) {
             char text[2048] = {0};
             struct text_stream stream = {.buffer = text, .capacity = sizeof(text) - 1};
@@ -1677,7 +1764,7 @@ static void check_scoped_ipv6_control(void)
             assert(strstr(text, markers[i]) && !strstr(text, markers[1 - i]));
         }
     }
-    current.net_ns = scopes[1];
+    current.nsproxy->net_ns = scopes[1];
     struct { struct nlmsghdr h; struct ifaddrmsg m; struct rtattr a; struct in6_addr ip; } address = {
         .h = {.nlmsg_len = sizeof(address), .nlmsg_type = RTM_DELADDR,
               .nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK},
@@ -1734,17 +1821,19 @@ static void check_scoped_ipv6_control(void)
     assert(!net_ipv6_interface_ioctl(scopes[0], SIOCADDRT, (uintptr_t)&in6route));
     check_ipv6_event(listeners, RTM_NEWROUTE, &route.ip);
     assert(scoped_ipv6[0].mutations == 8 && !scoped_ipv6[1].mutations && !updates);
-    current = (struct task){0};
+    namespaces.net_ns = NULL;
+    current = (struct task_struct){.nsproxy = &namespaces};
     task_netlink_release(&files[command]); files[command] = (struct task_file){0};
     for (unsigned i = 0; i < 3; ++i) {
         task_netlink_release(&files[listeners[i]]);
         files[listeners[i]] = (struct task_file){0};
     }
     for (unsigned i = 0; i < 2; ++i) {
-        net_namespace_put(scopes[i]);
-        user_namespace_put(owners[i]);
+        put_net(scopes[i]);
+        put_user_ns(owners[i]);
     }
     memset(scoped_ipv6, 0, sizeof(scoped_ipv6));
+    net_namespace_reap();
     assert(!nl_snapshots && allocations == baseline);
     puts("PASS scoped IPv6 control dumps, mutations, notifications, proc and owner authority");
 }
@@ -1826,16 +1915,16 @@ static void check_ctrl_error(int fd, const void *request, unsigned length, int e
 static void check_generic_netlink(void)
 {
     unsigned baseline = allocations;
-    struct net_namespace *scope;
-    assert(!net_namespace_create(NULL, &scope));
-    current.net_ns = scope;
+    struct net *scope;
+    assert(!IS_ERR(scope = copy_net_ns(CLONE_NEWNET, NULL, NULL)));
+    current.nsproxy->net_ns = scope;
     int fd = (int)call(__NR_socket, AF_NETLINK, SOCK_RAW | SOCK_NONBLOCK | SOCK_CLOEXEC,
                       NETLINK_GENERIC, 0, 0);
-    assert(fd >= 0 && (files[fd].fd_flags & RELIEFOS_FD_CLOEXEC));
-    assert(scope->references == 2);
+    assert(fd >= 0 && (fd_flags[fd] & RELIEFOS_FD_CLOEXEC));
+    assert(refcount_read(&scope->ns.count) == 2);
     const struct sockaddr_nl address = {.nl_family = AF_NETLINK, .nl_pid = 901};
     assert(!call(__NR_bind, fd, (uintptr_t)&address, sizeof(address), 0, 0));
-    current.net_ns = NULL;
+    current.nsproxy->net_ns = NULL;
     struct {
         struct nlmsghdr header;
         struct genlmsghdr body;
@@ -1967,8 +2056,9 @@ static void check_generic_netlink(void)
                  (uintptr_t)&group, sizeof(group)));
     /* Final close also releases a pending multipart reply and the creating scope. */
     assert(send_req(fd, &query, 20) == 20);
-    net_namespace_put(scope);
+    put_net(scope);
     task_netlink_release(&files[fd]); files[fd] = (struct task_file){0};
+    net_namespace_reap();
     assert(allocations == baseline && !netlink_sockets && !nl_snapshots);
     puts("PASS generic netlink nlctrl lookup/dump, Linux errors, ACK, groups, queues and creating scope");
 }
@@ -1977,7 +2067,8 @@ static void check_generic_netlink(void)
 static void check_link_rename(void)
 {
     unsigned baseline = allocations;
-    current = (struct task){.cap_effective = 1ULL << CAP_NET_ADMIN};
+    namespaces.net_ns = NULL;
+    current = (struct task_struct){.nsproxy = &namespaces, .cap_effective = 1ULL << CAP_NET_ADMIN};
     int command = (int)call(__NR_socket, AF_NETLINK, SOCK_RAW, NETLINK_ROUTE, 0, 0);
     int listener = (int)call(__NR_socket, AF_NETLINK, SOCK_RAW, NETLINK_ROUTE, 0, 0);
     int events = (int)call(__NR_socket, AF_NETLINK, SOCK_RAW, NETLINK_KOBJECT_UEVENT, 0, 0);
@@ -2054,12 +2145,12 @@ static void check_link_rename(void)
         task_netlink_release(&files[i]);
         files[i] = (struct task_file){0};
     }
-    struct net_namespace *first, *second;
-    assert(!net_namespace_create(NULL, &first) && !net_namespace_create(NULL, &second));
-    current.net_ns = first;
+    struct net *first, *second;
+    assert(!IS_ERR(first = copy_net_ns(CLONE_NEWNET, NULL, NULL)) && !IS_ERR(second = copy_net_ns(CLONE_NEWNET, NULL, NULL)));
+    current.nsproxy->net_ns = first;
     command = (int)call(__NR_socket, AF_NETLINK, SOCK_RAW, NETLINK_ROUTE, 0, 0);
     assert(command >= 0);
-    current.net_ns = second;
+    current.nsproxy->net_ns = second;
     request.link.ifi_index = NET_IF_LOOPBACK;
     strcpy(request.name, "eth0");
     check_ipv6_ack(command, &request, sizeof(request), 0);
@@ -2068,9 +2159,11 @@ static void check_link_rename(void)
     assert(net_interface_index(NULL, "eth0") == 2 && net_interface_index(NULL, "lo") == 1);
     task_netlink_release(&files[command]);
     files[command] = (struct task_file){0};
-    current = (struct task){0};
-    net_namespace_put(first);
-    net_namespace_put(second);
+    namespaces.net_ns = NULL;
+    current = (struct task_struct){.nsproxy = &namespaces};
+    put_net(first);
+    put_net(second);
+    net_namespace_reap();
     assert(allocations == baseline);
     puts("PASS indexed interface rename: permission, ioctl, name collision and route/move notifications");
 }
@@ -2080,8 +2173,9 @@ static void check_networkd_address(void)
 {
     struct net_interface *iface = net_interface_get(NULL, 2);
     struct net_interface saved = *iface;
-    struct task saved_task = current;
-    current = (struct task){.cap_effective = 1ULL << CAP_NET_ADMIN};
+    struct task_struct saved_task = current;
+    namespaces.net_ns = NULL;
+    current = (struct task_struct){.nsproxy = &namespaces, .cap_effective = 1ULL << CAP_NET_ADMIN};
     int fd = (int)call(__NR_socket, AF_NETLINK, SOCK_RAW, NETLINK_ROUTE, 0, 0);
     assert(fd >= 0);
     struct {
@@ -2163,8 +2257,9 @@ static void check_networkd_address(void)
 /** @brief Exercise networkd's standalone IPv6 gateway creation through its actual socket entry. */
 static void check_networkd_nexthop(void)
 {
-    struct task saved = current;
-    current = (struct task){.cap_effective = 1ULL << CAP_NET_ADMIN};
+    struct task_struct saved = current;
+    namespaces.net_ns = NULL;
+    current = (struct task_struct){.nsproxy = &namespaces, .cap_effective = 1ULL << CAP_NET_ADMIN};
     int fd = (int)call(__NR_socket, AF_NETLINK, SOCK_RAW, NETLINK_ROUTE, 0, 0);
     assert(fd >= 0);
     struct {
@@ -2210,6 +2305,7 @@ static void check_networkd_nexthop(void)
     check_ipv6_ack(fd, &request, sizeof(request), 0);
     check_ipv6_ack(fd, &request, sizeof(request), -LINUX_ENOENT);
     task_netlink_release(&files[fd]); files[fd] = (struct task_file){0};
+    namespaces.net_ns = NULL;
     current = saved;
     puts("PASS networkd standalone nexthop creation and removal");
 }
@@ -2218,13 +2314,15 @@ static void check_networkd_nexthop(void)
 static void check_link_addrgen(void)
 {
     unsigned baseline = allocations;
-    struct task saved = current;
-    struct net_namespace *scope = NULL;
-    assert(!net_namespace_create(NULL, &scope));
-    current = (struct task){.net_ns = scope, .cap_effective = 1ULL << CAP_NET_ADMIN};
+    struct task_struct saved = current;
+    struct net *scope = NULL;
+    assert(!IS_ERR(scope = copy_net_ns(CLONE_NEWNET, NULL, NULL)));
+    namespaces.net_ns = NULL;
+    current = (struct task_struct){.nsproxy = &namespaces, .cap_effective = 1ULL << CAP_NET_ADMIN};
+    current.nsproxy->net_ns = scope;
     int fd = (int)call(__NR_socket, AF_NETLINK, SOCK_RAW, NETLINK_ROUTE, 0, 0);
     assert(fd >= 0);
-    current.net_ns = NULL;
+    current.nsproxy->net_ns = NULL;
     struct {
         struct nlmsghdr header;
         struct ifinfomsg link;
@@ -2286,8 +2384,10 @@ static void check_link_addrgen(void)
     files[fd] = (struct task_file){0};
     addrgen_control.ns = NULL;
     addrgen_control.ifindex = 0;
-    net_namespace_put(scope);
+    put_net(scope);
+    namespaces.net_ns = NULL;
     current = saved;
+    net_namespace_reap();
     assert(allocations == baseline);
     puts("PASS nested IPv6 link policy: networkd wire format, dump, socket scope, errors and authority");
 }
@@ -2489,6 +2589,7 @@ int main(void)
     assert(net_proc_emit(&stream,"tcp6")==0 && !strcmp(text,"tcp6\n"));
     task_netlink_release(&files[fd]);
     net_interface_remove(2);
+    net_namespace_reap();
     assert(!allocations);
     puts("PASS route-netlink dumps/updates, rtgenmsg requests, multicast/overflow, IPv6 ioctl and proc");
     return 0;

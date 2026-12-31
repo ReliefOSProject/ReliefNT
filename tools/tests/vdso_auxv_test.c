@@ -1,9 +1,10 @@
 /* Check the initial ELF stack and the native/private entry register contracts. */
 #include <assert.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <reliefnt/user_namespace.h>
+#include <linux/user_namespace.h>
 #include "../../fs/fs_internal.h"
 #include "../../kernel/exec/userland.c"
 
@@ -30,7 +31,7 @@ void kernel_free(void *memory)
 
 /* Supply retained-inode metadata and external CLONE_FS ownership at the
  * credential preparer's boundary. The real namespace and exec logic run. */
-int vfs_path_permissions(const struct vfs_path *path, struct reliefos_permissions *value, bool write)
+int vfs_path_permissions(const struct path *path, struct reliefos_permissions *value, bool write)
 {
     (void)path;
     (void)write;
@@ -39,13 +40,13 @@ int vfs_path_permissions(const struct vfs_path *path, struct reliefos_permission
     return 0;
 }
 
-uint64_t vfs_path_mount_flags(const struct vfs_path *path)
+uint64_t vfs_path_mount_flags(const struct path *path)
 {
     (void)path;
     return image_mount_flags;
 }
 
-bool sched_task_fs_shared_outside_group(const struct task *task)
+bool sched_task_fs_shared_outside_group(const struct task_struct *task)
 {
     (void)task;
     return shared_fs;
@@ -56,7 +57,7 @@ bool sched_task_fs_shared_outside_group(const struct task *task)
  */
 static struct user_namespace *mapped_namespace(void)
 {
-    struct task root = {.cap_effective = (UINT64_C(1) << (CAP_LAST_CAP + 1)) - 1};
+    struct task_struct root = {.cap_effective = (UINT64_C(1) << (CAP_LAST_CAP + 1)) - 1};
     struct user_namespace *ns = NULL;
     struct user_namespace_file control;
     uint32_t written;
@@ -76,7 +77,7 @@ static struct user_namespace *mapped_namespace(void)
  * @param task Prepared image and arguments. @param ids Expected UID/EUID/GID/EGID.
  * @param secure Expected AT_SECURE independent of overflow output identities.
  */
-static void expect_auxv_ids(struct task *task, const uint32_t ids[4], bool secure)
+static void expect_auxv_ids(struct task_struct *task, const uint32_t ids[4], bool secure)
 {
     assert(!prepare_user_exec_stack(task, task->path, 0x28000000));
     uint64_t *words = (void *)(stack + task->frame.rsp - (top - sizeof(stack)));
@@ -100,13 +101,13 @@ static void expect_auxv_ids(struct task *task, const uint32_t ids[4], bool secur
  */
 static void test_exec_credentials(struct user_namespace *ns)
 {
-    struct task *old = calloc(1, sizeof(*old));
-    struct task *next = calloc(1, sizeof(*next));
+    struct task_struct *old = calloc(1, sizeof(*old));
+    struct task_struct *next = calloc(1, sizeof(*next));
     assert(old && next);
     struct storage_inode_ref image_inode = {0};
     const uint64_t bset = (1ULL << CAP_SETUID) | (1ULL << CAP_SYS_BOOT);
     const uint64_t inheritable = 1ULL << CAP_NET_BIND_SERVICE;
-    *old = (struct task){.user_ns = ns, .uid = 1000, .euid = 1000, .suid = 1000,
+    *old = (struct task_struct){.user_ns = ns, .uid = 1000, .euid = 1000, .suid = 1000,
         .fsuid = 1000, .gid = 3001, .egid = 3001, .sgid = 3001, .fsgid = 3001,
         .cap_bset = bset, .cap_inheritable = inheritable,
         .securebits = SECBIT_KEEP_CAPS, .pdeath_signal = 15};
@@ -191,7 +192,7 @@ static void test_exec_credentials(struct user_namespace *ns)
     free(old);
     puts("PASS namespace exec credentials: local root, set-ID mapping, restrictions and ambient capabilities");
 }
-uint64_t address_space_user_page_phys(const struct address_space *as, uint64_t address)
+uint64_t address_space_user_page_phys(const struct mm_struct *as, uint64_t address)
 {
     (void)as;
     if (address < top - sizeof(stack) || address >= top) return 0;
@@ -199,14 +200,14 @@ uint64_t address_space_user_page_phys(const struct address_space *as, uint64_t a
 }
 void *mm_phys_to_virt(uint64_t physical) { return (void *)(uintptr_t)physical; }
 
-int syscall_mm_prepare_exec_stack(struct task *task, uint64_t low)
+int syscall_mm_prepare_exec_stack(struct task_struct *task, uint64_t low)
 {
     return low >= task->stack_top - sizeof(stack) ? 0 : -7;
 }
 
 int main(void)
 {
-    struct task *task = calloc(1, sizeof(*task));
+    struct task_struct *task = calloc(1, sizeof(*task));
     assert(task);
     task->stack_top = top;
     task->stack_low = top - sizeof(stack);
@@ -259,7 +260,7 @@ int main(void)
     task->secure_exec = true;
     expect_auxv_ids(task, (const uint32_t[]){0, 0, 0, 0}, true);
     test_exec_credentials(ns);
-    user_namespace_put(ns);
+    put_user_ns(ns);
     task->user_ns = NULL;
     assert(!allocations);
     free(task);

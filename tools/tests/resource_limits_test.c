@@ -2,25 +2,21 @@
 #include <stdio.h>
 #include "../../kernel/syscall/process/process.c"
 #include <reliefnt/file_limits.h>
-#include <reliefnt/lock.h>
+#include <linux/spinlock.h>
 
-static struct task caller, target;
+static struct task_struct caller, target;
 static uint64_t readonly;
 static unsigned file_signals;
-struct kernel_spinlock scheduler_lock = KERNEL_SPINLOCK_INIT;
-void kernel_spin_lock_irqsave(struct kernel_spinlock *lock, uint64_t *flags)
-{ (void)lock; if (flags) *flags = 0; }
-void kernel_spin_unlock_irqrestore(struct kernel_spinlock *lock, uint64_t flags)
-{ (void)lock; (void)flags; }
+DEFINE_RAW_SPINLOCK(scheduler_lock);
 /** @brief Count the file-size signal without modifying fixture task state.
  * @param task Expected caller. @param signal_number Required SIGXFSZ.
  * @return Zero after recording the delivery.
  */
-int kernel_signal_queue_task(struct task *task, int signal_number)
+int kernel_signal_queue_task(struct task_struct *task, int signal_number)
 { assert(task == &caller && signal_number == 25); ++file_signals; return 0; }
-struct task *sched_current_task(void) { return &caller; }
-struct task *sched_find(uint32_t pid) { return pid == 7 ? &target : NULL; }
-struct task *pid_namespace_find_task(const struct pid_namespace *ns, uint32_t pid,
+struct task_struct *sched_current_task(void) { return &caller; }
+struct task_struct *sched_find(uint32_t pid) { return pid == 7 ? &target : NULL; }
+struct task_struct *pid_namespace_find_task(const struct pid_namespace *ns, uint32_t pid,
                                      bool include_threads)
 { (void)ns; return include_threads ? sched_find(pid) : NULL; }
 bool user_range_ok(uint64_t address, uint64_t length)
@@ -68,7 +64,7 @@ int main(void)
     shared.nondumpable = false;
     task_credentials_prepare(&caller, 1000, 100, 1000, 100, 7);
     assert(shared.nondumpable);
-    caller = (struct task){0};
+    caller = (struct task_struct){0};
     /* systemd RestrictRealtime queries and sets the process-wide RTPRIO limit. */
     struct linux_rlimit64 realtime = {0, 0}, realtime_old;
     assert(process_resource_limit(LINUX_SYS_GETRLIMIT, LINUX_RLIMIT_RTPRIO,
@@ -106,8 +102,8 @@ int main(void)
     assert(process_resource_limit(LINUX_SYS_PRLIMIT64, 7, LINUX_RLIMIT_RTPRIO,
         0, (uintptr_t)&realtime_old) == 0);
     assert(realtime_old.rlim_cur == 15 && realtime_old.rlim_max == 40);
-    caller = (struct task){0};
-    target = (struct task){0};
+    caller = (struct task_struct){0};
+    target = (struct task_struct){0};
     struct linux_rlimit64 core = {0, 0}, core_old;
     assert(process_resource_limit(LINUX_SYS_GETRLIMIT, LINUX_RLIMIT_CORE,
         (uintptr_t)&core_old, 0, 0) == 0);

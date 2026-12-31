@@ -3,12 +3,12 @@
 #include "modules/user_memory.h"
 #include "sysv_shm_fixture_stubs.h"
 
-uint32_t sched_task_vma_capacity(const struct task *task) { (void)task; return SCHED_TASK_VMA_MAX; }
-struct task_vma *sched_task_vma_at(struct task *task, uint32_t index) { return &task->vmas[index]; }
+uint32_t sched_task_vma_capacity(const struct task_struct *task) { (void)task; return SCHED_TASK_VMA_MAX; }
+struct task_vma *sched_task_vma_at(struct task_struct *task, uint32_t index) { return &task->vmas[index]; }
 
 int main(void)
 {
-    struct task task = {0};
+    struct task_struct task = {0};
     uint64_t base = RELIEFNT_USER_BASE;
     task.vmas[0] = (struct task_vma){.used = 1, .start = base, .end = base + 8192};
     task.stack_top = RELIEFNT_USER_TOP - 4096;
@@ -34,7 +34,7 @@ int main(void)
 
     /* RLIMIT_STACK is measured in Linux against the whole growable stack
      * span (stack_top - new_start), inclusive of the eager initial pages. */
-    struct task stack_task = {0};
+    struct task_struct stack_task = {0};
     stack_task.stack_top = RELIEFNT_USER_TOP - 4096;
     stack_task.stack_low = stack_task.stack_top - 65536;
     stack_task.address_space.initial_stack_top = stack_task.stack_top;

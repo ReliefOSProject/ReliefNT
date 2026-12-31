@@ -3,27 +3,27 @@
 #include <string.h>
 #include "../../kernel/syscall/ipc/socket_batch.c"
 
-static struct task current;
+static struct task_struct current;
 static struct task_file socket_file = {.flags = TASK_FILE_FLAG_SOCKET | TASK_FILE_FLAG_SOCKET_UNIX};
 static uint64_t readonly;
 static int socket_error;
 static unsigned cursor, calls, mode;
 static struct linux_timespec clock_now = {100, 0};
 static struct mmsghdr messages[1030];
-struct task *sched_current_task(void) { return &current; }
-struct task_file *task_file_for_io(struct task *task, int fd)
+struct task_struct *sched_current_task(void) { return &current; }
+struct task_file *task_file_for_io(struct task_struct *task, int fd)
 { (void)task; return fd == 3 ? &socket_file : NULL; }
 bool user_range_ok(uint64_t p, uint64_t size) { return p >= 4096 && size <= UINT64_MAX - p; }
 bool user_range_writable(uint64_t p, uint64_t size) { return user_range_ok(p, size) && p != readonly; }
-int user_copy_to_task(struct task *task, uint64_t p, const void *source, uint64_t size)
+int user_copy_to_task(struct task_struct *task, uint64_t p, const void *source, uint64_t size)
 { assert(task == &current); if (!user_range_writable(p, size)) return -LINUX_EFAULT; memcpy((void *)p, source, size); return 0; }
 int time_clock_get(int32_t id, struct linux_timespec *out)
 { assert(id == LINUX_CLOCK_MONOTONIC); *out = clock_now; return 0; }
-uint64_t task_socket_cancel_receive(struct task *task)
+uint64_t task_socket_cancel_receive(struct task_struct *task)
 { uint64_t n = task->socket_receive_done; task->socket_receive_done = 0; return n; }
 int task_socket_message_error(struct task_file *file, int error, bool setting)
 { assert(file == &socket_file); int previous = socket_error; socket_error = setting ? error : 0; return previous; }
-int64_t task_socket_message(struct task *task, struct task_file *file, uint64_t message,
+int64_t task_socket_message(struct task_struct *task, struct task_file *file, uint64_t message,
                             uint32_t flags, bool receive, bool batch, struct socket_message_result *out)
 {
     assert(task == &current && file == &socket_file && batch);

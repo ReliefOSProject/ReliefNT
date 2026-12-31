@@ -11,8 +11,7 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 
 INCLUDES = [
-    "-Iinclude", "-Iinclude",
-    "-Iinclude/uapi", "-Iinclude",
+    "-D__KERNEL__", "-Itools/tests/host-include", "-Iinclude", "-Iinclude/uapi",
 ]
 
 
@@ -25,8 +24,10 @@ def main() -> int:
                  "-ffunction-sections", "-fdata-sections",
                  "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
                  *INCLUDES, "-Wl,--gc-sections",
-                 f"tools/tests/{fixture}_test.c", "fs/vfs/lookup_cache.c",
-                 "kernel/sched/pid_namespace.c", "-o", str(binary)],
+                 f"tools/tests/{fixture}_test.c", "fs/vfs/lookup_cache.c", "fs/mnt_idmapping.c",
+                 "kernel/sched/pid_namespace.c", "kernel/sched/rt.c", "kernel/locking/rtmutex.c",
+                 "lib/rbtree.c", "tools/tests/user_namespace_fixture.c",
+                 "tools/tests/host_spinlock_fixture.c", "-o", str(binary)],
                 cwd=ROOT, check=True)
             result = subprocess.run([str(binary)], cwd=ROOT, timeout=30)
             print(f"{fixture}: " + ("PASS" if result.returncode == 0 else "FAIL"))
