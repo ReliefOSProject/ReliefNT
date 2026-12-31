@@ -2,10 +2,10 @@
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include "../../drivers/video/drm/svga/exec.h"
-#include "../../drivers/video/drm/memory.h"
-#include "../../drivers/video/drm/sync.h"
-#include <reliefnt/device_mapping.h>
+#include "../../drivers/gpu/drm/vmwgfx/exec.h"
+#include "../../drivers/gpu/drm/vmwgfx/vmwgfx_bo.h"
+#include <linux/fcntl.h>
+#include <linux/sync_file.h>
 #include <reliefnt/heap.h>
 #include <reliefnt/syscall_internal.h>
 
@@ -15,45 +15,63 @@
 #define FENCE_FD 7
 
 struct svga_device svga;
-struct drm_bo { struct device_mapping_access access; unsigned references, reservations; };
-struct drm_sync_fence { unsigned references; int status; };
-static struct drm_bo bo;
-static struct drm_sync_fence sync;
+static struct vmw_bo bo = {.base = {.refcount = KREF_INIT(1), .resv = &bo.base._resv}};
+static struct dma_fence sync;
+static struct dma_fence *published_fence;
+static struct file sync_description;
+static struct sync_file sync_handle;
+struct ww_class reservation_ww_class;
+static unsigned int heap_live;
+static int sync_status;
 static struct svga_fence fence;
 static struct drm_file file;
-static struct task task;
+static struct task_struct task;
 static uint32_t sent, completed;
-static unsigned waits, copyouts, batches;
-static bool handle_live, fd_live, timeout;
+static unsigned waits, copyouts;
+static bool handle_live, fd_reserved, sync_file_live, timeout;
 static const uint32_t command[] = {SVGA_3D_CMD_NOP, 0};
 
-void *kernel_malloc(size_t bytes) { return malloc(bytes); }
-void kernel_free(void *ptr) { free(ptr); }
-void *drm_async_alloc(size_t bytes) { ++batches; return malloc(bytes); }
-void drm_async_free(void *ptr) { assert(batches); --batches; free(ptr); }
+void *kernel_malloc(size_t bytes)
+{
+    void *ptr = malloc(bytes);
+    assert(ptr);
+    ++heap_live;
+    return ptr;
+}
+void kernel_free(void *ptr)
+{
+    if (ptr) {
+        assert(heap_live);
+        --heap_live;
+        free(ptr);
+    }
+}
 uint64_t time_ticks(void) { return 0; }
 void sched_sleep_current_until(uint64_t tick) { (void)tick; abort(); }
+struct task_struct *sched_current_task(void) { return &task; }
 
-bool user_range_writable(uint64_t address, uint64_t bytes)
+size_t fault_in_safe_writeable(const char *address, size_t bytes)
 {
-    return address == REPLY_ADDRESS && bytes == sizeof(struct drm_vmw_fence_rep);
+    assert((uintptr_t)address == REPLY_ADDRESS && bytes == sizeof(struct drm_vmw_fence_rep));
+    return 0;
 }
 
-int user_copy_from_task(struct task *caller, void *dst, uint64_t address, uint64_t bytes)
+unsigned long copy_from_user(void *dst, const void *address, unsigned long bytes)
 {
-    assert(caller == &task && address == COMMAND_ADDRESS && bytes == sizeof(command));
+    assert((uintptr_t)address == COMMAND_ADDRESS && bytes == sizeof(command));
     __builtin_memcpy(dst, command, bytes);
     return 0;
 }
 
-int user_copy_to_task(struct task *caller, uint64_t address, const void *data, uint64_t bytes)
+unsigned long copy_to_user(void *address, const void *data, unsigned long bytes)
 {
     const struct drm_vmw_fence_rep *rep = data;
-    assert(caller == &task && user_range_writable(address, bytes) && sent > completed);
+    assert(!fault_in_safe_writeable(address, bytes) && sent > completed);
     assert(rep->handle == FENCE_HANDLE && rep->seqno == sent && rep->fd == FENCE_FD);
-    assert(fd_live && handle_live && fence.object.references == 2 && bo.reservations == 1);
+    assert(fd_reserved && sync_file_live && handle_live && fence.object.references == 2);
+    assert(!bo.base._resv.lock.ctx && published_fence == &sync);
     ++copyouts;
-    return -EFAULT;
+    return bytes;
 }
 
 struct svga_object *svga_object_create(struct drm_file *owner, enum svga_object_type type, size_t size)
@@ -81,44 +99,90 @@ void svga_fence_fill(const struct svga_fence *f, struct drm_vmw_fence_rep *rep)
     *rep = (struct drm_vmw_fence_rep){.handle = f->object.handle, .seqno = f->sequence};
 }
 
-struct drm_sync_fence *drm_sync_fence_create(const char *driver, const char *timeline)
+struct dma_fence *vmw_fence_create(u64 context, u64 seqno)
 {
-    (void)driver; (void)timeline;
-    assert(!sync.references);
-    sync = (struct drm_sync_fence){.references = 1};
+    assert(!kref_read(&sync.refcount) && !published_fence);
+    sync = (struct dma_fence){.context = context, .seqno = seqno, .refcount = KREF_INIT(1)};
+    sync_status = 0;
     return &sync;
 }
-void drm_sync_fence_put(struct drm_sync_fence *f)
-{ assert(f == &sync && f->references); --f->references; }
-void drm_sync_fence_signal(struct drm_sync_fence *f, int status)
-{ assert(f == &sync && f->references && !f->status); f->status = status ? status : 1; }
-int drm_sync_wait_fd(struct task *caller, int fd) { (void)caller; (void)fd; abort(); }
-int drm_sync_export(struct task *caller, struct drm_sync_fence *f, int *fd)
+void dma_fence_release(struct kref *ref) { assert(ref == &sync.refcount && sync_status); }
+int dma_fence_signal(struct dma_fence *f)
 {
-    assert(caller == &task && f == &sync && !fd_live);
-    ++sync.references;
-    fd_live = true;
-    *fd = FENCE_FD;
+    assert(f == &sync && kref_read(&f->refcount) && !sync_status);
+    sync_status = f->error ? f->error : 1;
     return 0;
 }
-void task_discard_file_fd(struct task *caller, int fd)
-{
-    assert(caller == &task && fd == FENCE_FD && fd_live);
-    fd_live = false;
-    drm_sync_fence_put(&sync);
-}
+struct dma_fence *sync_file_get_fence(int fd) { (void)fd; abort(); }
+long dma_fence_wait_timeout(struct dma_fence *f, bool intr, long limit)
+{ (void)f; (void)intr; (void)limit; abort(); }
 
-void drm_bo_get(struct drm_bo *b) { ++b->references; }
-void drm_bo_put(struct drm_bo *b) { if (b) { assert(b->references); --b->references; } }
-int drm_bo_gpu_reserve(struct drm_bo *b) { ++b->reservations; return 0; }
-void drm_bo_gpu_release(struct drm_bo *b) { assert(b->reservations); --b->reservations; }
-struct device_mapping_access *drm_bo_mapping_access(struct drm_bo *b) { return &b->access; }
-int device_mapping_revoke_cpu(struct device_mapping_access *access) { (void)access; abort(); }
-bool svga_bo_is_coherent(const struct drm_bo *b) { (void)b; return false; }
+int get_unused_fd_flags(unsigned int flags)
+{
+    assert(flags == O_CLOEXEC && !fd_reserved);
+    fd_reserved = true;
+    return FENCE_FD;
+}
+struct sync_file *sync_file_create(struct dma_fence *f)
+{
+    assert(fd_reserved && f == &sync && !sync_file_live);
+    sync_file_live = true;
+    sync_handle = (struct sync_file){.file = &sync_description, .fence = dma_fence_get(f)};
+    return &sync_handle;
+}
+void fput(struct file *description)
+{
+    assert(description == &sync_description && sync_file_live);
+    sync_file_live = false;
+    dma_fence_put(sync_handle.fence);
+    sync_handle.fence = NULL;
+}
+void put_unused_fd(unsigned int fd)
+{
+    assert(fd == FENCE_FD && fd_reserved && !sync_file_live);
+    fd_reserved = false;
+}
+void fd_install(unsigned int fd, struct file *description)
+{ (void)fd; (void)description; abort(); }
+
+void drm_gem_object_free(struct kref *ref) { (void)ref; abort(); }
+struct drm_gem_object *drm_gem_object_lookup(struct drm_file *owner, uint32_t handle)
+{ (void)owner; (void)handle; abort(); }
+int ww_mutex_trylock(struct ww_mutex *lock, struct ww_acquire_ctx *ctx)
+{
+    assert(lock == &bo.base._resv.lock && !lock->ctx && ctx->task == &task);
+    lock->ctx = ctx;
+    return 1;
+}
+void ww_mutex_unlock(struct ww_mutex *lock)
+{
+    assert(lock == &bo.base._resv.lock && lock->ctx);
+    lock->ctx = NULL;
+}
+int dma_resv_reserve_fences(struct dma_resv *resv, unsigned int count)
+{
+    assert(resv == bo.base.resv && resv->lock.ctx && count == 1);
+    return 0;
+}
+void dma_resv_add_fence(struct dma_resv *resv, struct dma_fence *f, enum dma_resv_usage usage)
+{
+    assert(resv == bo.base.resv && resv->lock.ctx && f == &sync && !published_fence);
+    assert(usage == DMA_RESV_USAGE_WRITE);
+    published_fence = dma_fence_get(f);
+}
+struct dma_fence *dma_resv_iter_first_unlocked(struct dma_resv_iter *it)
+{
+    assert(it->obj == bo.base.resv && it->usage == DMA_RESV_USAGE_READ);
+    return NULL;
+}
+struct dma_fence *dma_resv_iter_next_unlocked(struct dma_resv_iter *it)
+{ (void)it; abort(); }
+void vmw_bo_unmap(struct vmw_bo *buffer) { (void)buffer; abort(); }
+bool svga_bo_is_coherent(const struct drm_gem_object *b) { (void)b; return false; }
 bool svga_surface_is_coherent(const struct svga_surface *s) { (void)s; abort(); }
 int svga_surface_validate_residency(struct svga_surface *s) { (void)s; abort(); }
-void svga_surface_set_bo(struct svga_surface *s, struct drm_bo *b) { (void)s; (void)b; abort(); }
-struct drm_bo *svga_region_bo(const struct svga_region *r) { (void)r; abort(); }
+void svga_surface_set_bo(struct svga_surface *s, struct drm_gem_object *b) { (void)s; (void)b; abort(); }
+struct drm_gem_object *svga_region_bo(const struct svga_region *r) { (void)r; abort(); }
 uint32_t svga_region_release(struct svga_region *r) { assert(!r); return 0; }
 uint32_t svga_dma_retire(uint32_t budget) { (void)budget; return 0; }
 uint32_t svga_fence_events_retire(uint32_t budget) { (void)budget; return 0; }
@@ -133,7 +197,7 @@ int svga_validate_legacy(struct svga_batch *b, const struct svga_packet *packet)
 {
     /* Stand in for validation of an operand backed by this BO. */
     assert(packet->command == command[0] && !packet->bytes);
-    return svga_batch_bo(b, &bo, NULL);
+    return svga_batch_bo(b, &bo.base, NULL);
 }
 int svga_validate_dx(struct svga_batch *b, const struct svga_packet *p) { (void)b; (void)p; abort(); }
 
@@ -146,14 +210,14 @@ int svga_submit_staged(uint32_t bytes, uint32_t ctx, uint32_t *out)
 int svga_submit_commands(const void *data, uint32_t bytes, uint32_t ctx, uint32_t *out)
 {
     assert(ctx == SVGA3D_INVALID_ID && bytes == sizeof(command));
-    assert(!__builtin_memcmp(data, command, bytes) && bo.reservations == 1);
+    assert(!__builtin_memcmp(data, command, bytes) && bo.base._resv.lock.ctx);
     *out = ++sent;
     return 0;
 }
 int svga_submit_poll(uint32_t value) { return value <= completed ? 1 : svga.fifo.fault ? -EIO : 0; }
 int svga_submit_wait(uint32_t value)
 {
-    assert(value == sent && !fd_live && !handle_live && bo.reservations == 1);
+    assert(value == sent && !fd_reserved && !sync_file_live && !handle_live && !bo.base._resv.lock.ctx);
     ++waits;
     if (timeout) {
         svga.fifo.fault = true;
@@ -174,10 +238,14 @@ static void test_reply_fault(bool stall)
     };
     assert(svga_execbuf(&task, &file, &args) == -EFAULT);
     assert(sent == before + 1 && waits == sent && copyouts == sent);
-    assert(!fd_live && !handle_live);
-    assert(fence.status == (stall ? -EIO : 1) && sync.status == fence.status);
-    assert(!fence.object.references && !sync.references);
-    assert(bo.reservations == stall && bo.references == stall && batches == stall);
+    assert(!fd_reserved && !sync_file_live && !handle_live);
+    assert(fence.status == (stall ? -EIO : 1) && sync_status == fence.status);
+    assert(!fence.object.references && kref_read(&sync.refcount) == 1);
+    dma_fence_put(published_fence);
+    published_fence = NULL;
+    assert(!kref_read(&sync.refcount) && !bo.base._resv.lock.ctx);
+    assert(kref_read(&bo.base.refcount) == 1u + stall);
+    assert(heap_live == (stall ? 4u : 1u));
     if (stall)
         assert(svga_execbuf(&task, &file, &args) == -EIO && sent == before + 1);
 }
@@ -187,5 +255,6 @@ int main(void)
     test_reply_fault(false);
     test_reply_fault(true);
     svga_execbuf_fini();
+    assert(heap_live == 3 && kref_read(&bo.base.refcount) == 2);
     puts("PASS SVGA execbuf late reply fault: completion and timeout retain only DMA ownership");
 }

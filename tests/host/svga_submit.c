@@ -2,9 +2,10 @@
 #include <assert.h>
 #include <stdio.h>
 #include <reliefnt/console.h>
-#include "../../drivers/video/drm/svga/dma.h"
-#include "../../drivers/video/drm/svga/submit.h"
-#include "../../drivers/video/drm/svga/protocol/svga3d_cmd.h"
+#include <linux/pci.h>
+#include "../../drivers/gpu/drm/vmwgfx/dma.h"
+#include "../../drivers/gpu/drm/vmwgfx/submit.h"
+#include "../../drivers/gpu/drm/vmwgfx/protocol/svga3d_cmd.h"
 
 struct svga_device svga;
 static SVGACBHeader *submitted, *control;
@@ -13,6 +14,7 @@ static unsigned control_requests, control_clock_samples;
 static bool defer_control;
 static uint32_t high;
 static volatile uint32_t fifo[2048];
+static struct pci_dev pci = { .dev = { .coherent_dma_mask = UINT64_MAX } };
 #define DMA_PAGES 5u
 static _Alignas(4096) uint8_t dma[DMA_PAGES][SVGA_PAGE_SIZE];
 static unsigned allocations;
@@ -32,6 +34,12 @@ uint64_t mm_alloc_pages(uint32_t pages)
         }
     }
     return 0;
+}
+
+uint64_t mm_alloc_pages_below(uint32_t pages, uint64_t ceiling)
+{
+    assert(ceiling == UINT64_MAX);
+    return mm_alloc_pages(pages);
 }
 
 void mm_free_pages(uint64_t address, uint32_t pages)
@@ -105,7 +113,7 @@ static void setup(void)
     assert(!allocations);
     fail_alloc = false;
     __builtin_memset((void *)fifo, 0, sizeof(fifo));
-    svga = (struct svga_device){.caps = SVGA_CAP_3D | SVGA_CAP_COMMAND_BUFFERS};
+    svga = (struct svga_device){.pdev = &pci, .caps = SVGA_CAP_3D | SVGA_CAP_COMMAND_BUFFERS};
     control_requests = 0;
     defer_control = false;
     control_clock_samples = 0;

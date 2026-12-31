@@ -2,9 +2,9 @@
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include "../../drivers/video/drm/svga/exec.h"
-#include "../../drivers/video/drm/svga/kms.h"
-#include <reliefnt/futex.h>
+#include "../../drivers/gpu/drm/vmwgfx/exec.h"
+#include "../../drivers/gpu/drm/vmwgfx/kms.h"
+#include <linux/futex.h>
 #include <reliefnt/heap.h>
 #include <reliefnt/sched.h>
 #include <reliefnt/time.h>
@@ -12,7 +12,7 @@
 
 struct svga_device svga;
 static struct svga_fence fence = {.object.handle = 11, .sequence = 7};
-static struct task task;
+static struct task_struct task;
 static uint64_t now_us = 10, local_counter_offset;
 static uint32_t sequence, completed;
 static unsigned sleeps, unrefs;
@@ -20,9 +20,11 @@ static struct {
     struct svga_buffer *entries[4];
     unsigned count;
 } pins;
-struct drm_bo { unsigned references; };
 struct svga_region { SVGA3dQueryResult result; bool live; };
-static struct drm_bo buffers[2];
+static struct drm_gem_object buffers[2] = {
+    {.size = SVGA_PAGE_SIZE, .refcount = KREF_INIT(1), .resv = &buffers[0]._resv},
+    {.size = SVGA_PAGE_SIZE, .refcount = KREF_INIT(1), .resv = &buffers[1]._resv},
+};
 static struct svga_region dummies[2];
 static unsigned barriers, tail_barriers, waits;
 
@@ -51,18 +53,29 @@ uint32_t svga_submit_completed(void) { return completed; }
 int svga_submit_checkpoint(uint32_t *value) { *value = sequence; return 0; }
 uint32_t svga_render_retire(uint32_t budget) { (void)budget; return 0; }
 
-struct drm_bo *drm_bo_lookup_handle_get(struct drm_file *file, uint32_t handle)
+struct drm_gem_object *drm_gem_object_lookup(struct drm_file *file, uint32_t handle)
 {
     (void)file;
     assert(handle > 0 && handle <= 2);
-    struct drm_bo *bo = &buffers[handle - 1];
-    drm_bo_get(bo);
+    struct drm_gem_object *bo = &buffers[handle - 1];
+    drm_gem_object_get(bo);
     return bo;
 }
-uint64_t drm_bo_size(const struct drm_bo *bo) { assert(bo); return SVGA_PAGE_SIZE; }
-void drm_bo_get(struct drm_bo *bo) { ++bo->references; }
-void drm_bo_put(struct drm_bo *bo) { assert(bo->references); --bo->references; }
-bool drm_bo_gpu_busy(struct drm_bo *bo) { assert(bo->references); return false; }
+void drm_gem_object_free(struct kref *ref)
+{
+    /* The fixture itself owns a permanent reference to each backing object. */
+    (void)ref;
+    abort();
+}
+
+struct dma_fence *dma_resv_iter_first_unlocked(struct dma_resv_iter *cursor)
+{
+    assert(cursor->obj == buffers[0].resv || cursor->obj == buffers[1].resv);
+    return NULL;
+}
+struct dma_fence *dma_resv_iter_next_unlocked(struct dma_resv_iter *cursor)
+{ (void)cursor; abort(); }
+void dma_fence_release(struct kref *ref) { (void)ref; abort(); }
 int svga_batch_pin_buffer(struct svga_batch *batch, struct svga_buffer *buffer)
 {
     (void)batch;
@@ -83,7 +96,7 @@ static void retire_pins(void)
         svga_buffer_put(pins.entries[--pins.count]);
 }
 
-int svga_region_bind(enum svga_region_type type, struct drm_bo *bo, struct svga_region **out)
+int svga_region_bind(enum svga_region_type type, struct drm_gem_object *bo, struct svga_region **out)
 {
     (void)type; (void)bo; (void)out;
     abort();
@@ -170,21 +183,24 @@ struct svga_object *svga_object_create(struct drm_file *file, enum svga_object_t
 }
 void svga_object_put(struct svga_object *object) { (void)object; abort(); }
 void svga_object_get(struct svga_object *object) { (void)object; abort(); }
-int svga_event_reserve(struct drm_file *file) { (void)file; abort(); }
-void svga_event_cancel(struct drm_file *file) { (void)file; abort(); }
-void svga_event_publish(struct drm_file *file, const struct drm_event *event)
+int drm_event_reserve_init(struct drm_device *dev, struct drm_file *file,
+                           struct drm_pending_event *pending, struct drm_event *event)
 {
-    (void)file; (void)event;
+    (void)dev; (void)file; (void)pending; (void)event;
     abort();
 }
+void drm_event_cancel_free(struct drm_device *dev, struct drm_pending_event *pending)
+{ (void)dev; (void)pending; abort(); }
+void drm_send_event(struct drm_device *dev, struct drm_pending_event *pending)
+{ (void)dev; (void)pending; abort(); }
 struct svga_render_file *svga_render_file_get(struct drm_file *file) { (void)file; abort(); }
-int user_copy_to_task(struct task *caller, uint64_t address, const void *data, uint64_t size)
+unsigned long copy_to_user(void *address, const void *data, unsigned long size)
 {
-    (void)caller; (void)address; (void)data; (void)size;
+    (void)address; (void)data; (void)size;
     abort();
 }
 
-bool user_range_writable(uint64_t address, uint64_t size)
+size_t fault_in_safe_writeable(const char *address, size_t size)
 {
     (void)address; (void)size;
     abort();
@@ -228,7 +244,7 @@ static void fence_deadline(void)
     assert(!svga_fence_ioctl(&task, NULL, VMW_FENCE_WAIT, &arg) && unrefs == 1);
 }
 
-static void end_query(struct svga_batch *batch, struct svga_context *context, struct drm_bo *bo)
+static void end_query(struct svga_batch *batch, struct svga_context *context, struct drm_gem_object *bo)
 {
     struct svga_buffer *buffer;
     assert(!svga_batch_bo(batch, bo, &buffer));
@@ -245,7 +261,7 @@ static void query_synchronization(void)
     end_query(&batch, &host, &buffers[0]);
     svga_query_finish(&batch, true);
     retire_pins();
-    assert(buffers[0].references == 1);
+    assert(kref_read(&buffers[0].refcount) == 2);
     struct drm_vmw_synccpu_arg arg = {
         .op = drm_vmw_synccpu_grab, .handle = 1,
         .flags = drm_vmw_synccpu_allow_cs | drm_vmw_synccpu_dontblock | drm_vmw_synccpu_read,
@@ -262,15 +278,15 @@ static void query_synchronization(void)
     end_query(&batch, &gb, &buffers[1]);
     svga_query_finish(&batch, false);
     retire_pins();
-    assert(buffers[0].references == 1 && !buffers[1].references && tail_barriers == 1);
+    assert(kref_read(&buffers[0].refcount) == 2 && kref_read(&buffers[1].refcount) == 1 && tail_barriers == 1);
     assert(!svga_synccpu(&task, NULL, &arg));
     batch = (struct svga_batch){.serial = 3};
     end_query(&batch, &gb, &buffers[1]);
     svga_query_finish(&batch, true);
     retire_pins();
-    assert(!buffers[0].references && buffers[1].references == 1 && tail_barriers == 2);
+    assert(kref_read(&buffers[0].refcount) == 1 && kref_read(&buffers[1].refcount) == 2 && tail_barriers == 2);
     svga_query_release(&gb);
-    assert(!buffers[1].references && !dummies[0].live && !dummies[1].live);
+    assert(kref_read(&buffers[1].refcount) == 1 && !dummies[0].live && !dummies[1].live);
     assert(barriers == 2 && waits == 1);
 }
 

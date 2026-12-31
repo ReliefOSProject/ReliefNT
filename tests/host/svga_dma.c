@@ -3,24 +3,24 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <reliefnt/device_mapping.h>
+#include <linux/slab.h>
 #include <reliefnt/mm.h>
-#include "../../drivers/video/drm/svga/context.h"
+#include "../../drivers/gpu/drm/vmwgfx/context.h"
+#include "../../drivers/gpu/drm/vmwgfx/vmwgfx_bo.h"
 
-struct drm_bo {
-    uint32_t refs, pages;
-    uint64_t physical;
-    struct device_mapping_access access;
+struct fixture_bo {
+    struct vmw_bo bo;
     bool busy, private;
 };
 
 struct svga_buffer {
-    struct drm_bo *bo;
+    struct drm_gem_object *bo;
     unsigned refs;
     bool cpu_grabbed;
 };
 
-struct svga_device svga;
+static struct pci_dev device;
+struct svga_device svga = {.pdev = &device};
 static unsigned defined, detached, installed, removed, allocations;
 static unsigned page_allocations, fail_alloc_at, fail_region_at, waits;
 static uint32_t pending, completed;
@@ -28,7 +28,7 @@ static unsigned readbacks, uploads, revocations;
 static uint32_t live_surfaces, bound_surfaces;
 static unsigned readback_ids[8];
 static uint32_t mob_pages = 1;
-static struct drm_bo *saved_context;
+static struct drm_gem_object *saved_context;
 static bool context_live, context_bound;
 static bool dx_context, stall;
 static struct {
@@ -329,13 +329,13 @@ int svga_submit_commands(const void *commands, uint32_t bytes, uint32_t context,
         assert(bytes == 32 && w[1] == 4 && w[2] == 0);
         assert(w[3] == SVGA_3D_CMD_BIND_GB_CONTEXT && w[4] == 12);
         assert(w[5] == 0 && w[6] == SVGA3D_INVALID_ID && !w[7]);
-        *(uint32_t *)mm_phys_to_virt(saved_context->physical) = 0x12345678;
+        *(uint32_t *)gem_to_vmw_bo(saved_context)->vaddr = 0x12345678;
         context_bound = false;
         break;
     case SVGA_3D_CMD_BIND_GB_CONTEXT:
         assert(context_live && !context_bound && saved_context);
         assert(bytes == 20 && w[1] == 12 && w[2] == 0 && w[3] == 0 && w[4] == 1);
-        assert(*(uint32_t *)mm_phys_to_virt(saved_context->physical) == 0x12345678);
+        assert(*(uint32_t *)gem_to_vmw_bo(saved_context)->vaddr == 0x12345678);
         context_bound = true;
         break;
     case SVGA_3D_CMD_DESTROY_GB_CONTEXT:
@@ -357,16 +357,23 @@ int svga_submit_commands(const void *commands, uint32_t bytes, uint32_t context,
     return 0;
 }
 
-void *kernel_malloc(size_t bytes) { return malloc(bytes); }
-void kernel_free(void *p) { free(p); }
-void *drm_async_alloc(size_t bytes)
+void *kernel_malloc(size_t bytes)
 {
     if (fail_region_at && !--fail_region_at)
         return NULL;
-    ++allocations;
-    return malloc(bytes);
+    void *ptr = calloc(1, bytes);
+    if (ptr)
+        ++allocations;
+    return ptr;
 }
-void drm_async_free(void *p) { assert(allocations--); free(p); }
+void kernel_free(void *p)
+{
+    if (p) {
+        assert(allocations);
+        --allocations;
+        free(p);
+    }
+}
 uint64_t mm_alloc_pages(uint32_t pages) { return mm_alloc_pages_below(pages, UINT64_MAX); }
 uint64_t mm_alloc_pages_below(uint32_t pages, uint64_t mask)
 {
@@ -389,28 +396,63 @@ void mm_free_pages(uint64_t physical, uint32_t pages)
     --page_allocations;
     free(mm_phys_to_virt(physical));
 }
-void drm_bo_get(struct drm_bo *bo) { ++bo->refs; }
-void drm_bo_put(struct drm_bo *bo)
+void *dma_alloc_coherent(struct device *dev, size_t size, dma_addr_t *handle, gfp_t flags)
 {
-    if (!bo || --bo->refs)
-        return;
-    assert(bo->private);
-    mm_free_pages(bo->physical, bo->pages);
-    free(bo);
+    assert(dev == &device.dev && flags == GFP_KERNEL && !(size % SVGA_PAGE_SIZE));
+    *handle = mm_alloc_pages(size / SVGA_PAGE_SIZE);
+    return mm_phys_to_virt(*handle);
 }
-int drm_bo_alloc(uint64_t bytes, struct drm_bo **out)
+
+void dma_free_coherent(struct device *dev, size_t size, void *cpu, dma_addr_t handle)
 {
+    assert(dev == &device.dev && cpu == mm_phys_to_virt(handle));
+    mm_free_pages(handle, size / SVGA_PAGE_SIZE);
+}
+
+static void init_bo(struct fixture_bo *fixture, uint64_t physical, size_t size, bool owned)
+{
+    *fixture = (struct fixture_bo){.bo = {
+        .base = {.size = size, .refcount = KREF_INIT(1)},
+        .dma_addr = physical, .vaddr = mm_phys_to_virt(physical),
+    }, .private = owned};
+    fixture->bo.base.resv = &fixture->bo.base._resv;
+}
+
+static struct fixture_bo *fixture_from_gem(struct drm_gem_object *obj)
+{
+    return container_of(gem_to_vmw_bo(obj), struct fixture_bo, bo);
+}
+
+void drm_gem_object_free(struct kref *ref)
+{
+    struct fixture_bo *fixture = fixture_from_gem(container_of(ref, struct drm_gem_object, refcount));
+    assert(fixture->private);
+    mm_free_pages(fixture->bo.dma_addr, fixture->bo.base.size / SVGA_PAGE_SIZE);
+    free(fixture);
+}
+
+void drm_gem_object_release(struct drm_gem_object *obj)
+{
+    /* This fixture creates private driver buffers, never PRIME export wrappers. */
+    (void)obj;
+    abort();
+}
+
+int vmw_bo_create(struct drm_device *dev, size_t bytes, struct drm_gem_object **out)
+{
+    assert(!dev);
     *out = NULL;
-    uint32_t pages = (bytes + SVGA_PAGE_SIZE - 1) / SVGA_PAGE_SIZE;
-    uint64_t physical = mm_alloc_pages(pages);
+    size_t size = (bytes + SVGA_PAGE_SIZE - 1) & ~(size_t)(SVGA_PAGE_SIZE - 1);
+    uint64_t physical = mm_alloc_pages(size / SVGA_PAGE_SIZE);
     if (!physical)
         return -ENOMEM;
-    struct drm_bo *bo = malloc(sizeof(*bo));
-    assert(bo);
-    *bo = (struct drm_bo){.refs = 1, .pages = pages, .physical = physical, .private = true};
-    *out = bo;
+    struct fixture_bo *fixture = malloc(sizeof(*fixture));
+    assert(fixture);
+    init_bo(fixture, physical, size, true);
+    *out = &fixture->bo.base;
     return 0;
 }
+
 void svga_query_release(const struct svga_context *context) { assert(context->object.references == 1); }
 void svga_object_get(struct svga_object *object) { ++object->references; }
 void svga_buffer_get(struct svga_buffer *buffer)
@@ -423,50 +465,58 @@ void svga_batch_surface_written(struct svga_surface *surface) { (void)surface; }
 void svga_buffer_put(struct svga_buffer *buffer)
 {
     if (buffer && !--buffer->refs)
-        drm_bo_put(buffer->bo);
+        drm_gem_object_put(buffer->bo);
 }
-struct drm_bo *svga_buffer_bo(const struct svga_buffer *buffer) { return buffer->bo; }
+struct drm_gem_object *svga_buffer_bo(const struct svga_buffer *buffer) { return buffer->bo; }
 bool svga_buffer_cpu_grabbed(const struct svga_buffer *buffer) { return buffer->cpu_grabbed; }
-uint64_t drm_bo_size(const struct drm_bo *bo) { return bo ? (uint64_t)bo->pages * SVGA_PAGE_SIZE : 0; }
-bool drm_bo_gpu_busy(struct drm_bo *bo) { return bo->busy; }
-int svga_buffer_wait(struct drm_bo *bo) { assert(!bo->busy); return 0; }
-struct device_mapping_access *drm_bo_mapping_access(struct drm_bo *bo) { return &bo->access; }
-int device_mapping_revoke_cpu(struct device_mapping_access *access)
+int svga_buffer_wait(struct drm_gem_object *bo) { assert(!fixture_from_gem(bo)->busy); return 0; }
+
+static struct dma_fence busy_fence;
+struct dma_fence *dma_resv_iter_first_unlocked(struct dma_resv_iter *cursor)
+{
+    struct drm_gem_object *bo = container_of(cursor->obj, struct drm_gem_object, _resv);
+    assert(cursor->usage == DMA_RESV_USAGE_READ);
+    return fixture_from_gem(bo)->busy ? &busy_fence : NULL;
+}
+
+struct dma_fence *dma_resv_iter_next_unlocked(struct dma_resv_iter *cursor)
+{
+    (void)cursor;
+    abort();
+}
+
+void dma_fence_release(struct kref *ref) { (void)ref; abort(); }
+
+void vmw_bo_unmap(struct vmw_bo *bo)
 {
     ++revocations;
-    if (access->aliases)
-        return -EBUSY;
-    access->exposed = access->writable = false;
-    return 0;
-}
-uint64_t drm_bo_page_physical(const struct drm_bo *bo, uint64_t offset)
-{
-    assert(!offset);
-    return bo->physical;
+    bo->exposed = bo->writable = false;
 }
 
 static void sharing(enum svga_region_type type)
 {
-    struct drm_bo a = {.refs = 1, .pages = 1, .physical = SVGA_PAGE_SIZE};
-    struct drm_bo b = {.refs = 1, .pages = 1, .physical = 2 * SVGA_PAGE_SIZE};
+    struct fixture_bo a;
+    init_bo(&a, SVGA_PAGE_SIZE, SVGA_PAGE_SIZE, false);
+    struct fixture_bo b;
+    init_bo(&b, 2 * SVGA_PAGE_SIZE, SVGA_PAGE_SIZE, false);
     struct svga_region *region, *shared, *replacement;
     defined = detached = 0;
-    assert(svga_region_bind(type, &a, &region) == 0);
-    assert(svga_region_bind(type, &a, &shared) == 0);
-    assert(shared == region && defined == 1 && a.refs == 2);
+    assert(svga_region_bind(type, &a.bo.base, &region) == 0);
+    assert(svga_region_bind(type, &a.bo.base, &shared) == 0);
+    assert(shared == region && defined == 1 && kref_read(&a.bo.base.refcount) == 2);
     assert(svga_dma_fini() == -EBUSY);
     svga_region_release(shared);
-    assert(detached == 0 && svga_region_bind(type, &b, &replacement) == -ENOSPC);
+    assert(detached == 0 && svga_region_bind(type, &b.bo.base, &replacement) == -ENOSPC);
     svga_region_release(region);
-    assert(detached == 1 && a.refs == 2 && pending > completed);
-    assert(svga_region_bind(type, &b, &replacement) == 0);
-    assert(a.refs == 1 && b.refs == 2 && defined == 2 && completed == pending);
+    assert(detached == 1 && kref_read(&a.bo.base.refcount) == 2 && pending > completed);
+    assert(svga_region_bind(type, &b.bo.base, &replacement) == 0);
+    assert(kref_read(&a.bo.base.refcount) == 1 && kref_read(&b.bo.base.refcount) == 2 && defined == 2 && completed == pending);
     svga_region_release(replacement);
     assert(svga_submit_wait(pending) == 0 && svga_dma_retire(1) == 1);
-    assert(allocations == 0 && b.refs == 1);
+    assert(allocations == 0 && kref_read(&b.bo.base.refcount) == 1);
 }
 
-static void bind_surface(struct svga_surface *surface, struct drm_bo *bo, uint32_t id)
+static void bind_surface(struct svga_surface *surface, struct drm_gem_object *bo, uint32_t id)
 {
     const struct {
         SVGA3dCmdHeader header;
@@ -498,10 +548,10 @@ static void pressure(void)
 {
     /* Force the eviction to remove the predecessor of the new hash entry. */
     enum { BUCKETS = 256 };
-    struct drm_bo bos[BUCKETS + 1], *seen[BUCKETS] = {0};
-    struct drm_bo *a = NULL, *b = NULL;
+    struct fixture_bo bos[BUCKETS + 1], *seen[BUCKETS] = {0};
+    struct fixture_bo *a = NULL, *b = NULL;
     for (unsigned i = 0; i <= BUCKETS; ++i) {
-        uintptr_t hash = (uintptr_t)&bos[i] >> 4;
+        uintptr_t hash = (uintptr_t)&bos[i].bo.base >> 4;
         unsigned bucket = (hash ^ (hash >> 8)) % BUCKETS;
         if (seen[bucket]) {
             a = seen[bucket];
@@ -511,48 +561,51 @@ static void pressure(void)
         seen[bucket] = &bos[i];
     }
     assert(a && b);
-    *a = (struct drm_bo){.refs = 1, .pages = 1, .physical = SVGA_PAGE_SIZE};
-    *b = (struct drm_bo){.refs = 1, .pages = 1, .physical = 2 * SVGA_PAGE_SIZE};
+    init_bo(a, SVGA_PAGE_SIZE, SVGA_PAGE_SIZE, false);
+    init_bo(b, 2 * SVGA_PAGE_SIZE, SVGA_PAGE_SIZE, false);
     struct svga_surface victim;
     struct svga_region *replacement, *shared;
-    bind_surface(&victim, a, 0);
+    bind_surface(&victim, &a->bo.base, 0);
     victim.dirty_serial = 1;
     a->busy = true;
-    assert(svga_region_bind(SVGA_REGION_MOB, b, &replacement) == -ENOSPC && victim.backing);
+    assert(svga_region_bind(SVGA_REGION_MOB, &b->bo.base, &replacement) == -ENOSPC && victim.backing);
     a->busy = false;
-    assert(!svga_region_bind(SVGA_REGION_MOB, a, &shared) && shared == victim.backing);
-    assert(svga_region_bind(SVGA_REGION_MOB, b, &replacement) == -ENOSPC && !readbacks);
+    assert(!svga_region_bind(SVGA_REGION_MOB, &a->bo.base, &shared) && shared == victim.backing);
+    assert(svga_region_bind(SVGA_REGION_MOB, &b->bo.base, &replacement) == -ENOSPC && !readbacks);
     svga_region_release(shared);
-    assert(!svga_region_bind(SVGA_REGION_MOB, b, &replacement));
+    assert(!svga_region_bind(SVGA_REGION_MOB, &b->bo.base, &replacement));
     assert(readbacks == 1 && !bound_surfaces && completed == pending);
-    assert(!victim.backing && victim.bo == a && victim.object.published && !victim.dirty_serial);
-    assert(!svga_region_bind(SVGA_REGION_MOB, b, &shared) && shared == replacement);
+    assert(!victim.backing && victim.bo == &a->bo.base && victim.object.published && !victim.dirty_serial);
+    assert(!svga_region_bind(SVGA_REGION_MOB, &b->bo.base, &shared) && shared == replacement);
     svga_region_release(shared);
     svga_region_release(replacement);
-    a->access = (struct device_mapping_access){.write_epoch = 3, .exposed = true, .writable = true};
+    a->bo.write_epoch = 3;
+    a->bo.exposed = a->bo.writable = true;
     assert(!svga_surface_validate_residency(&victim));
-    assert(revocations == 1 && !a->access.exposed && victim.uploaded_epoch == 3);
+    assert(revocations == 1 && !a->bo.exposed && victim.uploaded_epoch == 3);
     assert(uploads == 1 && bound_surfaces == 1 && victim.backing && !victim.needs_rebind);
-    assert(completed == pending && a->refs == 2 && b->refs == 1);
+    assert(completed == pending && kref_read(&a->bo.base.refcount) == 2 && kref_read(&b->bo.base.refcount) == 1);
     assert(!svga_surface_validate_residency(&victim) && uploads == 1);
     destroy_surface(&victim);
-    assert(!svga_submit_wait(pending) && svga_dma_retire(1) == 1 && a->refs == 1);
+    assert(!svga_submit_wait(pending) && svga_dma_retire(1) == 1 && kref_read(&a->bo.base.refcount) == 1);
 }
 
 static void shared_surface_pressure(void)
 {
-    struct drm_bo a = {.refs = 1, .pages = 1, .physical = SVGA_PAGE_SIZE};
-    struct drm_bo b = {.refs = 1, .pages = 1, .physical = 2 * SVGA_PAGE_SIZE};
+    struct fixture_bo a;
+    init_bo(&a, SVGA_PAGE_SIZE, SVGA_PAGE_SIZE, false);
+    struct fixture_bo b;
+    init_bo(&b, 2 * SVGA_PAGE_SIZE, SVGA_PAGE_SIZE, false);
     struct svga_surface first, second;
     struct svga_region *replacement;
-    bind_surface(&first, &a, 0);
-    bind_surface(&second, &a, 1);
-    assert(first.backing == second.backing && a.refs == 2);
+    bind_surface(&first, &a.bo.base, 0);
+    bind_surface(&second, &a.bo.base, 1);
+    assert(first.backing == second.backing && kref_read(&a.bo.base.refcount) == 2);
     first.dirty_serial = 2;
     second.dirty_serial = 1;
     unsigned before = readbacks;
-    assert(!svga_region_bind(SVGA_REGION_MOB, &b, &replacement));
-    assert(!bound_surfaces && live_surfaces == 3 && a.refs == 1);
+    assert(!svga_region_bind(SVGA_REGION_MOB, &b.bo.base, &replacement));
+    assert(!bound_surfaces && live_surfaces == 3 && kref_read(&a.bo.base.refcount) == 1);
     assert(readbacks == before + 2 && readback_ids[before] == 1 && readback_ids[before + 1] == 0);
     assert(first.needs_rebind && second.needs_rebind);
     svga_region_release(replacement);
@@ -561,7 +614,7 @@ static void shared_surface_pressure(void)
     assert(first.backing == second.backing && bound_surfaces == 3);
     destroy_surface(&second);
     destroy_surface(&first);
-    assert(!svga_submit_wait(pending) && svga_dma_retire(1) == 1 && a.refs == 1 && b.refs == 1);
+    assert(!svga_submit_wait(pending) && svga_dma_retire(1) == 1 && kref_read(&a.bo.base.refcount) == 1 && kref_read(&b.bo.base.refcount) == 1);
 }
 
 static void gb_context_pressure(void)
@@ -577,7 +630,7 @@ static void gb_context_pressure(void)
     assert(svga_region_create(SVGA_REGION_MOB, bytes, &replacement) == -ENOSPC && context.state);
     context.object.references = 1;
     assert(!svga_region_create(SVGA_REGION_MOB, bytes, &replacement));
-    assert(!context.state && context_live && !context_bound && saved_context->refs == 1);
+    assert(!context.state && context_live && !context_bound && kref_read(&saved_context->refcount) == 1);
     svga_region_release(replacement);
     context.object.references = 2;
     assert(!svga_context_validate_residency(&context));
@@ -618,8 +671,8 @@ static void dx_context_pressure(void)
         SVGA3D_SHADERTYPE_VS * SVGA3D_DX_MAX_CONSTBUFFERS,
         (struct svga_context_value){.defined = true, .object = &constant.object, .offset = 16, .size = 32}));
     struct svga_buffer buffer = {.refs = 1};
-    assert(!drm_bo_alloc(SVGA_PAGE_SIZE, &buffer.bo));
-    resource_words = mm_phys_to_virt(buffer.bo->physical);
+    assert(!vmw_bo_create(NULL, SVGA_PAGE_SIZE, &buffer.bo));
+    resource_words = gem_to_vmw_bo(buffer.bo)->vaddr;
     struct svga_region *shared;
     assert(!svga_region_bind(SVGA_REGION_MOB, buffer.bo, &shared));
     const unsigned resource_tables[] = {SVGA_COTABLE_DXSHADER, SVGA_COTABLE_STREAMOUTPUT};

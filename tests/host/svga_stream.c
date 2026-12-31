@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include <assert.h>
 #include <stdint.h>
-#include "../../drivers/video/drm/svga/stream.h"
+#include "../../drivers/gpu/drm/vmwgfx/stream.h"
 
 int main(void)
 {

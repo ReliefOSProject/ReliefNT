@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include "vmwgfx_bo.h"
 #include "exec.h"
+#include <linux/fcntl.h>
 #include <linux/slab.h>
 #include <linux/sync_file.h>
 #include <linux/dma-resv.h>

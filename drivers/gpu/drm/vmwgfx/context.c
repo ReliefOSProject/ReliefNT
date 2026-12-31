@@ -330,7 +330,9 @@ int svga_render_reclaim_mobs(uint32_t pages)
         if (context->object.references != 1)
             continue;
         const struct svga_context_value *query = svga_context_lookup(context, SVGA_DX_QUERY_MOB, 0);
-        if (query && (svga_buffer_cpu_grabbed(query->buffer) || vmw_resv_busy(svga_buffer_bo(query->buffer)->resv, DMA_RESV_USAGE_READ, false)))
+        struct drm_gem_object *query_bo = query ? svga_buffer_bo(query->buffer) : NULL;
+        if (query_bo && (svga_buffer_cpu_grabbed(query->buffer) ||
+                         vmw_resv_busy(query_bo->resv, DMA_RESV_USAGE_READ, false)))
             continue;
         ret = evict_context(context, &pages);
         if (ret || !pages)
@@ -741,7 +743,9 @@ static int update_tables(struct svga_context *context, struct cotable_update *up
         const struct svga_cotable *old = &context->dx->tables[key];
         if (old->region)
             readbacks[reads++] = cotable_readback(context, key);
-        binds[i] = cotable_bind(context, key, updates[i].replacement.region, old->bo->size);
+        /* The first bind has no previous storage or contents to preserve. */
+        uint32_t valid_bytes = old->bo ? old->bo->size : 0;
+        binds[i] = cotable_bind(context, key, updates[i].replacement.region, valid_bytes);
     }
     if (reads) {
         uint32_t fence;
@@ -779,7 +783,8 @@ int svga_context_prepare(struct svga_batch *batch)
     unsigned count = 0;
     int ret = 0;
     for (unsigned i = 0; i < SVGA_COTABLE_MAX;) {
-        uint32_t bytes = batch->dx->dx->tables[i].bo->size;
+        const struct drm_gem_object *bo = batch->dx->dx->tables[i].bo;
+        uint32_t bytes = bo ? bo->size : 0;
         if (batch->table_need[i] <= bytes) {
             ++i;
             continue;

@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
-#include "../../drivers/video/drm/svga/mksstat.h"
+#include "../../drivers/gpu/drm/vmwgfx/mksstat.h"
+#include <linux/dma-mapping.h>
 #include <reliefnt/heap.h>
 #include <reliefnt/mm.h>
 #include <reliefnt/paging.h>
@@ -13,31 +14,35 @@
 static uint64_t descriptor[SVGA_HOST_PAGE_SIZE / sizeof(uint64_t)];
 static bool available, allocated, registered, fail_pin;
 static unsigned pins, adds, removes, resets;
+static struct pci_dev device;
+struct svga_device svga = {.pdev = &device};
 
 void *kernel_malloc(size_t bytes) { return malloc(bytes); }
 void kernel_free(void *p) { free(p); }
 
-uint64_t mm_alloc_pages(uint32_t pages)
+void *dma_alloc_coherent(struct device *dev, size_t size, dma_addr_t *handle, gfp_t flags)
 {
-    assert(pages == 1 && !allocated);
+    assert(dev == &device.dev && size == SVGA_HOST_PAGE_SIZE && flags == GFP_KERNEL && !allocated);
     allocated = true;
     memset(descriptor, 0, sizeof(descriptor));
-    return SVGA_HOST_PAGE_SIZE;
-}
-
-void *mm_phys_to_virt(uint64_t physical)
-{
-    assert(allocated && physical == SVGA_HOST_PAGE_SIZE);
+    *handle = SVGA_HOST_PAGE_SIZE;
     return descriptor;
 }
 
-void mm_free_pages(uint64_t physical, uint32_t pages)
+void dma_free_coherent(struct device *dev, size_t size, void *ptr, dma_addr_t handle)
 {
-    assert(allocated && !registered && !pins && pages == 1 && physical == SVGA_HOST_PAGE_SIZE);
+    assert(dev == &device.dev && size == SVGA_HOST_PAGE_SIZE && ptr == descriptor);
+    assert(allocated && !registered && !pins && handle == SVGA_HOST_PAGE_SIZE);
     allocated = false;
 }
 
-int user_pin_read_page(struct task *task, uint64_t address, struct paging_writable_alias *pin)
+size_t fault_in_readable(const char *address, size_t bytes)
+{
+    assert(allocated && !registered && !pins && bytes && (uintptr_t)address >= RELIEFNT_USER_BASE);
+    return 0;
+}
+
+int user_pin_read_page(struct task_struct *task, uint64_t address, struct paging_writable_alias *pin)
 {
     assert(task && allocated && !registered && !pin->physical);
     if (fail_pin && pins == 1)
@@ -56,7 +61,7 @@ void user_unpin_read_page(struct paging_writable_alias *pin)
 
 bool svga_host_available(void) { return available; }
 
-int svga_host_copy_string(struct task *task, uint64_t address, char *str, uint32_t capacity)
+int svga_host_copy_string(struct task_struct *task, uint64_t address, char *str, uint32_t capacity)
 {
     assert(task && address != 0 && capacity == 1023);
     memset(str, 0xa5, capacity);
@@ -95,7 +100,7 @@ void svga_host_stats(enum svga_host_stats_op op, uint64_t ppn)
 
 int main(void)
 {
-    static struct task owner, other;
+    static struct task_struct owner, other;
     static struct drm_file file, other_file;
     owner.process_group = 5;
     other.process_group = 6;
@@ -122,7 +127,8 @@ int main(void)
     assert(!svga_mksstat_ioctl(&owner, &file, VMW_MKSSTAT_REMOVE, &remove));
     assert(!svga_mksstat_ioctl(&owner, &file, VMW_MKSSTAT_REMOVE, &remove));
     assert(!svga_mksstat_ioctl(&owner, &file, VMW_MKSSTAT_ADD, &add));
-    svga_mksstat_rollback(&file, add.id);
+    svga_mksstat_file_release(&file);
+    assert(!registered && !pins);
     assert(!svga_mksstat_ioctl(&owner, &file, VMW_MKSSTAT_ADD, &add));
     svga_mksstat_file_release(&file);
     assert(!svga_mksstat_ioctl(&owner, &file, VMW_MKSSTAT_ADD, &add));

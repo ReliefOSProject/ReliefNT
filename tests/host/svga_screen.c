@@ -2,10 +2,10 @@
 #include <assert.h>
 #include <stdlib.h>
 #include <string.h>
-#include "../../drivers/video/drm/svga/dma.h"
-#include "../../drivers/video/drm/svga/kms.h"
-#include "../../drivers/video/drm/svga/render.h"
-#include "../../drivers/video/drm/svga/submit.h"
+#include "../../drivers/gpu/drm/vmwgfx/dma.h"
+#include "../../drivers/gpu/drm/vmwgfx/kms.h"
+#include "../../drivers/gpu/drm/vmwgfx/render.h"
+#include "../../drivers/gpu/drm/vmwgfx/submit.h"
 
 struct svga_device svga;
 
@@ -44,19 +44,19 @@ uint32_t svga_region_id(const struct svga_region *region) { assert(!region); ret
 uint32_t svga_region_release(struct svga_region *region) { assert(!region); return 0; }
 void svga_object_get(struct svga_object *object) { assert(!object); }
 void svga_object_put(struct svga_object *object) { assert(!object); }
-int svga_region_bind(enum svga_region_type type, struct drm_bo *bo, struct svga_region **region)
+int svga_region_bind(enum svga_region_type type, struct drm_gem_object *bo, struct svga_region **region)
 {
     assert(type == SVGA_REGION_GMR && bo && region);
     return -ENOSPC;
 }
 void *svga_region_pixels(const struct svga_region *region) { (void)region; abort(); }
-struct drm_bo *svga_region_bo(const struct svga_region *region) { (void)region; abort(); }
-int svga_buffer_wait(struct drm_bo *bo) { assert(bo); return 0; }
-int svga_surface_cpu_access(struct drm_bo *bo) { assert(bo); return 0; }
+struct drm_gem_object *svga_region_bo(const struct svga_region *region) { (void)region; abort(); }
+int svga_buffer_wait(struct drm_gem_object *bo) { assert(bo); return 0; }
+int svga_surface_cpu_access(struct drm_gem_object *bo) { assert(bo); return 0; }
 void *kernel_malloc(size_t bytes) { return malloc(bytes); }
 void kernel_free(void *p) { free(p); }
 int svga_display_submit(const void *commands, uint32_t bytes, struct svga_surface *source,
-                        struct svga_surface *target, struct drm_bo *bo, uint32_t *sequence)
+                        struct svga_surface *target, struct drm_gem_object *bo, uint32_t *sequence)
 {
     assert(!source && !target && bo);
     return svga_submit_fenced(commands, bytes, sequence);
@@ -141,7 +141,9 @@ int main(void)
     screen_definition(offsetof(SVGAScreenObject, backingStore), 0, 32);
     assert(svga_screen_configure(0, &scanout) == 0 && submitted == 1);
     uint8_t pixels[128] = {0};
-    fb = (struct svga_fb){.bo = (struct drm_bo *)pixels, .pixels = pixels, .pitch = 24, .offset = 4};
+    struct drm_gem_object bo = {0};
+    fb = (struct svga_fb){.base = {.obj = {&bo}, .pitches = {24}, .offsets = {4}},
+                          .pixels = pixels};
     scanout.x = scanout.y = 1;
     pixels[84] = 0x12;
     pixels[108] = 0x34;

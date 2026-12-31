@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Compile Linux-6.12 DRM ABI and production-core fixtures with sanitizers."""
+import argparse
 from pathlib import Path
 import subprocess
 import os
@@ -9,8 +10,6 @@ ROOT = Path(__file__).resolve().parents[1]
 INCLUDES = [
     "-Iinclude",
     "-Iinclude/uapi",
-    "-Iinclude",
-    "-Iinclude",
 ]
 FIXTURES = [
     ("tools/tests/drm_abi_test.c", "drm-abi"),
@@ -34,6 +33,10 @@ FIXTURES = [
 
 
 def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--fixture", action="append", choices=[name for _, name in FIXTURES],
+                        help="run the named fixture; repeat to select several")
+    selected = parser.parse_args().fixture
     temp_parent = Path(os.environ.get("TMPDIR", str(ROOT / "out" / "tmp")))
     temp_parent.mkdir(parents=True, exist_ok=True)
     os.environ["TMPDIR"] = str(temp_parent)
@@ -47,6 +50,8 @@ def main() -> int:
             encoding="utf-8",
         )
         for source, name in FIXTURES:
+            if selected and name not in selected:
+                continue
             binary = Path(directory) / name
             command = [
                 "clang", "-std=c11", "-g", "-O1", "-Wall", "-Wextra",
@@ -55,24 +60,24 @@ def main() -> int:
                 *INCLUDES, source, "-Wl,--gc-sections", "-o", str(binary),
             ]
             if name in ("svga-fifo", "svga-submit"):
-                command[1:1] = ["-Idrivers/video/drm/svga", "drivers/video/drm/svga/fifo.c"]
+                command[1:1] = ["-Idrivers/gpu/drm/vmwgfx", "drivers/gpu/drm/vmwgfx/fifo.c"]
             if name == "svga-submit":
-                command[1:1] = ["drivers/video/drm/svga/submit.c"]
+                command[1:1] = ["drivers/gpu/drm/vmwgfx/submit.c", "kernel/dma/mapping.c"]
             if name == "svga-dma":
-                command[1:1] = [f"drivers/video/drm/svga/{part}.c" for part in ("dma", "surface", "context", "binding")]
+                command[1:1] = [f"drivers/gpu/drm/vmwgfx/{part}.c" for part in ("dma", "surface", "context", "binding")]
             if name == "svga-sync":
-                command[1:1] = [f"drivers/video/drm/svga/{part}.c"
+                command[1:1] = [f"drivers/gpu/drm/vmwgfx/{part}.c"
                                 for part in ("fence", "query", "buffer")]
             if name == "svga-exec":
-                command[1:1] = [f"drivers/video/drm/svga/{part}.c"
-                                for part in ("exec", "buffer")]
+                command[1:1] = ["-D__KERNEL__", "drivers/gpu/drm/vmwgfx/exec.c",
+                                "drivers/gpu/drm/vmwgfx/buffer.c"]
             if name == "svga-mksstat":
-                command[1:1] = ["drivers/video/drm/svga/mksstat.c"]
+                command[1:1] = ["drivers/gpu/drm/vmwgfx/mksstat.c"]
             if name == "svga-screen":
-                command[1:1] = ["drivers/video/drm/svga/screen.c"]
+                command[1:1] = ["drivers/gpu/drm/vmwgfx/screen.c"]
             if name == "intel-hd520":
-                command[1:1] = ["drivers/video/drm/drm_kms.c", *(
-                    f"drivers/video/drm/intel/{part}.c"
+                command[1:1] = ["drivers/gpu/drm/drm_kms.c", *(
+                    f"drivers/gpu/drm/i915/{part}.c"
                     for part in ("device", "display", "ggtt", "blitter", "kms"))]
             if name == "drm-core":
                 command[1:1] = ['-DKBUILD_MODNAME="drm"', "kernel/params/value.c", "kernel/params/arguments.c",
@@ -82,7 +87,7 @@ def main() -> int:
             if name in ("drm-core", "drm-vma-clear"):
                 command[1:1] = ["kernel/device/mapping.c"]
             if name == "drm-vma-clear":
-                command[1:1] = ["drivers/video/drm/mapping.c"]
+                command[1:1] = ["drivers/gpu/drm/mapping.c"]
             if name in ("framebuffer-drm", "console-replay"):
                 command[1:1] = [f"-I{generated_include}",
                                 "-Idrivers/video/framebuffer"]
