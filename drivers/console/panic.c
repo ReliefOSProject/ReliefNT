@@ -1,5 +1,6 @@
 #include "internal.h"
 #include <linux/console.h>
+#include <reliefnt/kmsg.h>
 
 /**
  * @brief Record panic bytes in the kernel ring and the current VT only.
@@ -56,7 +57,7 @@ struct console_panic_context console_panic_begin(void)
         vga_console_panic_begin();
         console_vt_graphical=false;
         fb_console_enabled=false;
-        call_console_drivers("\n",1, true);
+        printk_console_write_emergency("\n", 1);
         return context;
     }
     fb_console_panic_overlay = context.graphical;
@@ -98,9 +99,9 @@ struct console_panic_context console_panic_begin(void)
         if (fb_console_enabled && !context.graphical)
             framebuffer_rect(0, 0, active->width, active->height, 0);
     }
-    vga_console_enabled = !fb_console_enabled;
+    vga_console_enabled = vga_console_enabled && !fb_console_enabled;
     if (vga_console_enabled) vga_panic_begin();
-    call_console_drivers("\n", 1, true);
+    printk_console_write_emergency("\n", 1);
     if (!context.graphical) console_panic_write("\n", 1, 0x00ffffffu);
     return context;
 }
@@ -118,19 +119,21 @@ void console_panic_write(const char *text, size_t length, uint32_t foreground)
     uint8_t vga_foreground = foreground == 0x00ff5555u ? 12u :
                              foreground == 0x00ffff55u ? 14u : 15u;
     if (!text || !length) return;
+    printk_panic_record(text, length);
     console_panic_store(sgr, 10u);
-    call_console_drivers(sgr, 10u, true);
+    printk_console_write_emergency(sgr, 10u);
     console_panic_store(text, length);
-    call_console_drivers(text, length, true);
+    printk_console_write_emergency(text, length);
     fb_console_fg_color = foreground;
     fb_console_bg_color = 0;
     if (console_vga_text_mode) {
         vga_console_panic_write(text,length,vga_foreground);
         return;
     }
-    for (size_t i = 0; i < length; ++i) {
-        if (fb_console_enabled) fb_console_putc(text[i]);
-        else vga_panic_putc(text[i], vga_foreground);
+    if (fb_console_enabled) {
+        for (size_t i = 0; i < length; ++i) fb_console_putc(text[i]);
+    } else if (vga_console_enabled) {
+        for (size_t i = 0; i < length; ++i) vga_panic_putc(text[i], vga_foreground);
     }
     if(fb_console_enabled && !fb_console_panic_overlay) {
         const struct framebuffer *frame=framebuffer_get();

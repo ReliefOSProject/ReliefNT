@@ -11,6 +11,7 @@ static const char *const devkmsg_names[] = {"ratelimit", "on", "off"};
 
 enum { LEVEL_CURRENT, LEVEL_MESSAGE, LEVEL_MINIMUM, LEVEL_DEFAULT, LEVEL_COUNT };
 #define levels console_printk
+int console_printk[LEVEL_COUNT] = {7, PRINTK_WARNING, 1, 7};
 static int saved_loglevel = -1;
 static bool show_time = true;
 static bool ignore_loglevel;
@@ -148,20 +149,103 @@ int printk_console_control(enum syslog_action action, int level)
 }
 
 #ifdef CONFIG_PROC_SYSCTL
+/**
+ * @brief Recognize ASCII whitespace around a complete sysctl value.
+ * @param ch Byte under inspection. @return True for ASCII whitespace.
+ */
+static bool printk_space(unsigned char ch)
+{
+    return ch == ' ' || (ch >= '\t' && ch <= '\r');
+}
+
+/**
+ * @brief Trim the bytes of an offset-zero policy write.
+ * @param text Input buffer. @param length Input count, updated to the trimmed count.
+ * @param pos Current file offset. @return First value byte or NULL for invalid input.
+ */
+static const char *sysctl_value(const char *text, size_t *length, loff_t pos)
+{
+    if (pos || !*length || *length > 64) return NULL;
+    while (*length && printk_space(*text)) {
+        ++text;
+        --*length;
+    }
+    while (*length && printk_space(text[*length - 1])) --*length;
+    return *length ? text : NULL;
+}
+
+/**
+ * @brief Inspect or replace console levels after validating the full write.
+ * @param table Registered sysctl descriptor. @param write Select a write when nonzero.
+ * @param buf Transfer buffer. @param len Transfer length. @param pos File offset.
+ * @return Zero on success or a negative error code.
+ */
+int printk_sysctl_set_levels(const struct ctl_table *table, int write, void *buf,
+                            size_t *len, loff_t *pos)
+{
+    if (!write) return proc_dointvec(table, write, buf, len, pos);
+    size_t length = *len;
+    const char *text = sysctl_value(buf, &length, *pos);
+    if (!text) return -EINVAL;
+    unsigned int requested[LEVEL_COUNT];
+    unsigned int count = 0;
+    for (size_t i = 0; i < length;) {
+        if (count == LEVEL_COUNT || text[i] < '0' || text[i] > '8') return -EINVAL;
+        requested[count++] = (unsigned int)(text[i++] - '0');
+        if (i < length && !printk_space(text[i])) return -EINVAL;
+        while (i < length && printk_space(text[i])) ++i;
+    }
+    if ((count > LEVEL_MESSAGE && requested[LEVEL_MESSAGE] > PRINTK_DEBUG) ||
+        (count > LEVEL_MINIMUM && !requested[LEVEL_MINIMUM])) return -EINVAL;
+    for (unsigned int i = 0; i < count; ++i)
+        __atomic_store_n(&levels[i], requested[i], __ATOMIC_RELAXED);
+    *pos += *len;
+    return 0;
+}
+
+/**
+ * @brief Read the restriction flag or validate one complete boolean write.
+ * @param table Registered sysctl descriptor. @param write Select a write when nonzero.
+ * @param buf Transfer buffer. @param len Transfer length. @param pos File offset.
+ * @return Zero on success or a negative error code.
+ */
+int printk_sysctl_set_restrict(const struct ctl_table *table, int write, void *buf,
+                              size_t *len, loff_t *pos)
+{
+    if (!write) return proc_dointvec(table, write, buf, len, pos);
+    size_t length = *len;
+    const char *text = sysctl_value(buf, &length, *pos);
+    if (!text || length != 1 || (*text != '0' && *text != '1')) return -EINVAL;
+    __atomic_store_n(&dmesg_restrict, *text - '0', __ATOMIC_RELAXED);
+    *pos += *len;
+    return 0;
+}
+
+/**
+ * @brief Present the current kmsg mode or validate a complete replacement.
+ * @param table Registered sysctl descriptor. @param write Select a write when nonzero.
+ * @param buf Transfer buffer. @param len Transfer length. @param pos File offset.
+ * @return Zero on success or a negative error code.
+ */
 int devkmsg_sysctl_set_loglvl(const struct ctl_table *table, int write, void *buf,
                               size_t *len, loff_t *pos)
 {
-    if (write && devkmsg_locked) return -EINVAL;
+    if (write) {
+        if (devkmsg_locked) return -EINVAL;
+        size_t length = *len;
+        const char *text = sysctl_value(buf, &length, *pos);
+        if (!text) return -EINVAL;
+        int next = devkmsg_parse(text, length);
+        if (next < 0) return next;
+        __atomic_store_n(&devkmsg_mode, (enum devkmsg_mode)next, __ATOMIC_RELAXED);
+        *pos += *len;
+        return 0;
+    }
     char name[sizeof("ratelimit")];
     const char *mode = devkmsg_names[__atomic_load_n(&devkmsg_mode, __ATOMIC_RELAXED)];
     memcpy(name, mode, strlen(mode) + 1);
     struct ctl_table tmp = *table;
     tmp.data = name;
-    int rc = proc_dostring(&tmp, write, buf, len, pos);
-    if (rc || !write) return rc;
-    int next = devkmsg_parse(name, strlen(name));
-    if (next < 0) return next;
-    __atomic_store_n(&devkmsg_mode, (enum devkmsg_mode)next, __ATOMIC_RELAXED);
-    return 0;
+    return proc_dostring(&tmp, write, buf, len, pos);
 }
 #endif

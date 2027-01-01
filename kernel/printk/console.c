@@ -6,6 +6,8 @@
 #include <linux/spinlock.h>
 #include <linux/string.h>
 #include <linux/workqueue.h>
+#include <reliefnt/console.h>
+#include <reliefnt/kmsg.h>
 
 /* The boot console runs before workqueues are available. Once scheduling
  * starts, producers only stage complete records, even in interrupt context.
@@ -14,7 +16,8 @@
 #define CONSOLE_RESERVE 4
 static struct console_record {
     unsigned int len;
-    char data[1024];
+    unsigned int targets;
+    char data[PRINTK_CONSOLE_LINE_MAX];
 } records[CONSOLE_RECORDS];
 static u64 first_seq, next_seq;
 static unsigned int dropped;
@@ -71,6 +74,10 @@ int add_preferred_console(char *name, int idx, char *options)
     return 0;
 }
 
+/**
+ * @brief Record console= preferences before registering runtime consoles.
+ * @param cmdline Optional NUL-terminated boot arguments.
+ */
 void console_setup_cmdline(const char *cmdline)
 {
     const char *p = cmdline;
@@ -78,8 +85,15 @@ void console_setup_cmdline(const char *cmdline)
         while (*p == ' ' || *p == '\t') ++p;
         const char *arg = p;
         while (*p && *p != ' ' && *p != '\t') ++p;
+        if (p - arg == 2 && !memcmp(arg, "--", 2)) break;
         if (p - arg <= 8 || memcmp(arg, "console=", 8)) continue;
         const char *s = arg + 8;
+        /* Both screen backends use the active VT as their console device. */
+        if ((p - s == 3 && !memcmp(s, "vga", 3)) ||
+            (p - s == 11 && !memcmp(s, "framebuffer", 11))) {
+            add_preferred_console("tty", 0, NULL);
+            continue;
+        }
         char name[16] = {0}, opts[64] = {0};
         size_t n = 0;
         while (s < p && (*s < '0' || *s > '9') && *s != ',' && n < sizeof(name) - 1)
@@ -92,20 +106,37 @@ void console_setup_cmdline(const char *cmdline)
     }
 }
 
+/**
+ * @brief Classify the VT separately from serial console drivers.
+ * @param con Console being classified. @return True for a VT driver.
+ */
+static bool console_is_vt(const struct console *con)
+{
+    return !strcmp(con->name, "tty");
+}
+
+/**
+ * @brief Register the preferred console or an additional selected output sink.
+ * @param con Persistent console driver descriptor.
+ */
 void register_console(struct console *con)
 {
     if (!con || !con->write || console_is_registered(con)) return;
     char *options = NULL;
-    bool preferred = !nr_consoles && !strcmp(con->name, "tty");
+    bool preferred = !nr_consoles && console_is_vt(con);
     if (!(con->flags & CON_BOOT) && nr_consoles) {
         unsigned int i;
         for (i = 0; i < nr_consoles; ++i)
             if (!strcmp(console_cmdline[i].name, con->name) &&
                 (con->index < 0 || con->index == console_cmdline[i].index)) break;
-        if (i == nr_consoles) return;
-        con->index = console_cmdline[i].index;
-        preferred = (int)i == preferred_console;
-        if (console_cmdline[i].options[0]) options = console_cmdline[i].options;
+        if (i < nr_consoles) {
+            con->index = console_cmdline[i].index;
+            preferred = (int)i == preferred_console;
+            if (console_cmdline[i].options[0]) options = console_cmdline[i].options;
+        } else if (strcmp(con->name, "ttyS") || con->index > 0 ||
+                   !console_log_serial_selected()) {
+            return;
+        }
     }
     if (con->index < 0) con->index = 0;
     if (con->setup && con->setup(con, options)) return;
@@ -116,16 +147,20 @@ void register_console(struct console *con)
     struct console *cur;
     struct hlist_node *next;
     hlist_for_each_entry_safe(cur, next, &console_list, node) {
+        bool same_output = console_is_vt(cur) == console_is_vt(con);
         if (con->flags & CON_BOOT) {
-            if (!(cur->flags & CON_BOOT)) goto out;
-        } else if (cur->flags & CON_BOOT) {
+            if (same_output && !(cur->flags & CON_BOOT)) goto out;
+        } else if ((cur->flags & CON_BOOT) &&
+                   (same_output || !console_log_serial_selected())) {
             hlist_del_init(&cur->node);
             cur->flags &= ~(CON_ENABLED | CON_CONSDEV);
         }
     }
     if (preferred && console_list.first)
         hlist_entry(console_list.first, struct console, node)->flags &= ~CON_CONSDEV;
-    if (preferred || !console_list.first) con->flags |= CON_CONSDEV;
+    if (preferred || !console_list.first ||
+        !(hlist_entry(console_list.first, struct console, node)->flags & CON_CONSDEV))
+        con->flags |= CON_CONSDEV;
     con->flags |= CON_ENABLED;
     con->seq = first_seq;
     if (con->flags & CON_CONSDEV) hlist_add_head(&con->node, &console_list);
@@ -190,15 +225,29 @@ struct tty_driver *console_device(int *index)
 }
 EXPORT_SYMBOL(console_device);
 
-static void console_emit(const char *text, unsigned int len, unsigned int lost)
+/**
+ * @brief Deliver a record to its selected sinks under the console lock.
+ * @param text Resident source bytes. @param len Byte count.
+ * @param lost Pending records dropped before this write.
+ * @param targets Bitmask of the selected printk_console_target values.
+ */
+static void console_emit(const char *text, unsigned int len, unsigned int lost,
+                         unsigned int targets)
 {
     struct console *con;
+    bool vt_present = false;
     for_each_console(con) {
-        if (!(con->flags & CON_ENABLED) || (con->flags & CON_SUSPENDED)) continue;
+        bool vt = console_is_vt(con);
+        if (vt) vt_present = true;
+        unsigned int target = vt ? PRINTK_CONSOLE_VT : PRINTK_CONSOLE_SERIAL;
+        if (!(targets & target) || !(con->flags & CON_ENABLED) ||
+            (con->flags & CON_SUSPENDED)) continue;
         con->dropped += lost;
         con->write(con, text, len);
         ++con->seq;
     }
+    if ((targets & PRINTK_CONSOLE_VT) && !vt_present)
+        console_emit_display(text, len);
 }
 
 static bool console_flush_one(void)
@@ -216,7 +265,7 @@ static bool console_flush_one(void)
     unsigned int lost = dropped;
     dropped = 0;
     spin_unlock(&record_lock);
-    console_emit(record.data, record.len, lost);
+    console_emit(record.data, record.len, lost, record.targets);
     spin_unlock_irqrestore(&console_lock, flags);
     return true;
 }
@@ -233,27 +282,57 @@ void printk_late_init(void)
     __atomic_store_n(&deferred, true, __ATOMIC_RELEASE);
 }
 
-void call_console_drivers(const char *text, size_t len, bool important)
+/** @copydoc printk_console_write_emergency */
+void printk_console_write_emergency(const char *text, size_t length)
 {
-    if (!text || !len) return;
+#ifdef CONFIG_SERIAL_8250
+    /* The initialization-time COM1 writer stays usable after unregistering the
+     * boot console and does not acquire the runtime port or console locks. */
+    extern struct console early_serial8250_console;
+    struct console *con = &early_serial8250_console;
+    if (con->write) con->write(con, text, length);
+#else
+    (void)text;
+    (void)length;
+#endif
+}
+
+/** @copydoc printk_console_write */
+void printk_console_write(const char *text, size_t length, bool important,
+                           unsigned int targets)
+{
+    if (!text || !length || !targets) return;
     if (oops_in_progress) {
-        console_emit(text, len, 0);
+        if (targets & PRINTK_CONSOLE_SERIAL)
+            printk_console_write_emergency(text, length);
         return;
     }
     unsigned long flags;
     spin_lock_irqsave(&record_lock, flags);
-    if (len > sizeof(records[0].data) ||
+    if (length > sizeof(records[0].data) ||
         next_seq - first_seq >= CONSOLE_RECORDS - (important ? 0 : CONSOLE_RESERVE)) {
         ++dropped;
         spin_unlock_irqrestore(&record_lock, flags);
         return;
     }
-    struct console_record *record = &records[next_seq++ % CONSOLE_RECORDS];
-    record->len = len;
-    memcpy(record->data, text, len);
+    struct console_record *record = &records[next_seq % CONSOLE_RECORDS];
+    record->len = length;
+    record->targets = targets;
+    memcpy(record->data, text, length);
+    __atomic_store_n(&next_seq, next_seq + 1, __ATOMIC_RELEASE);
     spin_unlock_irqrestore(&record_lock, flags);
     if (__atomic_load_n(&deferred, __ATOMIC_ACQUIRE)) schedule_work(&console_work);
     else console_work_fn(NULL);
+}
+
+/**
+ * @brief Deliver internal console text to all output sinks.
+ * @param text Resident source bytes. @param len Byte count.
+ * @param important Whether the record may use reserved queue capacity.
+ */
+void call_console_drivers(const char *text, size_t len, bool important)
+{
+    printk_console_write(text, len, important, PRINTK_CONSOLE_VT | PRINTK_CONSOLE_SERIAL);
 }
 
 bool pr_flush(int timeout_ms, bool reset_on_progress)
@@ -268,15 +347,20 @@ bool pr_flush(int timeout_ms, bool reset_on_progress)
 }
 EXPORT_SYMBOL(pr_flush);
 
+/**
+ * @brief Drain committed serial records without acquiring locks during panic.
+ * @param mode Select pending records or replay the retained queue.
+ */
 void console_flush_on_panic(enum con_flush_mode mode)
 {
     /* A stopped CPU may own either lock. Read only already committed
      * records and bypass normal scheduling and UART locking. */
-    u64 end = next_seq;
+    u64 end = __atomic_load_n(&next_seq, __ATOMIC_ACQUIRE);
     if (mode == CONSOLE_REPLAY_ALL)
         first_seq = end > CONSOLE_RECORDS ? end - CONSOLE_RECORDS : 0;
     while (first_seq < end) {
         struct console_record *record = &records[first_seq++ % CONSOLE_RECORDS];
-        console_emit(record->data, record->len, 0);
+        if (record->targets & PRINTK_CONSOLE_SERIAL)
+            printk_console_write_emergency(record->data, record->len);
     }
 }

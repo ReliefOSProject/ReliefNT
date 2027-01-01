@@ -331,7 +331,7 @@ static void __init kernel_start(uint32_t magic, uintptr_t multiboot_info)
     kernel_random_init();
     vga_console_configure(boot.cmdline, !boot.efi_system_table);
     console_enable_framebuffer();
-    console_enable_vga_fallback();
+    if (!boot.efi_system_table) console_enable_vga_fallback();
     console_info("[boot] kernel_console=%s serial=%s\n",
                  console_vga_text_mode ? "VGA-text" : framebuffer_get()->available ? "framebuffer" : "VGA",
                  console_list.first ? "earlycon" : "unavailable");

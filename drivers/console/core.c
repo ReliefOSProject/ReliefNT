@@ -144,7 +144,7 @@ void console_serial_write_len(const char *text, size_t length)
     while (length) {
         size_t chunk = length < sizeof(data) ? length : sizeof(data);
         __builtin_memcpy(data, text, chunk);
-        call_console_drivers(data, chunk, false);
+        printk_console_write(data, chunk, false, PRINTK_CONSOLE_SERIAL);
         length -= chunk;
         text += chunk;
     }
@@ -191,7 +191,7 @@ void console_enable_vga_fallback(void)
     if (framebuffer_get()->available) {
         return;
     }
-    vga_init();
+    if (!vga_init()) return;
     vga_console_enabled = true;
     vga_ansi_state = 0u;
     for (size_t i = console_log_replay_start(); i < log_len; ++i) {

@@ -12,7 +12,51 @@
  * @brief Set up the kernel console backend before any output is written.
  */
 void console_init(void);
-void console_write_len(const char *text, size_t length);
+struct printk_record;
+/**
+ * @brief Attempt a bounded drain of the canonical log ring without waiting for ownership.
+ * @return True if acquired or the consoles are already caught up.
+ */
+bool console_log_flush(void);
+/**
+ * @brief Print a fatal record directly on the emergency serial path.
+ * @param record Complete formatted message and its priority and time.
+ */
+void console_log_emergency(const struct printk_record *record);
+/**
+ * @brief Check the current console filter.
+ * @param priority Syslog facility and severity.
+ * @return True if the record is eligible for presentation.
+ */
+bool console_log_would_show(unsigned priority);
+/**
+ * @brief Check the serial output selected by the boot logging policy.
+ * @return True if normal kernel logs are routed to serial.
+ */
+bool console_log_serial_selected(void);
+
+enum printk_console_target {
+    PRINTK_CONSOLE_VT = 1u << 0,
+    PRINTK_CONSOLE_SERIAL = 1u << 1,
+};
+/**
+ * @brief Deliver an encoded line to the selected console drivers.
+ * @param text Resident source bytes. @param length Byte count.
+ * @param important Whether the record may use reserved queue capacity.
+ * @param targets Bitmask of the selected printk_console_target values.
+ */
+void printk_console_write(const char *text, size_t length, bool important,
+                           unsigned int targets);
+/**
+ * @brief Write diagnostic bytes to the early serial device without console locks.
+ * @param text Resident source bytes. @param length Byte count.
+ */
+void printk_console_write_emergency(const char *text, size_t length);
+/**
+ * @brief Render one encoded record on the local VT.
+ * @param text Resident source bytes. @param length Byte count.
+ */
+void console_emit_display(const char *text, size_t length);
 /**
  * @brief Mirror system-console output to serial without adding kernel log records.
  * @param s Bytes already accepted by the console terminal; need not be NUL-terminated.
@@ -128,10 +172,10 @@ void console_boot_complete(void);
  * @brief Route console output to the legacy VGA text buffer.
  */
 void console_enable_vga_fallback(void);
-/**
- * @brief Initialize the legacy VGA text-mode console.
+/** @brief Initialize legacy text output using the shared supervisor mapping.
+ * @return True when the VGA text aperture is ready for use.
  */
-void vga_init(void);
+bool vga_init(void);
 /**
  * @brief Write one character to the VGA text buffer, handling newlines and scrolling.
  */

@@ -103,15 +103,6 @@ void printk_store(const struct printk_record *record)
     raw_spin_unlock_irqrestore(&ring_lock, flags);
 }
 
-void kmsg_append(unsigned priority, uint64_t timestamp, const char *text, size_t length)
-{
-    struct printk_record record = { .priority = priority, .timestamp = timestamp };
-    if (length > sizeof(record.text)) length = sizeof(record.text);
-    record.length = length;
-    __builtin_memcpy(record.text, text, length);
-    printk_store(&record);
-}
-
 /** @copydoc printk_store_emergency */
 bool printk_store_emergency(const struct printk_record *record)
 {
@@ -331,7 +322,7 @@ int kmsg_write_record(const char *buffer, size_t length, uint64_t *write_limit)
     record.length = (uint16_t)(end - begin);
     __builtin_memmove(record.text, record.text + begin, record.length);
     printk_store(&record);
-    if (printk_console_allowed(record.priority)) console_write_len(record.text, record.length);
+    (void)console_log_flush();
     return (int)length;
 }
 
@@ -552,4 +543,5 @@ void kmsg_notify_readers(void)
         wake_up_interruptible_poll(&log_wait, POLLIN | POLLRDNORM);
         kernel_poll_readiness_notify();
     }
+    (void)console_log_flush();
 }

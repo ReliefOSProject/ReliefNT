@@ -1,17 +1,22 @@
 /* Test-only white-box composition of the separately built production units. */
 #ifndef RELIEFNT_TEST_MODULE_CONSOLE_H
 #define RELIEFNT_TEST_MODULE_CONSOLE_H
+#include "../host-include/asm/irqflags.h"
+#include <linux/console.h>
+#include <linux/vt_kern.h>
+#include <linux/workqueue.h>
 #include <reliefnt/console.h>
 #include <reliefnt/kmsg.h>
-#include <reliefnt/serial.h>
 #include <reliefnt/vga_text.h>
-#include <reliefnt/pty.h>
 #include <reliefnt/time.h>
-#include <reliefnt/workqueue.h>
+
+struct workqueue_struct *system_wq;
+
 uint64_t time_ticks(void) { return time_uptime_us() / (1000000u / RELIEFNT_TICK_HZ); }
 #ifndef CONSOLE_TEST_SCROLL_WORK
-bool kernel_queue_delayed_work(struct kernel_work *work, uint64_t ticks)
-{ (void)work; (void)ticks; return false; }
+bool queue_delayed_work_on(int cpu, struct workqueue_struct *queue,
+                           struct delayed_work *work, unsigned long ticks)
+{ (void)cpu; (void)queue; (void)work; (void)ticks; return false; }
 #endif
 #ifndef VGA_CONSOLE_TEST_HW
 int vga_text_hw_init(bool legacy) { (void)legacy; return -19; }
@@ -20,26 +25,49 @@ int vga_text_hw_leave(void) { return 0; }
 void vga_text_hw_present(const uint16_t *c,unsigned x,unsigned y,bool v,unsigned s,bool r)
 { (void)c;(void)x;(void)y;(void)v;(void)s;(void)r; }
 void vga_text_hw_panic(void) {}
+#endif
 #ifndef CONSOLE_TEST_REPLY
-void pty_vt_reply(uint32_t n,const char *b,size_t l) {(void)n;(void)b;(void)l;}
+void respond_string(uint32_t number, const char *bytes, size_t length)
+{ (void)number; (void)bytes; (void)length; }
 #endif
-#endif
+
+void serial_write(const char *text);
+void serial_write_emergency(const char *text, size_t length);
+
 /* These fixtures exercise console rendering and record formatting. Only the
  * standalone UART fixture supplies hardware port behavior. */
-void serial_tx_record(const char *text, size_t length, bool important)
+static void capture_serial(const char *text, size_t length)
 {
-    (void)important;
     char terminated[KMSG_MESSAGE_MAX + PRINTK_PREFIX_MAX + 32];
     assert(length < sizeof(terminated));
     memcpy(terminated, text, length);
     terminated[length] = 0;
     serial_write(terminated);
 }
+
+void printk_console_write(const char *text, size_t length, bool important,
+                          unsigned targets)
+{
+    (void)important;
+    if (targets & PRINTK_CONSOLE_SERIAL) capture_serial(text, length);
+}
+
+void printk_console_write_emergency(const char *text, size_t length)
+{ serial_write_emergency(text, length); }
+
+void call_console_drivers(const char *text, size_t length, bool important)
+{
+    if (important && oops_in_progress) printk_console_write_emergency(text, length);
+    else capture_serial(text, length);
+}
 #ifndef CONSOLE_TEST_PANIC_SERIAL
 void serial_write_emergency(const char *text, size_t length)
-{ serial_tx_record(text, length, true); }
-void serial_panic_quiesce(void) {}
+{ capture_serial(text, length); }
 #endif
+int oops_in_progress;
+void bust_spinlocks(int entering) { oops_in_progress = entering != 0; }
+void console_flush_on_panic(enum con_flush_mode mode) { (void)mode; }
+
 #include "../../../drivers/console/vga_terminal.c"
 #include "../../../drivers/console/vga_ansi.c"
 #include "../../../drivers/console/vga_console.c"

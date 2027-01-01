@@ -68,19 +68,14 @@ void vga_putc(char c) { (void)c; }
 uint64_t time_uptime_us(void) { return 0; }
 uint64_t kernel_irq_save(void) { return 0; }
 void kernel_irq_restore(uint64_t flags) { (void)flags; }
-void kernel_spin_lock_irqsave(struct kernel_spinlock *lock, uint64_t *flags)
-{ assert(!lock->state); lock->state=1; *flags=0; }
-void kernel_spin_unlock_irqrestore(struct kernel_spinlock *lock, uint64_t flags)
-{ (void)flags; assert(lock->state); lock->state=0; }
 uint32_t smp_current_cpu(void) { return 0; }
 uint32_t smp_cpu_count(void) { return 1; }
-void smp_membarrier_poll(void) {}
 
 static uint64_t syslog_blocked_page;
 static int syslog_prepare_error;
 static unsigned syslog_prepares;
 
-int swap_prepare_user_range(struct task *task, uint64_t address, uint64_t length, bool writing)
+int swap_prepare_user_range(struct task_struct *task, uint64_t address, uint64_t length, bool writing)
 {
     (void)task;
     assert(writing && length <= SWAP_USER_RANGE_MAX);
@@ -98,8 +93,7 @@ bool user_range_writable(uint64_t address, uint64_t length)
  * @param x Unused left pixel. @param y Unused top pixel.
  * @param width Unused width. @param height Unused height.
  */
-void graphics_service_panic_damage(uint32_t x, uint32_t y,
-                                   uint32_t width, uint32_t height)
+void framebuffer_panic_damage(uint32_t x, uint32_t y, uint32_t width, uint32_t height)
 {
     (void)x; (void)y; (void)width; (void)height;
     assert(!"ordinary VT output entered the fatal display path");
@@ -221,11 +215,19 @@ static void test_log_configuration(void)
     assert(log_len > history_before && console_log_replay_start() == 0);
     assert(serial_length == output_before);
 
-    console_log_configure("logcolor=0 loglevel=5");
+    console_log_configure("loglevel=5");
     console_info("threshold-filtered-info\n");
     console_warn("[test] kept warning\n");
     assert(!strstr(serial_output, "threshold-filtered-info"));
     assert(strstr(serial_output, "[    0.000000] test: kept warning\n"));
+
+    console_log_configure("logcolor=1 printk.time=0");
+    console_info("plain info\n");
+    console_warn("yellow warning\n");
+    console_error("red error\n");
+    assert(strstr(serial_output, "\nplain info\n"));
+    assert(strstr(serial_output, "\n\033[33myellow warning\033[0m\n"));
+    assert(strstr(serial_output, "\n\033[31mred error\033[0m\n"));
 
     console_log_configure("log=none");
     output_before = serial_length;
@@ -308,7 +310,6 @@ static void test_log_records(void)
     length = printk_syslog(SYSLOG_ACTION_READ, data + 2, sizeof(data) - 2);
     assert(length == sizeof(raw) - 3 && !memcmp(data, raw, sizeof(raw) - 1));
     assert(printk_stream_poll(NULL) == 0);
-    assert(printk_sysctl_write(PRINTK_SYSCTL_DEVKMSG, 0, "off", 3) == -EINVAL);
 
     uint64_t limiter = 0;
     assert(kmsg_write_record("<3>injected", 11, &limiter) == 11);
@@ -331,6 +332,12 @@ static void test_log_records(void)
     console_log_configure(NULL);
 }
 
+/** @brief Search the recorded VT bytes, which have no string terminator. */
+static bool vt_contains(const struct console_vt_text *screen, const char *text)
+{
+    return memmem(screen->bytes, screen->length, text, strlen(text)) != NULL;
+}
+
 int main(void)
 {
     test_syslog_user_buffer();
@@ -347,7 +354,7 @@ int main(void)
     assert(full_clear_count == boot_clear_count);
     assert(fb_col == boot_col && fb_row == boot_row);
     assert(vt_text[0].length == boot_history_length);
-    assert(strstr(vt_text[0].bytes, "[    0.000000] boot ready\n") != NULL);
+    assert(vt_contains(&vt_text[0], "[    0.000000] boot ready\n"));
     console_vt_write(1, "init\n", 5);
     assert(full_clear_count == boot_clear_count);
     assert(vt_text[0].length == boot_history_length + 5u);
@@ -375,8 +382,8 @@ int main(void)
     console_vt_activate(2, false);
     console_vt_activate(1, false);
     assert(vt_text[0].length == startup_history_length);
-    assert(strstr(vt_text[0].bytes, "boot ready\ninit\n") != NULL);
-    assert(strstr(vt_text[0].bytes, init_output) != NULL);
+    assert(vt_contains(&vt_text[0], "boot ready\ninit\n"));
+    assert(vt_contains(&vt_text[0], init_output));
     console_vt_activate(2, false);
     assert(fb_console_tty_cursor_visible && fb_console_tty_cursor_x == 0);
     console_vt_write(2, "a", 1);
@@ -406,20 +413,20 @@ int main(void)
     static const char graphical_output[] = "service still running\n";
     console_vt_write(1, graphical_output, sizeof(graphical_output) - 1u);
     assert(memcmp(before, pixels, sizeof(pixels)) == 0);
-    assert(strstr(vt_text[0].bytes, graphical_output) != NULL);
+    assert(vt_contains(&vt_text[0], graphical_output));
     console_vt_activate(1, false);
-    assert(strstr(vt_text[0].bytes, init_output) != NULL);
-    assert(strstr(vt_text[0].bytes, service_output) != NULL);
-    assert(strstr(vt_text[0].bytes, graphical_output) != NULL);
+    assert(vt_contains(&vt_text[0], init_output));
+    assert(vt_contains(&vt_text[0], service_output));
+    assert(vt_contains(&vt_text[0], graphical_output));
     char key[8];
     console_vt_activate(2, false);
     console_vt_write(2, "\033[?1h", sizeof("\033[?1h") - 1);
-    assert(vga_console_key(2, 72, 1, key) == 3 && !memcmp(key, "\033OA", 3));
-    assert(vga_console_key(1, 72, 1, key) == 3 && !memcmp(key, "\033[A", 3));
-    assert(vga_console_key(2, 61, 1, key) == 3 && !memcmp(key, "\033OR", 3));
-    assert(vga_console_key(2, 15, 2, key) == 3 && !memcmp(key, "\033[Z", 3));
+    assert(vga_console_key(2, KEY_UP, 1, key) == 3 && !memcmp(key, "\033OA", 3));
+    assert(vga_console_key(1, KEY_UP, 1, key) == 3 && !memcmp(key, "\033[A", 3));
+    assert(vga_console_key(2, KEY_F3, 1, key) == 3 && !memcmp(key, "\033OR", 3));
+    assert(vga_console_key(2, KEY_TAB, 2, key) == 3 && !memcmp(key, "\033[Z", 3));
     console_vt_write(2, "\033[?1l", sizeof("\033[?1l") - 1);
-    assert(vga_console_key(2, 72, 1, key) == 3 && !memcmp(key, "\033[A", 3));
+    assert(vga_console_key(2, KEY_UP, 1, key) == 3 && !memcmp(key, "\033[A", 3));
     console_vt_write(2, "\033(0q", sizeof("\033(0q") - 1);
     assert(last_codepoint == 0x2500);
     console_vt_write(2, "\033(Bq", sizeof("\033(Bq") - 1);

@@ -2,12 +2,13 @@
 #define VGA_HEIGHT 25
 
 #include <reliefnt/console.h>
+#include <reliefnt/mm.h>
+#include <reliefnt/paging.h>
 
-static volatile uint16_t *const vga = (volatile uint16_t *)0xb8000;
+static volatile uint16_t *vga;
 static uint8_t row;
 static uint8_t col;
 static uint8_t color = 0x1f;
-static int initialized;
 
 static uint16_t entry(char ch)
 {
@@ -27,21 +28,27 @@ static void scroll(void)
     row = VGA_HEIGHT - 1;
 }
 
-void vga_init(void)
+/** @copydoc vga_init */
+bool vga_init(void)
 {
+    const uint64_t text_memory = 0xb8000;
+    if (!paging_mmio_uncached(text_memory, VGA_WIDTH * VGA_HEIGHT * sizeof(*vga)))
+        return false;
+    vga = mm_phys_to_virt(text_memory);
+    if (!vga) return false;
     row = 0;
     col = 0;
-    initialized = 1;
     for (uint32_t y = 0; y < VGA_HEIGHT; ++y) {
         for (uint32_t x = 0; x < VGA_WIDTH; ++x) {
             vga[y * VGA_WIDTH + x] = entry(' ');
         }
     }
+    return true;
 }
 
 void vga_putc(char ch)
 {
-    if (!initialized) {
+    if (!vga) {
         return;
     }
     if (ch == '\r') {
@@ -65,7 +72,7 @@ void vga_putc(char ch)
 
 void vga_write_at(uint8_t x, uint8_t y, const char *s)
 {
-    if (!initialized || x >= VGA_WIDTH || y >= VGA_HEIGHT) {
+    if (!vga || x >= VGA_WIDTH || y >= VGA_HEIGHT) {
         return;
     }
     uint32_t pos = y * VGA_WIDTH + x;
@@ -78,7 +85,7 @@ void vga_write_at(uint8_t x, uint8_t y, const char *s)
 void vga_panic_begin(void)
 {
     color = 0x0f;
-    if (!initialized || row >= VGA_HEIGHT || col >= VGA_WIDTH) vga_init();
+    if (row >= VGA_HEIGHT || col >= VGA_WIDTH) row = col = 0;
 }
 
 /**

@@ -11,6 +11,7 @@
 #define PRINTK_SUBSYSTEM_MAX 32u
 #define PRINTK_DEVICE_MAX 64u
 #define PRINTK_PREFIX_MAX 32u
+#define PRINTK_CONSOLE_LINE_MAX (KMSG_MESSAGE_MAX + PRINTK_PREFIX_MAX + 24u)
 #define PRINTK_CONT 1u
 #define PRINTK_DIRECT 2u
 
@@ -37,7 +38,6 @@ struct printk_record {
 };
 
 /** @brief Append one record and its optional device identifiers without allocating. */
-void kmsg_append(unsigned priority, uint64_t timestamp, const char *text, size_t length);
 void printk_store(const struct printk_record *record);
 /** @brief Publish an emergency record only if the ring lock is immediately available. */
 bool printk_store_emergency(const struct printk_record *record);
