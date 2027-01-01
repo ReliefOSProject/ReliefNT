@@ -25,6 +25,7 @@ with tempfile.TemporaryDirectory(prefix="reliefos-mmsg-") as directory:
                     "fs/namespace.c", "fs/vfs/mount_tree.c", "fs/vfs/lookup_cache.c",
                     "fs/vfs/path.c", "fs/vfs/file.c", "fs/vfs/open.c", "fs/vfs/initial.c",
                     "kernel/syscall/fd/file.c", "kernel/syscall/ipc/unix_name.c",
+                    "tools/tests/socket_batch_fixture.c",
                     "kernel/syscall/fs/lookup_state.c",
                     "-o", output],
                    cwd=root, check=True)
