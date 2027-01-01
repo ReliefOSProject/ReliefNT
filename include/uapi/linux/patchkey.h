@@ -15,7 +15,7 @@
 #ifndef _UAPI_LINUX_PATCHKEY_H
 #define _UAPI_LINUX_PATCHKEY_H
 
-/* Source: Linux v6.12 include/uapi/linux/patchkey.h (SHA256 pinned in the
+/* Source: Linux v6.14 include/uapi/linux/patchkey.h (SHA256 pinned in the
  * audio ABI handoff); ReliefOS removes the direct-include guard for export. */
 
 #if !defined(__KERNEL__)

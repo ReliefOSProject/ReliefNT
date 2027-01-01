@@ -6,7 +6,7 @@
 
 struct fsnotify_key;
 struct storage_node;
-struct path;
+struct vfs_path;
 
 /* Independent host fixtures may omit the VFS notification implementation. */
 #ifdef RELIEFNT_FSNOTIFY_VFS_IMPLEMENTATION
@@ -21,7 +21,7 @@ struct path;
  * @return Zero or negative errno; no path, backend or inode reference is taken.
  * Call only when the optional function is present; execution writer required.
  */
-int vfs_notify_key(const struct path *path,struct fsnotify_key *key) VFS_NOTIFY_OPTIONAL;
+int vfs_notify_key(const struct vfs_path *path,struct fsnotify_key *key) VFS_NOTIFY_OPTIONAL;
 /** @brief Report an operation on a retained inode and its named parent.
  * @param path Borrowed retained inode path, or NULL.
  * @param mask Linux event bit(s).
@@ -29,7 +29,7 @@ int vfs_notify_key(const struct path *path,struct fsnotify_key *key) VFS_NOTIFY_
  * watch uses IN_EXCL_UNLINK. Execution writer required, no ownership transfer;
  * call only after checking that the optional hook is present.
  */
-void vfs_notify_event(const struct path *path,uint32_t mask) VFS_NOTIFY_OPTIONAL;
+void vfs_notify_event(const struct vfs_path *path,uint32_t mask) VFS_NOTIFY_OPTIONAL;
 /** @brief Test whether a native inode cache entry is needed by a weak watch.
  * @param node Borrowed native node, or NULL.
  * @return True when its generation is watched. Execution writer is required;

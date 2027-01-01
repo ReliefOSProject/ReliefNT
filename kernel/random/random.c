@@ -1,22 +1,19 @@
 /* SPDX-License-Identifier: Apache-2.0 */
-#include <linux/spinlock.h>
 #include <reliefnt/console.h>
 #include <reliefnt/export.h>
-#include <linux/futex.h>
+#include <reliefnt/futex.h>
 #include <reliefnt/kthread.h>
-#include <linux/kthread.h>
+#include <reliefnt/lock.h>
 #include <reliefnt/random.h>
 #include <reliefnt/sched.h>
 #include <reliefnt/smp.h>
 #include <reliefnt/time.h>
 #include <reliefnt/wait.h>
 #include <linux/errno.h>
-#include <linux/wait.h>
-extern wait_queue_head_t crng_init_wait;
 #include "internal.h"
 #include "jitterentropy.h"
 
-static DEFINE_RAW_SPINLOCK(random_lock);
+static struct kernel_spinlock random_lock = KERNEL_SPINLOCK_INIT;
 static uint8_t random_key[SHA3_256_BYTES];
 static bool random_ready;
 
@@ -55,19 +52,18 @@ static void random_mix_digest(const uint8_t digest[SHA3_256_BYTES], enum random_
 {
     struct sha3_256 hash = {0};
     uint64_t flags;
-    raw_spin_lock_irqsave(&random_lock, flags);
+    kernel_spin_lock_irqsave(&random_lock, &flags);
     sha3_256_update(&hash, random_key, sizeof(random_key));
     sha3_256_update(&hash, digest, SHA3_256_BYTES);
     sha3_256_final(&hash, random_key);
     bool newly_ready = source != RANDOM_UNCREDITED && !kernel_random_ready();
     if (newly_ready) __atomic_store_n(&random_ready, true, __ATOMIC_RELEASE);
-    raw_spin_unlock_irqrestore(&random_lock, flags);
+    kernel_spin_unlock_irqrestore(&random_lock, flags);
 
     if (newly_ready) {
         const char *name = source == RANDOM_RDSEED ? "RDSEED" :
             source == RANDOM_RDRAND ? "RDRAND" : "CPU timing jitter";
         console_info("[random] crng ready source=%s\n", name);
-        wake_up_interruptible(&crng_init_wait);
         kernel_poll_readiness_notify();
     }
 }
@@ -136,9 +132,10 @@ static int random_worker(void *unused)
 
 void kernel_random_start_worker(void)
 {
-    struct task_struct *thread = kthread_run(random_worker, NULL, "random");
-    if (IS_ERR(thread))
-        console_warn("[random] cannot start reseed worker ret=%d\n", (int)PTR_ERR(thread));
+    struct kthread *thread;
+    int error = kthread_create(random_worker, NULL, "random", NULL, smp_current_cpu(), &thread);
+    if (error < 0) console_warn("[random] cannot start reseed worker ret=%d\n", error);
+    else kthread_wake(thread);
 }
 
 int kernel_random_wait(bool nonblocking)
@@ -146,7 +143,7 @@ int kernel_random_wait(bool nonblocking)
     if (kernel_random_ready()) return 0;
     if (nonblocking) return -LINUX_EAGAIN;
 
-    struct task_struct *task = sched_current_task();
+    struct task *task = sched_current_task();
     if (!task) return -LINUX_ESRCH;
     kernel_poll_wait_remove(task);
     for (;;) {
@@ -170,11 +167,11 @@ int kernel_random_fill(void *buffer, size_t length)
     uint64_t flags, counter = 0;
 
     /* Erase the old global key before letting a different reader proceed. */
-    raw_spin_lock_irqsave(&random_lock, flags);
+    kernel_spin_lock_irqsave(&random_lock, &flags);
     random_chacha_block(random_key, 0, block);
     __builtin_memcpy(random_key, block, sizeof(random_key));
     __builtin_memcpy(stream_key, block + sizeof(random_key), sizeof(stream_key));
-    raw_spin_unlock_irqrestore(&random_lock, flags);
+    kernel_spin_unlock_irqrestore(&random_lock, flags);
 
     while (length) {
         random_chacha_block(stream_key, counter++, block);

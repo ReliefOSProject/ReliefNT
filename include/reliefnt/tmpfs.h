@@ -202,11 +202,11 @@ int tmpfs_rename_child(struct tmpfs_super *fs,uint32_t old_parent_ino,const char
 int tmpfs_readlink(struct tmpfs_super *fs, uint32_t ino, void *buffer, uint32_t length, uint32_t *done);
 int tmpfs_hold(struct tmpfs_super *fs, uint32_t ino);
 void tmpfs_drop(struct tmpfs_super *fs, uint32_t ino);
-int tmpfs_stat(struct tmpfs_super *fs, uint32_t ino, struct kstat *out);
+int tmpfs_stat(struct tmpfs_super *fs, uint32_t ino, struct linux_stat_abi *out);
 int tmpfs_permissions(struct tmpfs_super *fs, uint32_t ino, struct reliefos_permissions *value, bool write);
 struct linux_timespec;
 int tmpfs_utimens(struct tmpfs_super *fs,uint32_t ino,const struct linux_timespec *atime,
                   const struct linux_timespec *mtime,bool update_ctime);
-void tmpfs_statfs(struct tmpfs_super *fs, struct kstatfs *out);
+void tmpfs_statfs(struct tmpfs_super *fs, struct linux_statfs_abi *out);
 void tmpfs_set_flags(struct tmpfs_super *fs, uint64_t flags);
 #endif

@@ -76,9 +76,9 @@ int storage_acquire_task_io(void)
 void storage_drain_task_io(uint32_t pid)
 {
     if(!pid)return;
-    mutex_lock(&storage_transport_lock);
+    kernel_spin_lock(&storage_transport_lock);
     block_device_cancel_all(pid);
-    mutex_unlock(&storage_transport_lock);
+    kernel_spin_unlock(&storage_transport_lock);
     storage_release_task_io(pid);
 }
 

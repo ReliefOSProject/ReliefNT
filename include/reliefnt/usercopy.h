@@ -6,7 +6,7 @@
 #define RELIEFNT_USERCOPY_H
 
 #include <reliefnt/types.h>
-struct task_struct;
+struct task;
 struct paging_writable_alias;
 /**
  * @brief Copy through the target's page tables rather than the current CR3.
@@ -16,9 +16,9 @@ struct paging_writable_alias;
  * @param size Number of bytes; earlier pages remain written if a later page fails.
  * @return Zero, or -EFAULT for range, demand paging or COW failure.
  */
-int user_copy_to_task(struct task_struct *task, uint64_t address, const void *source, uint64_t size);
+int user_copy_to_task(struct task *task, uint64_t address, const void *source, uint64_t size);
 /** @brief Write tracee memory while preserving its original VMA permissions. */
-int user_ptrace_write_task(struct task_struct *task, uint64_t address,
+int user_ptrace_write_task(struct task *task, uint64_t address,
                            const void *source, uint64_t size);
 
 /**
@@ -29,7 +29,7 @@ int user_ptrace_write_task(struct task_struct *task, uint64_t address,
  * @param size Number of bytes; earlier bytes remain copied if a later page fails.
  * @return Zero, or -EFAULT for range or demand-page failure.
  */
-int user_copy_from_task(struct task_struct *task, void *destination, uint64_t address,
+int user_copy_from_task(struct task *task, void *destination, uint64_t address,
                         uint64_t size);
 
 /**
@@ -43,7 +43,7 @@ int user_copy_from_task(struct task_struct *task, void *destination, uint64_t ad
  * frame on write. Replacing a mapping does not retarget the pin. External
  * readers must be detached before dropping the pin under the same writer.
  */
-int user_pin_read_page(struct task_struct *task, uint64_t address,
+int user_pin_read_page(struct task *task, uint64_t address,
                        struct paging_writable_alias *pin);
 /** @brief Retain a readable frame while preserving ordinary private COW.
  * @param task Live user task under the kernel execution writer.
@@ -54,7 +54,7 @@ int user_pin_read_page(struct task_struct *task, uint64_t address,
  * the mapping COW, and subsequent COW writes leave the pinned frame intact.
  * Unmap and mapping replacement do not retarget the pin.
  */
-int user_pin_read_page_cow(struct task_struct *task, uint64_t address,
+int user_pin_read_page_cow(struct task *task, uint64_t address,
                            struct paging_writable_alias *pin);
 /** @brief Release a retained readable frame under the execution writer.
  * @param pin Owner-embedded read pin, nullable physical frame for an empty pin.

@@ -11,8 +11,8 @@ static __attribute__((unused)) uint64_t ext2_inode_size(const struct ext2_inode 
 }
 static __attribute__((unused)) uint32_t ext2_node_type(const struct ext2_inode *inode)
 {
-    if ((inode->mode & EXT2_S_IFMT) == S_IFIFO) return RELIEFOS_FS_TYPE_FIFO;
-    if ((inode->mode & EXT2_S_IFMT) == S_IFSOCK) return RELIEFOS_FS_TYPE_SOCKET;
+    if ((inode->mode & EXT2_S_IFMT) == LINUX_S_IFIFO) return RELIEFOS_FS_TYPE_FIFO;
+    if ((inode->mode & EXT2_S_IFMT) == LINUX_S_IFSOCK) return RELIEFOS_FS_TYPE_SOCKET;
     if ((inode->mode & EXT2_S_IFMT) == EXT2_S_IFLNK) return RELIEFOS_FS_TYPE_SYMLINK;
     return (inode->mode & EXT2_S_IFMT) == EXT2_S_IFDIR ? RELIEFOS_FS_TYPE_DIR : RELIEFOS_FS_TYPE_FILE;
 }

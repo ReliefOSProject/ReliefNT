@@ -211,7 +211,7 @@ static int exec_import_reserve(struct task_lookup_path *slot,struct exec_import_
  * @return Zero, errno or private contention; the scope owns progress until
  * common cancellation and no old user address is dereferenced on replay.
  */
-static int exec_import_scoped(struct task_struct *task,uint64_t argv_ptr,uint64_t envp_ptr,
+static int exec_import_scoped(struct task *task,uint64_t argv_ptr,uint64_t envp_ptr,
                               struct exec_params_kernel *params)
 {
     struct task_lookup_path *slot=NULL;int rc=task_lookup_scope_next(task,&slot);
@@ -281,7 +281,7 @@ int copy_exec_params_from_user(uint64_t argv_ptr, uint64_t envp_ptr, struct exec
 {
     if (!params) return -RELIEFOS_EINVAL;
     *params = (struct exec_params_kernel){0};
-    struct task_struct *task = sched_current_task();
+    struct task *task = sched_current_task();
 #ifdef CONFIG_SWAP
     if(task && task->lookup_scope.armed)
         return exec_import_scoped(task,argv_ptr,envp_ptr,params);
@@ -403,7 +403,7 @@ static int exec_script_arguments(struct exec_params_kernel *params, const char *
  * Reads and authorizes held objects; diagnostic names never reopen images.
  * Temporary names/paths retire on every outcome, without locks across I/O.
  */
-int exec_resolve_scripts(struct task_struct *task,struct path *image,const char *execfn,
+int exec_resolve_scripts(struct task *task,struct vfs_path *image,const char *execfn,
                             bool inaccessible,struct exec_params_kernel *params)
 {
     char *script=kernel_malloc(VFS_PATH_MAX+32);if(!script)return -RELIEFOS_ENOMEM;

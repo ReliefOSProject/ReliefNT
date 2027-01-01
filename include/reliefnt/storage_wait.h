@@ -3,10 +3,10 @@
 #define RELIEFNT_STORAGE_WAIT_H
 #include <stdint.h>
 
-struct task_struct;
+struct task;
 
 /** @brief Unlink a task's storage wait without changing its accepted I/O. */
-void storage_wait_cancel(struct task_struct *task);
+void storage_wait_cancel(struct task *task);
 /** @brief Begin an execution-owned operation's storage completion observation.
  * @return Completion generation sampled before any provider condition check.
  * Removes this task's expired registration; resets only the caller's wait hint.

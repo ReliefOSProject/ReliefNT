@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include <reliefnt/heap.h>
 #include <reliefnt/net_interface.h>
-#include <net/net_namespace.h>
+#include <reliefnt/net_namespace.h>
 #include <reliefnt/net_nexthop.h>
 #include <linux/errno.h>
 #include <linux/ipv6_route.h>
@@ -11,7 +11,7 @@
 static struct net_ipv4_route_node *ipv4_routes;
 
 /** @copydoc net_ipv4_routes_remove_interface */
-void net_ipv4_routes_remove_interface(struct net *ns, uint32_t index)
+void net_ipv4_routes_remove_interface(struct net_namespace *ns, uint32_t index)
 {
     struct net_ipv4_route_node **slot = ns ? &ns->ipv4_routes : &ipv4_routes;
     while (*slot) {
@@ -31,7 +31,7 @@ static void ipv4_snapshot_add(struct net_ipv4_route *out, uint32_t capacity,
 }
 
 /** @copydoc net_ipv4_routes */
-uint32_t net_ipv4_routes(struct net *ns, struct net_ipv4_route *out, uint32_t capacity)
+uint32_t net_ipv4_routes(struct net_namespace *ns, struct net_ipv4_route *out, uint32_t capacity)
 {
     uint32_t count = 0;
     for (uint32_t index = net_interface_next(ns, 0); index;
@@ -64,7 +64,7 @@ uint32_t net_ipv4_routes(struct net *ns, struct net_ipv4_route *out, uint32_t ca
  * @param best In/out selected route.
  * @param found In/out flag indicating whether a route has been selected.
  */
-static void ipv4_consider(struct net *ns, const struct net_ipv4_route *candidate, uint32_t destination,
+static void ipv4_consider(struct net_namespace *ns, const struct net_ipv4_route *candidate, uint32_t destination,
                           uint32_t scope, struct net_ipv4_route *best, bool *found)
 {
     if ((scope && candidate->ifindex != scope) ||
@@ -80,7 +80,7 @@ static void ipv4_consider(struct net *ns, const struct net_ipv4_route *candidate
 }
 
 /** @copydoc net_ipv4_route_lookup */
-int net_ipv4_route_lookup(struct net *ns, uint32_t destination, uint32_t source, uint32_t scope,
+int net_ipv4_route_lookup(struct net_namespace *ns, uint32_t destination, uint32_t source, uint32_t scope,
                           struct net_ipv4_path *out)
 {
     if (!out) return -LINUX_EINVAL;
@@ -145,7 +145,7 @@ int net_ipv4_route_lookup(struct net *ns, uint32_t destination, uint32_t source,
 }
 
 /** @copydoc net_ipv4_route_update */
-int net_ipv4_route_update(struct net *ns, const struct net_ipv4_route *input, bool remove, bool replace)
+int net_ipv4_route_update(struct net_namespace *ns, const struct net_ipv4_route *input, bool remove, bool replace)
 {
     if (!input || ((~input->mask) & ((~input->mask) + 1u)) ||
         (input->flags & ~(RTF_UP | RTF_GATEWAY | RTF_HOST))) return -LINUX_EINVAL;
@@ -208,7 +208,7 @@ int net_ipv4_route_update(struct net *ns, const struct net_ipv4_route *input, bo
 }
 
 /** @copydoc net_ipv4_nexthop_changed */
-void net_ipv4_nexthop_changed(struct net *ns, uint32_t id,
+void net_ipv4_nexthop_changed(struct net_namespace *ns, uint32_t id,
                               const struct net_nexthop *nexthop)
 {
     struct net_ipv4_route_node **slot = ns ? &ns->ipv4_routes : &ipv4_routes;

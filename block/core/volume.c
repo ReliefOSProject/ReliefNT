@@ -1,8 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include "storage_core_api.h"
 #include <linux/errno.h>
-#include <linux/file.h>
-#include <linux/blkdev.h>
 
 /** @brief Name immutable inventory transport metadata without entering a driver.
  * @param transport Stored transport enum, not a provider identity.
@@ -15,6 +13,7 @@ const char *storage_transport_name(uint8_t transport)
     if(transport==STORAGE_TRANSPORT_NVME)return "nvme";
     if(transport==STORAGE_TRANSPORT_MEMORY)return "ram";
     if(transport==STORAGE_TRANSPORT_USB)return "usb";
+    if(transport==STORAGE_TRANSPORT_VIRTIO)return "virtio-blk";
     return transport==STORAGE_TRANSPORT_AHCI ? "ahci" : "block";
 }
 
@@ -22,7 +21,7 @@ const char *storage_transport_name(uint8_t transport)
  * @param volume Exclusive instance with an empty device token, required.
  * @param disk Borrowed scalar inventory record; never retains native pointers.
  * @return Zero or -EINVAL/-EBUSY/-ENODEV/owner errno. On failure no token is
- * retained. The disk driver may perform media checks during open.
+ * retained. Execution ownership required; no hardware or module callback runs.
  * Each root/ESP/data instance owns an independent reference through final cache
  * retirement, rather than copying another volume's noncopyable ownership token.
  */
@@ -30,20 +29,10 @@ int storage_volume_from_install_disk(struct storage_volume *volume,const struct 
 {
     if(!volume || !disk || !disk->present)return -EINVAL;
     if(volume->device_ref.device)return -EBUSY;
-    struct file *file = bdev_file_open_by_dev(new_decode_dev(disk->device), BLK_OPEN_READ, NULL, NULL);
-    if (IS_ERR(file))
-        return PTR_ERR(file);
-    struct block_device_ref ref = { .device = file_bdev(file) };
+    int rc=block_device_get(disk->device,&volume->device_ref);if(rc)return rc;
     struct block_device_info info;
-    int rc = block_device_info(&ref, &info);
-    if (!rc && disk->diskseq && block_device_sequence(&ref) != disk->diskseq)
-        rc = -ENODEV;
-    if (rc) {
-        fput(file);
-        return rc;
-    }
-    volume->s_bdev_file = file;
-    volume->device_ref = ref;
+    rc=block_device_info(&volume->device_ref,&info);
+    if(rc){block_device_put(&volume->device_ref);return rc;}
     volume->transport=info.transport;
     volume->kind=info.transport==STORAGE_TRANSPORT_IDE_PIO ? STORAGE_VOLUME_IDE :
         info.transport==STORAGE_TRANSPORT_NVME ? STORAGE_VOLUME_NVME :
@@ -58,21 +47,10 @@ int storage_volume_from_install_disk(struct storage_volume *volume,const struct 
 /** @brief Drop a quiescent volume's exact block identity after native teardown.
  * @param volume Exclusive retired instance, NULL accepted; token is consumed.
  * Execution ownership required; caller already drained filesystem/cache users.
- * A final fput may invoke the disk driver release operation.
+ * No provider code, hardware I/O or module destructor runs from this release.
  */
 void storage_volume_put_device(struct storage_volume *volume)
-{
-    if (!volume)
-        return;
-    if (volume->s_bdev_file) {
-        struct file *file = volume->s_bdev_file;
-        volume->s_bdev_file = NULL;
-        volume->device_ref.device = NULL;
-        fput(file);
-    } else {
-        block_device_put(&volume->device_ref);
-    }
-}
+{ if(volume)block_device_put(&volume->device_ref); }
 
 /** @brief Validate an inventory device using registered immutable geometry.
  * @param disk Borrowed discovered scalar record, required.

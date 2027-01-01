@@ -1,21 +1,20 @@
-#include <asm/processor.h>
 #include "storage_ide.h"
 #include "../../../block/core/storage_core_api.h"
-#include <linux/io.h>
+#include <reliefnt/port.h>
 
 static void ide_io_delay(uint16_t control)
 {
     if (control) {
-        (void)inb(control);
-        (void)inb(control);
-        (void)inb(control);
-        (void)inb(control);
+        (void)x86_64_inb(control);
+        (void)x86_64_inb(control);
+        (void)x86_64_inb(control);
+        (void)x86_64_inb(control);
     }
 }
 
 static uint8_t ide_status(const struct ide_device_info *device)
 {
-    return device ? inb((uint16_t)(device->command_base + 7u)) : 0xffu;
+    return device ? x86_64_inb((uint16_t)(device->command_base + 7u)) : 0xffu;
 }
 
 static int ide_select(const struct ide_device_info *device)
@@ -23,7 +22,7 @@ static int ide_select(const struct ide_device_info *device)
     if (!device || !device->command_base || device->drive > 1u) {
         return -22;
     }
-    outb((uint8_t)(0xa0u | (device->drive << 4)),
+    x86_64_outb((uint8_t)(0xa0u | (device->drive << 4)),
                 (uint16_t)(device->command_base + 6u));
     ide_io_delay(device->control_base);
     return 0;
@@ -55,7 +54,7 @@ static int ide_wait_ready(const struct ide_device_info *device, uint8_t want_drq
                 return 0;
             }
         }
-        cpu_relax();
+        __asm__ volatile("pause");
     }
     return -110;
 }
@@ -66,7 +65,7 @@ int ide_flush_cache(const struct ide_device_info *device)
     int ret = ide_select(device);
     if (!ret) ret = ide_wait_ready(device, 0);
     if (ret < 0) return ret;
-    outb(0xe7, (uint16_t)(device->command_base + 7u));
+    x86_64_outb(0xe7, (uint16_t)(device->command_base + 7u));
     ide_io_delay(device->control_base);
     return ide_wait_ready(device, 0);
 }
@@ -82,17 +81,17 @@ static int ide_soft_reset(const struct ide_device_info *device)
     if (!device || !device->control_base) {
         return -22;
     }
-    outb(IDE_CMD_SRST|IDE_CONTROL_NIEN, device->control_base);
+    x86_64_outb(IDE_CMD_SRST|IDE_CONTROL_NIEN, device->control_base);
     for (uint32_t i = 0; i < 10000u; ++i) {
-        cpu_relax();
+        __asm__ volatile("pause");
     }
-    outb(IDE_CONTROL_NIEN, device->control_base);
+    x86_64_outb(IDE_CONTROL_NIEN, device->control_base);
     for (uint32_t i = 0; i < IDE_WAIT_SPINS / 16u; ++i) {
         status = ide_status(device);
         if (!(status & IDE_STATUS_BSY)) {
             return 0;
         }
-        cpu_relax();
+        __asm__ volatile("pause");
     }
     return -110;
 }
@@ -144,7 +143,7 @@ int ide_identify_device(struct ide_device_info *device)
     if (!device || !device->command_base) {
         return -22;
     }
-    if(device->control_base)outb(IDE_CONTROL_NIEN,device->control_base);
+    if(device->control_base)x86_64_outb(IDE_CONTROL_NIEN,device->control_base);
     if (ide_select(device) < 0) {
         return -22;
     }
@@ -155,11 +154,11 @@ int ide_identify_device(struct ide_device_info *device)
     if (ide_wait_ready(device, 0) < 0) {
         return -19;
     }
-    outb(0, (uint16_t)(device->command_base + 2u));
-    outb(0, (uint16_t)(device->command_base + 3u));
-    outb(0, (uint16_t)(device->command_base + 4u));
-    outb(0, (uint16_t)(device->command_base + 5u));
-    outb(ATA_CMD_IDENTIFY_DEVICE, (uint16_t)(device->command_base + 7u));
+    x86_64_outb(0, (uint16_t)(device->command_base + 2u));
+    x86_64_outb(0, (uint16_t)(device->command_base + 3u));
+    x86_64_outb(0, (uint16_t)(device->command_base + 4u));
+    x86_64_outb(0, (uint16_t)(device->command_base + 5u));
+    x86_64_outb(ATA_CMD_IDENTIFY_DEVICE, (uint16_t)(device->command_base + 7u));
     status = ide_status(device);
     if (status == 0x00u || status == 0xffu) {
         return -19;
@@ -171,7 +170,7 @@ int ide_identify_device(struct ide_device_info *device)
         }
         if (!(status & IDE_STATUS_BSY) && (status & IDE_STATUS_DRQ)) {
             for (uint32_t i = 0; i < 256u; ++i) {
-                identify[i] = inw(device->command_base);
+                identify[i] = x86_64_inw(device->command_base);
             }
             device->present = 1;
             device->atapi = 0;
@@ -193,24 +192,24 @@ int ide_identify_device(struct ide_device_info *device)
             ide_copy_model(device->model, identify);
             return 0;
         }
-        cpu_relax();
+        __asm__ volatile("pause");
     }
 
     /* A packet device reports the ATAPI signature after the IDENTIFY probe. */
-    lba_mid = inb((uint16_t)(device->command_base + 4u));
-    lba_high = inb((uint16_t)(device->command_base + 5u));
+    lba_mid = x86_64_inb((uint16_t)(device->command_base + 4u));
+    lba_high = x86_64_inb((uint16_t)(device->command_base + 5u));
     if (lba_mid != IDE_ATAPI_SIG_MID || lba_high != IDE_ATAPI_SIG_HIGH) {
         return -5;
     }
     if (ide_select(device) < 0) {
         return -22;
     }
-    outb(IDE_CMD_IDENTIFY_PACKET, (uint16_t)(device->command_base + 7u));
+    x86_64_outb(IDE_CMD_IDENTIFY_PACKET, (uint16_t)(device->command_base + 7u));
     if (ide_wait_ready(device, 1) < 0) {
         return -5;
     }
     for (uint32_t i = 0; i < 256u; ++i) {
-        identify[i] = inw(device->command_base);
+        identify[i] = x86_64_inw(device->command_base);
     }
     device->present = 1;
     device->atapi = 1;
@@ -246,29 +245,29 @@ int ide_pio_transfer(const struct ide_device_info *device, uint64_t lba,
         if (ide_select(device) < 0 || ide_wait_ready(device, 0) < 0) {
             return -5;
         }
-        outb(0, (uint16_t)(device->command_base + 2u));
-        outb((uint8_t)(lba >> 24), (uint16_t)(device->command_base + 3u));
-        outb((uint8_t)(lba >> 32), (uint16_t)(device->command_base + 4u));
-        outb((uint8_t)(lba >> 40), (uint16_t)(device->command_base + 5u));
-        outb((uint8_t)sectors, (uint16_t)(device->command_base + 2u));
-        outb((uint8_t)lba, (uint16_t)(device->command_base + 3u));
-        outb((uint8_t)(lba >> 8), (uint16_t)(device->command_base + 4u));
-        outb((uint8_t)(lba >> 16), (uint16_t)(device->command_base + 5u));
-        outb((uint8_t)(0xe0u | (device->drive << 4)),
+        x86_64_outb(0, (uint16_t)(device->command_base + 2u));
+        x86_64_outb((uint8_t)(lba >> 24), (uint16_t)(device->command_base + 3u));
+        x86_64_outb((uint8_t)(lba >> 32), (uint16_t)(device->command_base + 4u));
+        x86_64_outb((uint8_t)(lba >> 40), (uint16_t)(device->command_base + 5u));
+        x86_64_outb((uint8_t)sectors, (uint16_t)(device->command_base + 2u));
+        x86_64_outb((uint8_t)lba, (uint16_t)(device->command_base + 3u));
+        x86_64_outb((uint8_t)(lba >> 8), (uint16_t)(device->command_base + 4u));
+        x86_64_outb((uint8_t)(lba >> 16), (uint16_t)(device->command_base + 5u));
+        x86_64_outb((uint8_t)(0xe0u | (device->drive << 4)),
                     (uint16_t)(device->command_base + 6u));
-        outb(write ? IDE_CMD_WRITE_PIO_EXT : IDE_CMD_READ_PIO_EXT,
+        x86_64_outb(write ? IDE_CMD_WRITE_PIO_EXT : IDE_CMD_READ_PIO_EXT,
                     (uint16_t)(device->command_base + 7u));
     } else {
         if (lba > 0x0fffffffu || ide_select(device) < 0 || ide_wait_ready(device, 0) < 0) {
             return -22;
         }
-        outb((uint8_t)sectors, (uint16_t)(device->command_base + 2u));
-        outb((uint8_t)lba, (uint16_t)(device->command_base + 3u));
-        outb((uint8_t)(lba >> 8), (uint16_t)(device->command_base + 4u));
-        outb((uint8_t)(lba >> 16), (uint16_t)(device->command_base + 5u));
-        outb((uint8_t)(0xe0u | (device->drive << 4) | ((lba >> 24) & 0x0fu)),
+        x86_64_outb((uint8_t)sectors, (uint16_t)(device->command_base + 2u));
+        x86_64_outb((uint8_t)lba, (uint16_t)(device->command_base + 3u));
+        x86_64_outb((uint8_t)(lba >> 8), (uint16_t)(device->command_base + 4u));
+        x86_64_outb((uint8_t)(lba >> 16), (uint16_t)(device->command_base + 5u));
+        x86_64_outb((uint8_t)(0xe0u | (device->drive << 4) | ((lba >> 24) & 0x0fu)),
                     (uint16_t)(device->command_base + 6u));
-        outb(write ? IDE_CMD_WRITE_PIO : IDE_CMD_READ_PIO,
+        x86_64_outb(write ? IDE_CMD_WRITE_PIO : IDE_CMD_READ_PIO,
                     (uint16_t)(device->command_base + 7u));
     }
     for (uint32_t sector = 0; sector < sectors; ++sector) {
@@ -281,8 +280,8 @@ int ide_pio_transfer(const struct ide_device_info *device, uint64_t lba,
         /* Keep each DRQ phase at exactly one logical sector. REP batches the
          * CPU port words without exposing virtual addresses as DMA addresses
          * or incurring a separate hypervisor exit for every individual word. */
-        if (write) outsw(device->command_base,data,SECTOR_SIZE/2u);
-        else insw(device->command_base,data,SECTOR_SIZE/2u);
+        if (write) x86_64_outsw(device->command_base,data,SECTOR_SIZE/2u);
+        else x86_64_insw(device->command_base,data,SECTOR_SIZE/2u);
         ide_io_delay(device->control_base);
     }
     {
@@ -308,15 +307,15 @@ static int ide_atapi_packet(const struct ide_device_info *device,const uint8_t p
     if (ide_select(device) < 0 || ide_wait_ready(device, 0) < 0) {
         return -5;
     }
-    outb(0, (uint16_t)(device->command_base + 1u));
-    outb((uint8_t)(ISO9660_BLOCK_SIZE & 0xffu), (uint16_t)(device->command_base + 4u));
-    outb((uint8_t)(ISO9660_BLOCK_SIZE >> 8), (uint16_t)(device->command_base + 5u));
-    outb(IDE_CMD_PACKET, (uint16_t)(device->command_base + 7u));
+    x86_64_outb(0, (uint16_t)(device->command_base + 1u));
+    x86_64_outb((uint8_t)(ISO9660_BLOCK_SIZE & 0xffu), (uint16_t)(device->command_base + 4u));
+    x86_64_outb((uint8_t)(ISO9660_BLOCK_SIZE >> 8), (uint16_t)(device->command_base + 5u));
+    x86_64_outb(IDE_CMD_PACKET, (uint16_t)(device->command_base + 7u));
     if (ide_wait_ready(device, 1) < 0) {
         return -5;
     }
     for (uint32_t i = 0; i < 6u; ++i) {
-        outw((uint16_t)packet[i * 2u] | ((uint16_t)packet[i * 2u + 1u] << 8),
+        x86_64_outw((uint16_t)packet[i * 2u] | ((uint16_t)packet[i * 2u + 1u] << 8),
                     device->command_base);
     }
     for (uint32_t spin = 0; bytes_left && spin < IDE_WAIT_SPINS; ++spin) {
@@ -325,7 +324,7 @@ static int ide_atapi_packet(const struct ide_device_info *device,const uint8_t p
             return -5;
         }
         if (status & IDE_STATUS_BSY) {
-            cpu_relax();
+            __asm__ volatile("pause");
             continue;
         }
         if (!(status & IDE_STATUS_DRQ)) {
@@ -334,13 +333,13 @@ static int ide_atapi_packet(const struct ide_device_info *device,const uint8_t p
             }
             return -5;
         }
-        uint32_t phase = (uint32_t)inb((uint16_t)(device->command_base + 4u)) |
-                         ((uint32_t)inb((uint16_t)(device->command_base + 5u)) << 8);
+        uint32_t phase = (uint32_t)x86_64_inb((uint16_t)(device->command_base + 4u)) |
+                         ((uint32_t)x86_64_inb((uint16_t)(device->command_base + 5u)) << 8);
         if (!phase || (phase & 1u) || phase > bytes_left) {
             return -5;
         }
         for (uint32_t i = 0; i < phase / 2u; ++i) {
-            uint16_t word = inw(device->command_base);
+            uint16_t word = x86_64_inw(device->command_base);
             dst[i * 2u] = (uint8_t)word;
             dst[i * 2u + 1u] = (uint8_t)(word >> 8);
         }

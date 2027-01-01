@@ -1,46 +1,57 @@
-/* SPDX-License-Identifier: GPL-2.0 WITH Linux-syscall-note */
-#ifndef _UAPI_LINUX_TTY_H
-#define _UAPI_LINUX_TTY_H
+#ifndef RELIEFOS_UAPI_LINUX_TTY_H
+#define RELIEFOS_UAPI_LINUX_TTY_H
 
-/*
- * 'tty.h' defines some structures used by tty_io.c and some defines.
- */
+#include <stdint.h>
 
-/* line disciplines */
-#define N_TTY		0
-#define N_SLIP		1
-#define N_MOUSE		2
-#define N_PPP		3
-#define N_STRIP		4
-#define N_AX25		5
-#define N_X25		6	/* X.25 async */
-#define N_6PACK		7
-#define N_MASC		8	/* Reserved for Mobitex module <kaz@cafe.net> */
-#define N_R3964		9	/* Reserved for Simatic R3964 module */
-#define N_PROFIBUS_FDL	10	/* Reserved for Profibus */
-#define N_IRDA		11	/* Linux IrDa - http://irda.sourceforge.net/ */
-#define N_SMSBLOCK	12	/* SMS block mode - for talking to GSM data */
-				/* cards about SMS messages */
-#define N_HDLC		13	/* synchronous HDLC */
-#define N_SYNC_PPP	14	/* synchronous PPP */
-#define N_HCI		15	/* Bluetooth HCI UART */
-#define N_GIGASET_M101	16	/* Siemens Gigaset M101 serial DECT adapter */
-#define N_SLCAN		17	/* Serial / USB serial CAN Adaptors */
-#define N_PPS		18	/* Pulse per Second */
-#define N_V253		19	/* Codec control over voice modem */
-#define N_CAIF		20      /* CAIF protocol for talking to modems */
-#define N_GSM0710	21	/* GSM 0710 Mux */
-#define N_TI_WL		22	/* for TI's WL BT, FM, GPS combo chips */
-#define N_TRACESINK	23	/* Trace data routing for MIPI P1149.7 */
-#define N_TRACEROUTER	24	/* Trace data routing for MIPI P1149.7 */
-#define N_NCI		25	/* NFC NCI UART */
-#define N_SPEAKUP	26	/* Speakup communication with synths */
-#define N_NULL		27	/* Null ldisc used for error handling */
-#define N_MCTP		28	/* MCTP-over-serial */
-#define N_DEVELOPMENT	29	/* Manual out-of-tree testing */
-#define N_CAN327	30	/* ELM327 based OBD-II interfaces */
+struct linux_winsize {
+    uint16_t ws_row;
+    uint16_t ws_col;
+    uint16_t ws_xpixel;
+    uint16_t ws_ypixel;
+};
 
-/* Always the newest line discipline + 1 */
-#define NR_LDISCS	31
+#define TIOCGWINSZ 0x5413UL
+#define TIOCSWINSZ 0x5414UL
+#define TIOCSCTTY  0x540eUL
+#define TIOCGPGRP  0x540fUL
+#define TIOCSPGRP  0x5410UL
+#define TIOCNOTTY  0x5422UL
+#define TIOCGSID   0x5429UL
 
-#endif /* _UAPI_LINUX_TTY_H */
+/* Linux native x86-64 ioctl encodings; TCGETS transfers 36 bytes. */
+#define TCGETS     0x5401UL
+#define TCSETS     0x5402UL
+#define TCSETSW    0x5403UL
+#define TCSETSF    0x5404UL
+#define TCFLSH     0x540BUL
+#define LINUX_TCGETS2  0x802c542aUL
+#define LINUX_TCSETS2  0x402c542bUL
+#define LINUX_TCSETSW2 0x402c542cUL
+#define LINUX_TCSETSF2 0x402c542dUL
+#define TIOCOUTQ   0x5411UL
+#define FIONREAD   0x541BUL
+#define FIONBIO    0x5421UL
+#define FIONCLEX   0x5450UL
+#define FIOCLEX    0x5451UL
+
+/* Unix98 PTY helpers. */
+#define TIOCPKT    0x5420UL
+#define TIOCGPTN   0x80045430UL
+#define TIOCSPTLCK 0x40045431UL
+#define TIOCGPKT   0x80045438UL
+#define TIOCGPTLCK 0x80045439UL
+
+#define TIOCPKT_DATA       0x00u
+#define TIOCPKT_FLUSHREAD  0x01u
+#define TIOCPKT_FLUSHWRITE 0x02u
+#define TIOCPKT_STOP       0x04u
+#define TIOCPKT_START      0x08u
+#define TIOCPKT_NOSTOP     0x10u
+#define TIOCPKT_DOSTOP     0x20u
+#define TIOCPKT_IOCTL      0x40u
+
+#define LINUX_TCIFLUSH  0u
+#define LINUX_TCOFLUSH  1u
+#define LINUX_TCIOFLUSH 2u
+
+#endif

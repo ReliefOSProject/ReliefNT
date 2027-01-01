@@ -1,5 +1,4 @@
 /* SPDX-License-Identifier: Apache-2.0 */
-#include <reliefnt/lock.h>
 #include "../internal.h"
 #include "../../../mm/swap/internal.h"
 #include <reliefnt/devfs.h>
@@ -23,7 +22,7 @@
  * area. All links and claims are serialized by execution ownership. */
 struct swap_backing {
     struct swap_backing *next;
-    struct path path;
+    struct vfs_path path;
     struct vfs_open_file *open;
     struct storage_inode_ref *inode;
     struct storage_node node;
@@ -57,16 +56,16 @@ int swap_report_capture(struct swap_report **out)
     struct swap_report *report = kernel_malloc(sizeof(*report) + count * sizeof(report->rows[0]));
     if (!report) return -ENOMEM;
     report->count = count; size_t i = 0; int rc = 0;
-    struct task_struct *task = sched_current_task();
+    struct task *task = sched_current_task();
     for (struct swap_backing *b = swap_backings; b; b = b->next, ++i) {
         struct swap_report_row *row = &report->rows[i];
         row->raw = b->raw; row->path[0] = 0;
         rc = swap_area_report(b->area, &row->total, &row->used, &row->priority);
         if (rc) break;
-        struct mnt_namespace *ns = vfs_path_namespace(&b->path);
+        struct vfs_namespace *ns = vfs_path_namespace(&b->path);
         if (!ns) { rc = -ENOENT; break; }
-        struct path root = {0};
-        const struct path *caller_root = task ? &sched_task_paths(task)->root : NULL;
+        struct vfs_path root = {0};
+        const struct vfs_path *caller_root = task ? &sched_task_paths(task)->root : NULL;
         if (caller_root && vfs_path_namespace(caller_root) == ns) vfs_path_get(caller_root, &root);
         else rc = vfs_namespace_root(ns, &root);
         if (!rc) rc = vfs_path_format_link(ns, &root, &b->path, row->path, sizeof(row->path));
@@ -91,7 +90,7 @@ void swap_report_free(struct swap_report *report) { kernel_free(report); }
  */
 static int swap_copy_path(char *checked,uint64_t user_path)
 {
-    struct task_struct *task=sched_current_task();
+    struct task *task=sched_current_task();
     if(task && task->lookup_scope.armed) {
         struct task_user_text text={0};
         int rc=task_lookup_user_text(task,user_path,VFS_PATH_MAX,false,&text);
@@ -147,7 +146,7 @@ static void swap_backing_destroy(struct swap_backing *backing,struct swap_prepar
  */
 static int swap_open_path(const char *path,struct swap_backing *backing)
 {
-    struct task_struct *task=sched_current_task();
+    struct task *task=sched_current_task();
     struct vfs_lookup_result found={0};
     int rc=resolve_kernel_object_at_flags(task_lookup_namespace(task), task,LINUX_AT_FDCWD,
                                          path,false,false,VFS_LOOKUP_FOLLOW,&found);
@@ -160,9 +159,9 @@ static int swap_open_path(const char *path,struct swap_backing *backing)
     if (rc) return rc;
     backing->node=*node;
     if (node->flags&STORAGE_NODE_FLAG_RDEV) {
-        struct kstat stat;
+        struct linux_stat_abi stat;
         rc=vfs_path_stat(&backing->path,&stat);
-        if (!rc) rc=devfs_lookup_rdev(stat.mode&S_IFMT,new_encode_dev(stat.rdev),&backing->node);
+        if (!rc) rc=devfs_lookup_rdev(stat.st_mode&LINUX_S_IFMT,stat.st_rdev,&backing->node);
         if (rc) return rc;
     }
     backing->raw=(backing->node.flags&STORAGE_NODE_FLAG_DEV_BLOCK)!=0;
@@ -306,10 +305,10 @@ int swap_activate_user(uint64_t user_path,uint32_t flags)
         if (!capacity) {rc=-EINVAL;goto out;}
     } else {
         rc=swap_claim_file(backing);if (rc) goto out;
-        struct kstat stat;
+        struct linux_stat_abi stat;
         rc=vfs_path_stat(&backing->path,&stat);if (rc) goto out;
-        if (stat.size<0) {rc=-EINVAL;goto out;}
-        capacity=(uint64_t)stat.size/SWAP_PAGE_BYTES;
+        if (stat.st_size<0) {rc=-EINVAL;goto out;}
+        capacity=(uint64_t)stat.st_size/SWAP_PAGE_BYTES;
     }
     header=kernel_malloc(SWAP_PAGE_BYTES);if (!header) {rc=-ENOMEM;goto out;}
     if (backing->raw) rc=swap_raw_header(&prep,backing,header);
@@ -382,7 +381,7 @@ static uint64_t swap_ordinary_free(void)
  */
 static int swap_caller_cancelled(const struct swap_preparation *prep)
 {
-    struct task_struct *task=sched_current_task();
+    struct task *task=sched_current_task();
     if (!task || sched_current_pid()!=prep->pid) return -ESRCH;
     return kernel_signal_fatal_pending(task) ? -EINTR : 0;
 }

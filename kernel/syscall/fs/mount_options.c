@@ -10,7 +10,7 @@
  * @param out Receives the global identity on success.
  * @return Zero or EINVAL for syntax, overflow or an unmapped identity.
  */
-static int mount_option_identity(const struct task_struct *task, struct user_namespace *owner,
+static int mount_option_identity(const struct task *task, struct user_namespace *owner,
                                   bool group, bool require_owner, const char *begin,
                                   const char *end, uint32_t *out)
 {
@@ -29,7 +29,7 @@ static int mount_option_identity(const struct task_struct *task, struct user_nam
 }
 
 /** @copydoc syscall_mount_options */
-int syscall_mount_options(const struct task_struct *task, struct user_namespace *owner,
+int syscall_mount_options(const struct task *task, struct user_namespace *owner,
                             const char *filesystem, const char *options, char **out)
 {
     *out = NULL;

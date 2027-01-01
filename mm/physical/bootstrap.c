@@ -2,7 +2,7 @@
 #include "topology_internal.h"
 #include <reliefnt/framebuffer.h>
 #include <reliefnt/paging.h>
-#include <asm/acpi.h>
+#include <reliefnt/power.h>
 #include <linux/errno.h>
 
 struct bootstrap_state {
@@ -146,9 +146,9 @@ static int scan_reserved(const struct boot_info *boot, uint64_t limit,
     if (rc) return rc;
     scan_display(scan, spans[0], limit);
     scan_display(scan, spans[1], limit);
-    for (uint32_t i = 0; i < x86_acpi_reservation_count(); ++i) {
+    for (uint32_t i = 0; i < power_acpi_resource_count(); ++i) {
         uint64_t base, length;
-        if (!x86_acpi_reservation(i, &base, &length) || length > UINT64_MAX - base)
+        if (!power_acpi_resource(i, &base, &length) || length > UINT64_MAX - base)
             return -EINVAL;
         scan_display(scan, (struct physical_span){base, base + length}, limit);
     }
@@ -264,7 +264,7 @@ int mm_bootstrap_prepare_with_reservation(const struct boot_info *boot, uint8_t 
     size_t bytes;
     rc = mm_topology_workspace_size(boot, &bytes);
     if (rc) return rc;
-    size_t resource_count = x86_acpi_reservation_count();
+    size_t resource_count = power_acpi_resource_count();
     /* Reservations can fill existing topology gaps as well as split their
      * boundary ranges; one initial range-capacity bound covers all such gaps. */
     size_t extra_ranges = resource_count ? bytes / sizeof(struct mm_topology_range) + 1u : 0;
@@ -297,9 +297,9 @@ int mm_bootstrap_prepare_with_reservation(const struct boot_info *boot, uint8_t 
         rc = mm_topology_reserve(&result, spans[i].start, spans[i].end, 0);
         if (rc) return rc;
     }
-    for (uint32_t i = 0; i < x86_acpi_reservation_count(); ++i) {
+    for (uint32_t i = 0; i < power_acpi_resource_count(); ++i) {
         uint64_t base, length;
-        if (!x86_acpi_reservation(i, &base, &length) || length > UINT64_MAX - base) return -EINVAL;
+        if (!power_acpi_resource(i, &base, &length) || length > UINT64_MAX - base) return -EINVAL;
         rc = mm_topology_reserve(&result, base, base + length, 0);
         if (rc) return rc;
     }

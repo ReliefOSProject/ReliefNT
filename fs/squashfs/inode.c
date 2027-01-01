@@ -17,8 +17,8 @@ uint32_t sqfs_node_type(unsigned type)
 
 static uint32_t mode_type(unsigned type)
 {
-    static const uint16_t modes[] = {0, S_IFDIR, S_IFREG,
-        S_IFLNK, S_IFBLK, S_IFCHR, S_IFIFO, S_IFSOCK};
+    static const uint16_t modes[] = {0, LINUX_S_IFDIR, LINUX_S_IFREG,
+        LINUX_S_IFLNK, LINUX_S_IFBLK, LINUX_S_IFCHR, LINUX_S_IFIFO, LINUX_S_IFSOCK};
     return modes[sqfs_basic_type(type)];
 }
 
@@ -150,17 +150,17 @@ static int owner(struct storage_volume *volume, const struct sqfs_inode *n, uint
     return sqfs_id(volume, n->gid, gid);
 }
 
-int sqfs_stat(struct storage_volume *volume, const struct storage_node *node, struct kstat *out)
+int sqfs_stat(struct storage_volume *volume, const struct storage_node *node, struct linux_stat_abi *out)
 {
     struct sqfs_inode n;
     int rc = sqfs_inode_read(volume, node->entry_id, &n);
     if (rc) return rc;
-    *out = (struct kstat){.dev = new_decode_dev(storage_volume_device_number(volume)),
-        .ino = n.number, .nlink = n.links, .mode = mode_type(n.disk_type) | n.mode,
-        .size = (int64_t)n.size, .rdev = new_decode_dev(n.rdev), .blksize = volume->squashfs->block_size,
-        .blocks = (int64_t)((n.size - n.sparse + 511u) / 512u),
-        .atime.tv_sec = n.time, .mtime.tv_sec = n.time, .ctime.tv_sec = n.time};
-    return owner(volume, &n, &out->uid.val, &out->gid.val);
+    *out = (struct linux_stat_abi){.st_dev = storage_volume_device_number(volume),
+        .st_ino = n.number, .st_nlink = n.links, .st_mode = mode_type(n.disk_type) | n.mode,
+        .st_size = (int64_t)n.size, .st_rdev = n.rdev, .st_blksize = volume->squashfs->block_size,
+        .st_blocks = (int64_t)((n.size - n.sparse + 511u) / 512u),
+        .atime_sec = n.time, .mtime_sec = n.time, .ctime_sec = n.time};
+    return owner(volume, &n, &out->st_uid, &out->st_gid);
 }
 
 int sqfs_permissions(struct storage_volume *volume, const struct storage_node *node,

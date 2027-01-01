@@ -11,7 +11,7 @@
  * @param tos Full IPv4 DSCP and ECN byte, covered by the header checksum.
  * @return Driver result or negative errno. Caller holds network execution ownership.
  */
-static int udp_send_frame(struct net *ns, uint32_t ifindex, const uint8_t *dst_mac, uint32_t src_ip,
+static int udp_send_frame(struct net_namespace *ns, uint32_t ifindex, const uint8_t *dst_mac, uint32_t src_ip,
                            uint32_t dst_ip, uint16_t src_port, uint16_t dst_port,
                            const uint8_t *payload, uint32_t payload_len,
                            uint8_t ttl, bool dont_fragment, uint8_t tos)
@@ -69,7 +69,7 @@ int net_send_udp_to_mac_on(uint32_t ifindex, const uint8_t *dst_mac, uint32_t sr
  * @param src_ip Value supplied by the caller.
  * @param udp_wait Value supplied by the caller.
  */
-void net_handle_udp_on(struct net *ns, uint32_t ifindex, const uint8_t *ip, uint32_t total_len,
+void net_handle_udp_on(struct net_namespace *ns, uint32_t ifindex, const uint8_t *ip, uint32_t total_len,
                            uint32_t ihl, uint32_t src_ip,
                            struct net_udp_wait *udp_wait)
 {
@@ -124,7 +124,7 @@ void net_handle_udp(const uint8_t *ip, uint32_t total_len, uint32_t ihl,
 }
 
 /** @copydoc net_ipv4_send_udp_options_tos */
-int net_ipv4_send_udp_options_tos(struct net *ns, uint32_t ifindex, uint32_t source,
+int net_ipv4_send_udp_options_tos(struct net_namespace *ns, uint32_t ifindex, uint32_t source,
                                    uint32_t destination, uint16_t source_port, uint16_t destination_port,
                                    const void *data, uint32_t length, uint8_t ttl, bool dont_fragment,
                                    uint8_t tos)
@@ -151,7 +151,7 @@ int net_ipv4_send_udp_options_tos(struct net *ns, uint32_t ifindex, uint32_t sou
 }
 
 /** @copydoc net_ipv4_send_udp_options */
-int net_ipv4_send_udp_options(struct net *ns, uint32_t ifindex, uint32_t source,
+int net_ipv4_send_udp_options(struct net_namespace *ns, uint32_t ifindex, uint32_t source,
                                uint32_t destination, uint16_t source_port, uint16_t destination_port,
                                const void *data, uint32_t length, uint8_t ttl, bool dont_fragment)
 {
@@ -160,7 +160,7 @@ int net_ipv4_send_udp_options(struct net *ns, uint32_t ifindex, uint32_t source,
 }
 
 /** @copydoc net_ipv4_send_udp_on */
-int net_ipv4_send_udp_on(struct net *ns, uint32_t ifindex, uint32_t source,
+int net_ipv4_send_udp_on(struct net_namespace *ns, uint32_t ifindex, uint32_t source,
                           uint32_t destination, uint16_t source_port, uint16_t destination_port,
                           const void *data, uint32_t length)
 {

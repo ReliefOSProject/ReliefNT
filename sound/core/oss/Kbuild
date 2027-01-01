@@ -1,2 +1,0 @@
-# SPDX-License-Identifier: Apache-2.0
-snd-oss-y := mixer_oss.o

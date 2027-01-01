@@ -58,7 +58,7 @@ uint64_t arch_get_user_fs(void)
 }
 
 /** @copydoc arch_capture_user_gs */
-void arch_capture_user_gs(struct task_struct *task)
+void arch_capture_user_gs(struct task *task)
 {
     if (task->gs_restore_pending)
         return;
@@ -67,7 +67,7 @@ void arch_capture_user_gs(struct task_struct *task)
 }
 
 /** @copydoc arch_restore_user_gs */
-void arch_restore_user_gs(struct task_struct *task)
+void arch_restore_user_gs(struct task *task)
 {
     uint16_t selector;
     __asm__ volatile("mov %%gs, %0" : "=r"(selector));

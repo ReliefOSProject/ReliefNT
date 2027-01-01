@@ -2,76 +2,7 @@
 #ifndef RELIEFNT_PROC_INTERNAL_H
 #define RELIEFNT_PROC_INTERNAL_H
 #include <reliefnt/procfs.h>
-#include <linux/proc_fs.h>
-#include <linux/compiler.h>
-#include <linux/seq_file.h>
-#include <linux/rbtree.h>
-#include <linux/refcount.h>
-#include <linux/wait.h>
-#include <linux/stat.h>
-
-struct proc_dir_entry {
-    refcount_t refcnt;
-    atomic_t in_use;
-    unsigned int low_ino, flags, state_size;
-    umode_t mode;
-    kuid_t uid;
-    kgid_t gid;
-    loff_t size;
-    const struct proc_ops *proc_ops;
-    union {
-        const struct seq_operations *seq_ops;
-        int (*single_show)(struct seq_file *, void *);
-    };
-    void *data;
-    struct proc_dir_entry *parent;
-    struct rb_root subdir;
-    struct rb_node subdir_node;
-    struct mutex pde_unload_lock;
-    wait_queue_head_t pde_unload_wait;
-    struct list_head pde_openers;
-    bool removed;
-    unsigned short namelen;
-    char name[];
-};
-
-struct proc_inode {
-    struct pid *pid;
-    struct proc_dir_entry *pde;
-    struct inode vfs_inode;
-};
-
-static inline struct proc_inode *PROC_I(const struct inode *inode)
-{
-    return container_of(inode, struct proc_inode, vfs_inode);
-}
-
-static inline struct proc_dir_entry *PDE(const struct inode *inode)
-{
-    return PROC_I(inode)->pde;
-}
-
-struct proc_dir_entry *proc_lookup_de(const char *name);
-#ifdef CONFIG_PROC_SYSCTL
-bool proc_sys_is_seen(struct proc_dir_entry *de);
-void proc_sys_getattr(struct proc_dir_entry *de, umode_t *mode, kuid_t *uid, kgid_t *gid);
-int proc_sys_access(const char *path, unsigned int mask);
-#else
-static inline bool proc_sys_is_seen(struct proc_dir_entry *de) { (void)de; return true; }
-static inline void proc_sys_getattr(struct proc_dir_entry *de, umode_t *mode, kuid_t *uid, kgid_t *gid)
-{
-    *mode = de->mode;
-    *uid = de->uid;
-    *gid = de->gid;
-}
-#endif
-void pde_put(struct proc_dir_entry *de);
-void proc_entry_rundown(struct proc_dir_entry *de);
-void proc_get_inode(struct proc_inode *ei, struct proc_dir_entry *de);
-int proc_readdir_de(const char *name, u64 *pos, struct reliefos_dir_entry *entry);
-int proc_read_de(struct proc_dir_entry *de, u64 offset, void *buffer, u32 len, u32 *done);
-extern const struct proc_ops proc_seq_ops, proc_single_ops;
-struct pid;
+struct task_identity;
 struct pid_namespace;
 /** @brief Test whether an intrinsic proc key names a memory snapshot file.
  * @param name Borrowed key, nullable. @return True for swaps, meminfo or vmstat.
@@ -106,7 +37,7 @@ int proc_control_permissions_ns(const char *name, const struct storage_node *nod
  * @param access Validated FS_ACCESS mask. @return Zero, -EACCES, or
  * -EOPNOTSUPP for other files. Mount policy precedes this nonblocking query.
  */
-int proc_control_access(const char *name,const struct task_struct *task,uint32_t access);
+int proc_control_access(const char *name,const struct task *task,uint32_t access);
 /** @brief Commit a whole proc control write after normal VFS authorization.
  * @param name Intrinsic live key. @param offset File position. @param buffer
  * Validated bytes. @param length Byte count. @param written Completed bytes.
@@ -128,25 +59,108 @@ int proc_control_truncate_ns(const char *name, uint64_t length,
  */
 bool proc_control_immediate(const char *name);
 bool proc_control_immediate_ns(const char *name, const struct pid_namespace *pid_ns);
-struct task_struct;
+struct task;
 struct text_stream;
 /** @brief Count mapped virtual bytes, including the implicit initial stack.
  * @param t Live task, with its MM protected by execution ownership.
  * @return Virtual size in bytes without double-counting explicit stack slices.
  */
-uint64_t proc_task_virtual_bytes(struct task_struct *t);
+uint64_t proc_task_virtual_bytes(struct task *t);
+/* Production always links network.o. Older standalone proc fixtures may omit it. */
+#ifdef RELIEFNT_PROC_NETWORK_IMPLEMENTATION
+#define PROC_NETWORK_LINKAGE
+#else
+#define PROC_NETWORK_LINKAGE __attribute__((weak))
+#endif
+/** @brief Identify supported network sysctl keys in the current network.
+ * @param name Nullable intrinsic key. @return File=1, directory=2, absent=0.
+ * Execution ownership pins the live interface registry. No references escape.
+ */
+int proc_network_kind(const char *name) PROC_NETWORK_LINKAGE;
+/** @brief Apply current-credential DAC and target-owner CAP_NET_ADMIN access.
+ * @param name Intrinsic key. @param task Borrowed caller. @param access FS_ACCESS mask.
+ * @return Zero, EACCES, or EOPNOTSUPP for unrelated nodes. No allocation.
+ */
+int proc_network_access(const char *name, const struct task *task, uint32_t access) PROC_NETWORK_LINKAGE;
+/** @brief Capture the current network and stable interface index for a control.
+ * @param name Intrinsic key. @param flags Sanitized open flags. @param out Owned capture.
+ * @return Zero or negative errno. Failure leaves no retained references.
+ */
+int proc_network_open(const char *name, uint32_t flags, void **out) PROC_NETWORK_LINKAGE;
+/** @brief Render a retained control using current credentials and live policy.
+ * @param value Borrowed capture. @param stream Validated output slice.
+ * @return Zero or negative errno. Interface removal returns ENODEV.
+ */
+int proc_network_read(void *value, struct text_stream *stream) PROC_NETWORK_LINKAGE;
+/** @brief Render a control in the caller's current network without retaining it.
+ * @param name Intrinsic key. @param stream Output slice. @return Zero or errno.
+ */
+int proc_network_emit(const char *name, struct text_stream *stream) PROC_NETWORK_LINKAGE;
+/** @brief Write a captured control after rechecking current target authority.
+ * @param value Borrowed capture. @param offset Byte position. @param buffer Input bytes.
+ * @param length Byte count. @param written Required actual output, zero on failure.
+ * @return Zero or negative errno. Nonzero offsets consume input without applying it.
+ * Execution ownership serializes protocol effects. VFS enforces mount read-only policy.
+ */
+int proc_network_write(void *value, uint64_t offset, const void *buffer,
+                        uint32_t length, uint32_t *written) PROC_NETWORK_LINKAGE;
+/** @brief Release an owned capture and its network reference under execution ownership.
+ * @param value Owned capture, nullable. No references survive final release.
+ */
+void proc_network_close(void *value) PROC_NETWORK_LINKAGE;
+/** @brief Enumerate current-network controls and interfaces with rewindable cookies.
+ * @param name Intrinsic directory key. @param offset In/out cookie. @param entry Output.
+ * @return Entry=1, EOF=0, or ENOTDIR. No allocation or ownership transfer.
+ */
+int proc_network_readdir(const char *name, uint64_t *offset,
+                          struct reliefos_dir_entry *entry) PROC_NETWORK_LINKAGE;
+#undef PROC_NETWORK_LINKAGE
+/* Standalone legacy proc fixtures omit optional producers. Production Kbuild
+ * always links inotify.o and the fs/notify core; its definitions are strong. */
+#ifdef RELIEFNT_PROC_INOTIFY_IMPLEMENTATION
+#define PROC_INOTIFY_LINKAGE
+#else
+#define PROC_INOTIFY_LINKAGE __attribute__((weak))
+#endif
+/** @brief Identify an inotify sysctl directory or value by intrinsic key.
+ * @param name Nullable borrowed key. @return File=1, directory=2, absent=0.
+ */
+int proc_inotify_kind(const char *name) PROC_INOTIFY_LINKAGE;
+/** @brief Borrow the static canonical key for a supported inotify value.
+ * @param name Nullable intrinsic key. @return Static key or NULL, no ownership.
+ */
+const char *proc_inotify_key(const char *name) PROC_INOTIFY_LINKAGE;
+/** @brief Stream the current inotify limit while execution ownership is held.
+ * @param name Intrinsic value key. @param stream Required output stream.
+ * @return Zero or -ENOENT; no references or state are changed.
+ */
+int proc_inotify_emit(const char *name, struct text_stream *stream) PROC_INOTIFY_LINKAGE;
+/** @brief Enumerate inotify's three sysctl values with a rewindable cookie.
+ * @param offset Required in/out cookie. @param entry Required output.
+ * @return Entry=1 or EOF=0; no references escape.
+ */
+int proc_inotify_readdir(uint64_t *offset, struct reliefos_dir_entry *entry) PROC_INOTIFY_LINKAGE;
+/** @brief Apply a numeric inotify sysctl under the caller's execution writer.
+ * @param name Intrinsic key. @param offset Byte position; later writes are ignored.
+ * @param buffer Validated input bytes. @param length Byte count.
+ * @param written Required actual count, cleared on failure.
+ * @return Zero or negative errno; VFS enforces root-owned mode and mount policy.
+ */
+int proc_inotify_write(const char *name, uint64_t offset, const void *buffer,
+                       uint32_t length, uint32_t *written) PROC_INOTIFY_LINKAGE;
+#undef PROC_INOTIFY_LINKAGE
 /** @brief Resolve a validated proc process/thread path; no references escape.
  * @param path Intrinsic path. @param leaf Required borrowed remaining name.
  * @return Borrowed live task or NULL, under caller execution ownership. */
-struct task_struct *proc_view_task(const char *path, const char **leaf,
+struct task *proc_view_task(const char *path, const char **leaf,
                             const struct pid_namespace *pid_ns);
 /** @brief Check Linux-style cross-task read access using filesystem credentials.
  * @param caller Live caller. @param target Live target. @return Authorization. */
-bool proc_stat_mm_visible(struct task_struct *caller, struct task_struct *target);
+bool proc_stat_mm_visible(struct task *caller, struct task *target);
 /** @brief Format a retained object for maps/fd diagnostics, never reopen by name.
  * @param object Borrowed path. @param target Output. @param capacity Bytes.
  * @return Zero or errno, execution-owned with balanced temporary root reference. */
-int proc_object_target(const struct path *object, char *target, uint32_t capacity);
+int proc_object_target(const struct vfs_path *object, char *target, uint32_t capacity);
 /** @brief Identify supported streaming proc leaves without generating content.
  * @param path Intrinsic path. @return File=1, directory=2, symlink=3, absent=0. */
 int proc_extra_kind(const char *path);
@@ -155,8 +169,8 @@ int proc_extra_kind_ns(const char *path, const struct pid_namespace *pid_ns);
 /** @brief Fill dynamic Linux stat attributes for a retained proc node.
  * @param path Intrinsic proc key. @param out Generic stat data to augment.
  */
-void proc_getattr(const char *path, struct kstat *out);
-void proc_getattr_ns(const char *path, struct kstat *out,
+void proc_getattr(const char *path, struct linux_stat_abi *out);
+void proc_getattr_ns(const char *path, struct linux_stat_abi *out,
                      const struct pid_namespace *pid_ns);
 /** @brief Render a supported proc slice from actual subsystem state.
  * @param path Intrinsic key. @param s Required validated stream.
@@ -250,19 +264,19 @@ int proc_lock_stats_truncate(const char *name, uint64_t length);
 int proc_lock_stats_permissions(const char *name, const struct storage_node *node,
                                 struct reliefos_permissions *value, bool write);
 #endif
-int proc_mount_node_identity(const char *name,struct pid **out,bool *magic);
-int proc_mount_node_identity_ns(const char *name,struct pid **out,bool *magic,
+int proc_mount_node_identity(const char *name,struct task_identity **out,bool *magic);
+int proc_mount_node_identity_ns(const char *name,struct task_identity **out,bool *magic,
                                 const struct pid_namespace *pid_ns);
-int proc_mount_magic_target(const char *name,struct path *out);
-int proc_mount_magic_target_ns(const char *name,struct path *out,
+int proc_mount_magic_target(const char *name,struct vfs_path *out);
+int proc_mount_magic_target_ns(const char *name,struct vfs_path *out,
                                const struct pid_namespace *pid_ns);
 /** @brief Read authorized metadata for a live pathless proc FD magic link.
  * @param name Retained intrinsic proc key. @param out Required stat output.
  * @return Zero, EOPNOTSUPP for path-backed targets, or negative access/FD errno.
  * Execution-owned; no graph lock, provider I/O or descriptor transfer.
  */
-int proc_mount_magic_stat(const char *name,struct kstat *out);
-int proc_mount_magic_stat_ns(const char *name,struct kstat *out,
+int proc_mount_magic_stat(const char *name,struct linux_stat_abi *out);
+int proc_mount_magic_stat_ns(const char *name,struct linux_stat_abi *out,
                              const struct pid_namespace *pid_ns);
 int proc_lookup_ns(const char *path,struct storage_node *node,
                    const struct pid_namespace *pid_ns);

@@ -3,11 +3,9 @@
 #define RELIEFNT_NETLINK_H
 #include <reliefnt/types.h>
 #include <linux/netlink.h>
-/** @brief Multicast a complete kernel kobject datagram to group one. */
-void netlink_broadcast_uevent(const void *datagram, uint32_t length);
-struct task_struct;
+struct task;
 struct task_file;
-struct net;
+struct net_namespace;
 struct net_nexthop;
 #define TASK_FILE_KIND_NETLINK 4u
 /** @brief Handle a netlink socket operation under execution ownership.
@@ -67,7 +65,7 @@ void netlink_uevent_device(const char *action,const char *devpath,const char *su
  * Execution ownership required. Payload is copied before return. Queue failure
  * marks only matching subscribers overrun. No device filesystem refresh occurs.
  */
-void netlink_uevent_network(struct net *ns,const char *action,
+void netlink_uevent_network(struct net_namespace *ns,const char *action,
                             const char *devpath,const char *subsystem,
                             const char *properties,uint32_t length);
 /** @brief Query queued datagrams and send readiness.
@@ -88,18 +86,18 @@ int task_netlink_ioctl(struct task_file *file, uint32_t request, uint64_t addres
  * Runs under execution ownership. Allocation failure reports ENOBUFS only to
  * this scope's subscribers and retains their previous change baseline.
  */
-void netlink_network_changed(struct net *ns);
+void netlink_network_changed(struct net_namespace *ns);
 /** @brief Publish one committed nexthop change to its creating network's group.
  * @param ns Borrowed destination network. @param nexthop Copied old or new entry.
  * @param remove Publish deletion when true. Queue failure reports subscriber overrun.
  * Requires execution ownership and never retains the supplied entry.
  */
-void netlink_nexthop_changed(struct net *ns, const struct net_nexthop *nexthop,
+void netlink_nexthop_changed(struct net_namespace *ns, const struct net_nexthop *nexthop,
                              bool remove);
 /** @brief Retire the final OFD, its owned queue and creating network reference.
  * @param file Final OFD under execution ownership. */
 void task_netlink_release(struct task_file *file);
 /** @brief Cancel a task's netlink wait without retaining user memory.
  * @param file Retained OFD. @param task Task whose wait is being cancelled. */
-void task_netlink_cancel_wait(struct task_file *file,struct task_struct *task);
+void task_netlink_cancel_wait(struct task_file *file,struct task *task);
 #endif

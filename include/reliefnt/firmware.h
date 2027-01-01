@@ -7,7 +7,7 @@
 #define KERNEL_FIRMWARE_MAX_BYTES (64u * 1024u * 1024u)
 #define KERNEL_FIRMWARE_NAME_MAX 192u
 
-struct mnt_namespace;
+struct vfs_namespace;
 
 /** @brief Immutable firmware pages owned until kernel_firmware_release.
  * allocation_size is private allocation accounting and may exceed size after
@@ -32,7 +32,7 @@ struct kernel_firmware {
  * Driver workers own cancellation and retry, and retain successful pages for
  * resets or resume. This operation does not authenticate firmware signatures.
  */
-int kernel_firmware_request(struct mnt_namespace *ns, const char *name,
+int kernel_firmware_request(struct vfs_namespace *ns, const char *name,
                              size_t maximum, struct kernel_firmware *out);
 
 /** @brief Release owned firmware pages and clear the caller's handle.

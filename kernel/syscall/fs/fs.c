@@ -72,7 +72,6 @@ int syscall_fs_owns(uint64_t number)
     case LINUX_SYS_FLOCK:
     case LINUX_SYS_MOUNT:
     case LINUX_SYS_UMOUNT2:
-    case __NR_open_tree: case __NR_fspick: case __NR_mount_setattr:
     case __NR_fsopen: case __NR_fsconfig: case __NR_fsmount: case __NR_move_mount:
         return 1;
     default:
@@ -84,7 +83,7 @@ int64_t syscall_fs_dispatch(uint64_t number, uint64_t a0, uint64_t a1,
                             uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5)
 {
     if (number >= __NR_setxattr && number <= __NR_fremovexattr) {
-        struct task_struct *task = sched_current_task();
+        struct task *task = sched_current_task();
         return syscall_xattr(task_lookup_namespace(task), task, number, a0, a1, a2, a3, a4);
     }
     return syscall_dispatch_regs_legacy(number, a0, a1, a2, a3, a4, a5);

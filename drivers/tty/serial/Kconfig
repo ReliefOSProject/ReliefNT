@@ -1,35 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
-config SERIAL_CORE
-    bool
-
 config SERIAL_8250
-    bool "8250/16550 and compatible serial support"
-    select SERIAL_CORE
+    tristate "16550 COM1 serial provider"
     default y
     help
-      Register 8250 and compatible UARTs through the serial and tty cores.
-
-config SERIAL_8250_NR_UARTS
-    int "Maximum number of 8250/16550 serial ports"
-    depends on SERIAL_8250
-    range 1 256
-    default 4
-
-config SERIAL_8250_DMA
-    bool "DMA support for 8250 UARTs"
-    depends on SERIAL_8250 && DMA_ENGINE
-    default y
-    help
-      Use DMAengine slave channels for supported non-console 8250 ports.
-
-config SERIAL_8250_DWLIB
-    bool
-
-config SERIAL_8250_DW
-    bool "Support for Synopsys DesignWare 8250 quirks"
-    depends on SERIAL_8250
-    select SERIAL_8250_DWLIB
-    select COMMON_CLK
-    default y
-    help
-      Support DesignWare APB UARTs enumerated by ACPI or an Intel LPSS parent.
+      Register the built-in COM1 transmitter with the driver manager. M
+      builds serial.ko. The serial queue and the early and emergency polling
+      paths keep working when this optional provider is absent.

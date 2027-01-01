@@ -1,6 +1,0 @@
-# SPDX-License-Identifier: Apache-2.0
-config X86_PM_TIMER
-    bool "ACPI PM timer as clocksource"
-    default y
-    help
-      Use the ACPI fixed timer for early timekeeping and local APIC calibration.

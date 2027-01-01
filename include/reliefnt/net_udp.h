@@ -6,7 +6,7 @@
 #include <linux/time.h>
 #include <linux/errqueue.h>
 struct task_file;
-struct net;
+struct net_namespace;
 #define TASK_FILE_KIND_UDP 2u
 int64_t syscall_udp(uint64_t number, uint64_t a0, uint64_t a1, uint64_t a2,
                     uint64_t a3, uint64_t a4, uint64_t a5);
@@ -59,7 +59,7 @@ uint32_t task_udp_address_size(const struct task_file *file);
  * @param file Pinned canonical UDP OFD. @return Borrowed network, or NULL for
  * the initial network or an invalid description. No reference is transferred.
  */
-struct net *task_udp_namespace(const struct task_file *file);
+struct net_namespace *task_udp_namespace(const struct task_file *file);
 /** @brief Receive into owned buffers, including source and enabled ancillary data.
  * @param file Pinned UDP OFD. @param data Kernel output. @param length Capacity.
  * @param flags Receive flags. @param source Optional native sockaddr storage.
@@ -91,7 +91,7 @@ void net_udp6_error(const struct in6_addr *source,const struct in6_addr *destina
 /** @brief Render live IPv6 UDP endpoints in the selected network.
  * @param ns Borrowed network, NULL for the initial network.
  * @param stream Caller-owned proc output under execution ownership. */
-void net_udp6_proc_emit(struct net *ns, struct text_stream *stream);
+void net_udp6_proc_emit(struct net_namespace *ns, struct text_stream *stream);
 /** @brief Deliver a checked IPv4 datagram to endpoints in its ingress network.
  * @param ns Borrowed network, NULL for the initial network.
  * @param source Source IPv4. @param destination Destination IPv4.
@@ -99,7 +99,7 @@ void net_udp6_proc_emit(struct net *ns, struct text_stream *stream);
  * @param data Borrowed payload. @param length Bytes. @param ifindex Ingress link.
  * Caller holds execution ownership and retains the network across delivery.
  */
-void net_udp_input(struct net *ns, uint32_t source, uint32_t destination, uint16_t source_port,
+void net_udp_input(struct net_namespace *ns, uint32_t source, uint32_t destination, uint16_t source_port,
                     uint16_t destination_port, const void *data, uint32_t length, int ifindex);
 /** @brief Queue checked IPv4 UDP with its ingress TTL in the retained network.
  * @param ns Borrowed ingress network. @param source Host-order source address.
@@ -108,7 +108,7 @@ void net_udp_input(struct net *ns, uint32_t source, uint32_t destination, uint16
  * @param ifindex Ingress device. @param ttl Received TTL.
  * Caller holds execution ownership. No borrowed buffers or network references escape.
  */
-void net_udp_input_ex(struct net *ns, uint32_t source, uint32_t destination,
+void net_udp_input_ex(struct net_namespace *ns, uint32_t source, uint32_t destination,
                        uint16_t source_port, uint16_t destination_port, const void *data,
                        uint32_t length, int ifindex, uint8_t ttl);
 
@@ -121,7 +121,7 @@ void net_udp_input_ex(struct net *ns, uint32_t source, uint32_t destination,
  * metadata only when the corresponding RECVERR option is enabled. Allocation or
  * queue exhaustion preserves existing records and still reports the socket error.
  */
-void net_udp_error_input(struct net *ns, uint32_t ifindex,
+void net_udp_error_input(struct net_namespace *ns, uint32_t ifindex,
                           const uint8_t *packet, uint32_t length,
                           const struct sock_extended_err *error,
                           const struct sockaddr_storage *offender);
@@ -131,12 +131,12 @@ void net_udp_error_input(struct net *ns, uint32_t ifindex,
  * @param ifindex Link or zero. @param source Local. @param destination Peer.
  * @param source_port Local port. @param destination_port Peer port.
  * @param error Positive errno. @param mtu Reported MTU. */
-void net_udp6_error_on(struct net *ns, uint32_t ifindex, const struct in6_addr *source,
+void net_udp6_error_on(struct net_namespace *ns, uint32_t ifindex, const struct in6_addr *source,
                        const struct in6_addr *destination, uint16_t source_port,
                        uint16_t destination_port, int error, uint32_t mtu);
 /** @brief Wake UDP sockets bound to a disappearing device in its network.
  * @param ns Borrowed network, NULL for the initial network. @param ifindex Device.
  * Caller holds execution ownership. No references escape. */
-void net_udp_device_detached(struct net *ns, uint32_t ifindex);
+void net_udp_device_detached(struct net_namespace *ns, uint32_t ifindex);
 
 #endif

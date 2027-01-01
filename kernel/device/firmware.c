@@ -81,7 +81,7 @@ static int firmware_decode(const void *source, size_t length, size_t maximum,
 }
 
 /** @copydoc kernel_firmware_request */
-int kernel_firmware_request(struct mnt_namespace *ns, const char *name,
+int kernel_firmware_request(struct vfs_namespace *ns, const char *name,
                              size_t maximum, struct kernel_firmware *out)
 {
     if (!out) return -EINVAL;

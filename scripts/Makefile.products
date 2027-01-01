@@ -99,11 +99,13 @@ RELIEFNT_HEADER_RELATIVE := $(patsubst include/uapi/%,%,$(RELIEFNT_HEADER_ENTRIE
 targets += $(RELIEFNT_HEADER_OUTPUTS) kernel-export/manifest.txt
 
 quiet_cmd_reliefnt_header_copy = HDRINST  $@
-cmd_reliefnt_header_copy = mkdir -p $(@D); $(CONFIG_SHELL) $(srctree)/scripts/headers_install.sh $< $@
+cmd_reliefnt_header_copy = mkdir -p $(@D); cp -p $< $@.tmp; \
+    if cmp -s $@.tmp $@ 2>/dev/null; then rm -f $@.tmp; \
+    else mv -f $@.tmp $@; fi
 
 define reliefnt_header_rule
 $(obj)/$(patsubst include/uapi/%,kernel-export/.kbuild/include/%,$(1)): \
-    $(srctree)/$(1) $(RELIEFNT_HEADER_LIST) $(srctree)/scripts/headers_install.sh FORCE
+    $(srctree)/$(1) $(RELIEFNT_HEADER_LIST) FORCE
 	$$(call if_changed,reliefnt_header_copy)
 endef
 $(foreach entry,$(RELIEFNT_HEADER_ENTRIES),$(eval $(call reliefnt_header_rule,$(entry))))

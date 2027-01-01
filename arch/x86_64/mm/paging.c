@@ -1,4 +1,3 @@
-#include <linux/spinlock.h>
 #include <reliefnt/export.h>
 /*
  * ReliefOS x86_64 paging: builds kernel and per-process address spaces.
@@ -9,11 +8,11 @@
 #include <reliefnt/page_cache.h>
 #include <reliefnt/paging.h>
 #include <reliefnt/smp.h>
+#include <reliefnt/lock.h>
 #include <reliefnt/heap.h>
 #include <reliefnt/framebuffer.h>
 #include <reliefnt/pat.h>
 #include <linux/errno.h>
-#include <asm/pgtable.h>
 #include "internal.h"
 
 /* Some standalone page-table fixtures deliberately omit the cache producer. */
@@ -67,28 +66,28 @@ extern void x86_64_invlpg(uint64_t addr);
 /** @brief Retire private MM metadata before a root page can be reused.
  * @param as Root being destroyed. Standalone paging fixtures may omit policy.
  */
-extern void mm_context_destroy(struct mm_struct *as) __attribute__((weak));
+extern void mm_context_destroy(struct address_space *as) __attribute__((weak));
 /** @brief Invalidate a generation-bound device-leaf walk after PTE mutation.
  * @param as Root pinned by the caller; standalone paging fixtures may omit it.
  */
-extern void mm_context_device_changed(const struct mm_struct *as) __attribute__((weak));
+extern void mm_context_device_changed(const struct address_space *as) __attribute__((weak));
 /** @brief Retain shared-anonymous owners while cloning a root.
  * @param src Source root. @param dst New root. @return Zero or ENOMEM only for
  * an ordinary context/span allocation; no backend callback or I/O is invoked.
  */
-extern int mm_shared_clone(struct mm_struct *src, struct mm_struct *dst) __attribute__((weak));
+extern int mm_shared_clone(struct address_space *src, struct address_space *dst) __attribute__((weak));
 /** @brief Retain a nonresident slot in a newly cloned root.
  * @param src Source root. @param dst Child root. @param page User page.
  * @return Zero or negative errno. ENOMEM means only child context/record
  * allocation failure; slot retention reports its own non-ENOMEM errors.
  * No backend callback or I/O is invoked; fixtures may omit swap support.
  */
-extern int mm_swap_clone_leaf(struct mm_struct *src, struct mm_struct *dst,
+extern int mm_swap_clone_leaf(struct address_space *src, struct address_space *dst,
                               uint64_t page) __attribute__((weak));
 /** @brief Drop one nonresident slot owner after its leaf is removed.
  * @param as Live root. @param page Aligned user page.
  */
-extern void mm_swap_record_remove(struct mm_struct *as, uint64_t page)
+extern void mm_swap_record_remove(struct address_space *as, uint64_t page)
     __attribute__((weak));
 
 /* All first-GiB kernel leaves are split before any user CR3 copies its PDEs.
@@ -109,7 +108,7 @@ struct mmio_lease { uint64_t start, end; uint32_t refs; };
 static struct mmio_run mmio_runs[MMIO_RUN_MAX], mmio_work[MMIO_RUN_MAX];
 static struct mmio_lease mmio_leases[MMIO_LEASE_MAX], mmio_lease_work[MMIO_LEASE_MAX];
 static uint32_t mmio_run_count, mmio_lease_count;
-static DEFINE_RAW_SPINLOCK(mmio_lock);
+static struct kernel_spinlock mmio_lock = KERNEL_SPINLOCK_INIT;
 /* Physical-policy owners include high aliases and DEVICE VMA backings. The
  * intrusive nodes outlive every installed alias and are guarded by mmio_lock. */
 static struct paging_cache_claim *cache_claims, *cache_claim_tree;
@@ -586,9 +585,9 @@ static bool direct_cache_flags_locked(uint64_t phys,uint64_t *flags)
  */
 bool paging_kernel_direct_cache_flags(uint64_t phys,uint64_t *flags)
 {
-    raw_spin_lock(&mmio_lock);
+    kernel_spin_lock(&mmio_lock);
     bool found=direct_cache_flags_locked(phys,flags);
-    raw_spin_unlock(&mmio_lock);
+    kernel_spin_unlock(&mmio_lock);
     return found;
 }
 
@@ -767,79 +766,45 @@ bool paging_cache_claim_select(struct paging_cache_claim *claim,uint64_t physica
     if(!claim || claim->active || !flags || !physical || (physical&(PAGE_SIZE-1)) ||
        !paging_phys_addressable(physical,PAGE_SIZE))return false;
     uint64_t end=physical+PAGE_SIZE,policy=0;
-    raw_spin_lock(&mmio_lock);
+    kernel_spin_lock(&mmio_lock);
     bool direct=direct_cache_flags_locked(physical,&policy);
     struct cache_query query={.start=physical,.end=end,.policy=policy,
                               .known=direct,.kind=CACHE_QUERY_SELECT};
     cache_tree_query(cache_claim_tree,&query);
-    if(query.failed){raw_spin_unlock(&mmio_lock);return false;}
+    if(query.failed){kernel_spin_unlock(&mmio_lock);return false;}
     *claim=(struct paging_cache_claim){.next=cache_claims,.previous=&cache_claims,.start=physical,
         .end=end,.flags=query.policy,.restore_flags=query.original,.active=true,
         .direct=direct,.restore_pending=query.pending};
     if(cache_claims)cache_claims->previous=&claim->next;
     cache_claims=claim;cache_claim_tree=cache_tree_insert(cache_claim_tree,claim);*flags=query.policy;
-    raw_spin_unlock(&mmio_lock);
+    kernel_spin_unlock(&mmio_lock);
     return true;
 }
 
-/* A PCI BAR can include a small firmware scanout in the sparse direct
- * map. Permit that overlap only for permanent non-RAM MMIO leaves with
- * exactly the same PAT type. Transient aliases must never be captured. */
-static bool permanent_io_alias(uint64_t page, uint64_t flags)
-{
-    uint64_t existing;
-    if (mm_phys_is_ram(page, PAGE_SIZE) || !direct_cache_flags_locked(page, &existing) ||
-        existing != flags) return false;
-    for (uint32_t i = 0; i < mmio_run_count; ++i) {
-        const struct mmio_run *run = &mmio_runs[i];
-        if (run->start > page) break;
-        if (run->end > page)
-            return run->permanent && run->policy != MMIO_CACHE_POLICY_WB &&
-                   mmio_policy_flags(run->policy) == flags;
-    }
-    return false;
-}
-
-static bool claim_io_range(struct paging_cache_claim *claim, uint64_t physical,
-                           uint64_t bytes, uint64_t flags, bool bar)
+/** @brief Register one exact high-alias cache policy before page-table creation.
+ * @param claim Empty owner node. @param physical Aligned physical base.
+ * @param bytes Nonzero aligned extent. @param flags PWT/PCD/PAT bits.
+ * @return True only for an uncovered, fully compatible physical range.
+ */
+bool paging_cache_claim_exact(struct paging_cache_claim *claim,uint64_t physical,
+                              uint64_t bytes,uint64_t flags)
 {
     const uint64_t mask=RELIEFNT_PAGE_PWT|RELIEFNT_PAGE_PCD|RELIEFNT_PAGE_PAT;
     if(!claim || claim->active || !physical || (physical&(PAGE_SIZE-1)) || !bytes ||
        (bytes&(PAGE_SIZE-1)) || (flags&~mask) || !paging_phys_addressable(physical,bytes))
         return false;
     uint64_t first,last,end=physical+bytes;
-    raw_spin_lock(&mmio_lock);
-    uint64_t cursor = physical;
-    while (paging_kernel_direct_map_next(cursor, end, &first, &last)) {
-        for (uint64_t page = first; page < last; page += PAGE_SIZE) {
-            if (!bar || !permanent_io_alias(page, flags)) {
-                raw_spin_unlock(&mmio_lock);
-                return false;
-            }
-        }
-        cursor = last;
-    }
-    if (!cache_claim_compatible(physical,end,flags)) {
-        raw_spin_unlock(&mmio_lock);return false;
+    kernel_spin_lock(&mmio_lock);
+    if(paging_kernel_direct_map_next(physical,end,&first,&last) ||
+       !cache_claim_compatible(physical,end,flags)) {
+        kernel_spin_unlock(&mmio_lock);return false;
     }
     *claim=(struct paging_cache_claim){.next=cache_claims,.previous=&cache_claims,.start=physical,
         .end=end,.flags=flags,.active=true};
     if(cache_claims)cache_claims->previous=&claim->next;
     cache_claims=claim;cache_claim_tree=cache_tree_insert(cache_claim_tree,claim);
-    raw_spin_unlock(&mmio_lock);
+    kernel_spin_unlock(&mmio_lock);
     return true;
-}
-
-bool paging_cache_claim_exact(struct paging_cache_claim *claim, uint64_t physical,
-                              uint64_t bytes, uint64_t flags)
-{
-    return claim_io_range(claim, physical, bytes, flags, false);
-}
-
-bool paging_cache_claim_bar(struct paging_cache_claim *claim, uint64_t physical,
-                            uint64_t bytes, uint64_t flags)
-{
-    return claim_io_range(claim, physical, bytes, flags, true);
 }
 
 /** @brief Merge two adjacent equal-policy physical owners atomically.
@@ -850,12 +815,12 @@ bool paging_cache_claim_merge(struct paging_cache_claim *first,
                               struct paging_cache_claim *second)
 {
     if(!first || !second || first==second)return false;
-    raw_spin_lock(&mmio_lock);
+    kernel_spin_lock(&mmio_lock);
     if(!first->active || !second->active || !first->previous || !second->previous ||
        *first->previous!=first || *second->previous!=second ||
        first->direct || second->direct || first->end!=second->start ||
        first->flags!=second->flags) {
-        raw_spin_unlock(&mmio_lock);return false;
+        kernel_spin_unlock(&mmio_lock);return false;
     }
     cache_claim_tree=cache_tree_remove(cache_claim_tree,first);
     cache_claim_tree=cache_tree_remove(cache_claim_tree,second);
@@ -863,7 +828,7 @@ bool paging_cache_claim_merge(struct paging_cache_claim *first,
     if(second->next)second->next->previous=second->previous;
     *second=(struct paging_cache_claim){0};
     cache_claim_tree=cache_tree_insert(cache_claim_tree,first);
-    raw_spin_unlock(&mmio_lock);
+    kernel_spin_unlock(&mmio_lock);
     return true;
 }
 
@@ -1361,35 +1326,35 @@ static bool mmio_acquire(uint64_t phys, uint64_t len, bool permanent,
 {
     if (!nx_enabled || !mmio_valid_aligned_range(phys, len)) return false;
     uint64_t end = phys + len;
-    raw_spin_lock(&mmio_lock);
+    kernel_spin_lock(&mmio_lock);
     uint64_t cache = mmio_policy_flags(policy);
     if (!cache_claim_compatible(phys,end,cache)) {
-        raw_spin_unlock(&mmio_lock);
+        kernel_spin_unlock(&mmio_lock);
         return false;
     }
     if (!mmio_ram_authorized(phys, end, permanent, policy)) {
-        raw_spin_unlock(&mmio_lock);
+        kernel_spin_unlock(&mmio_lock);
         return false;
     }
     uint32_t lease_count = mmio_lease_count;
     if (permanent) {
         for (uint32_t i = 0; i < mmio_lease_count; ++i) mmio_lease_work[i] = mmio_leases[i];
     } else if (!mmio_plan_lease(phys, end, true, &lease_count)) {
-        raw_spin_unlock(&mmio_lock);
+        kernel_spin_unlock(&mmio_lock);
         return false;
     }
 
     /* Split all required PDEs before recording ownership or changing flags. */
     for (uint64_t p = phys; p < end; p += PAGE_SIZE) if (!mmio_leaf(p)) {
         smp_flush_user_tlb();
-        raw_spin_unlock(&mmio_lock);
+        kernel_spin_unlock(&mmio_lock);
         return false;
     }
     uint32_t run_count = 0;
     if (!mmio_plan_acquire(phys, end, permanent, policy, &run_count) ||
         !mmio_registry_fits(run_count, lease_count) || !mmio_verify_leaves(phys, end)) {
         smp_flush_user_tlb();
-        raw_spin_unlock(&mmio_lock);
+        kernel_spin_unlock(&mmio_lock);
         return false;
     }
 
@@ -1406,7 +1371,7 @@ static bool mmio_acquire(uint64_t phys, uint64_t len, bool permanent,
         mmio_lease_count = lease_count;
     }
     smp_flush_user_tlb();
-    raw_spin_unlock(&mmio_lock);
+    kernel_spin_unlock(&mmio_lock);
     return true;
 }
 
@@ -1423,10 +1388,8 @@ bool paging_mmio_writecombine_boot(uint64_t phys,uint64_t len)
     if (__atomic_exchange_n(&mmio_boot_retype_closed,true,__ATOMIC_ACQ_REL) ||
         !arch_pat_writecombine_ready() || !nx_enabled ||
         !mmio_valid_aligned_range(phys,len)) return false;
-    unsigned long flags;
-    uint64_t end=phys+len, cursor=phys;
-    local_irq_save(flags);
-    raw_spin_lock(&mmio_lock);
+    uint64_t flags=kernel_irq_save(), end=phys+len, cursor=phys;
+    kernel_spin_lock(&mmio_lock);
     bool valid=cache_claim_compatible(phys,end,RELIEFNT_PAGE_PAT);
     uint32_t count=0;
     for (uint64_t p=phys;valid && p<end;p+=PAGE_SIZE) {
@@ -1474,8 +1437,8 @@ bool paging_mmio_writecombine_boot(uint64_t phys,uint64_t len)
         smp_flush_user_tlb();
         arch_pat_flush_boot();
     } else valid=false;
-    raw_spin_unlock(&mmio_lock);
-    local_irq_restore(flags);
+    kernel_spin_unlock(&mmio_lock);
+    kernel_irq_restore(flags);
     return valid;
 }
 
@@ -1488,14 +1451,14 @@ bool paging_mmio_writecombined(uint64_t phys,uint64_t len)
 {
     if(!mmio_valid_aligned_range(phys,len))return false;
     uint64_t end=phys+len,cursor=phys;
-    raw_spin_lock(&mmio_lock);
+    kernel_spin_lock(&mmio_lock);
     for(uint32_t i=0;i<mmio_run_count && cursor<end;++i) {
         const struct mmio_run *run=&mmio_runs[i];
         if(run->end<=cursor)continue;
         if(run->start>cursor || !run->permanent || run->policy!=MMIO_CACHE_POLICY_WC)break;
         cursor=run->end<end ? run->end : end;
     }
-    raw_spin_unlock(&mmio_lock);
+    kernel_spin_unlock(&mmio_lock);
     return cursor==end;
 }
 /** @brief Claim a precise shared UC/NX device mapping.
@@ -1520,16 +1483,16 @@ void paging_release_mmio(uint64_t phys, uint64_t len)
 {
     if (!mmio_valid_aligned_range(phys, len)) return;
     uint64_t end = phys + len;
-    raw_spin_lock(&mmio_lock);
+    kernel_spin_lock(&mmio_lock);
     uint32_t lease_count;
     if (!mmio_plan_lease(phys, end, false, &lease_count)) {
-        raw_spin_unlock(&mmio_lock);
+        kernel_spin_unlock(&mmio_lock);
         return;
     }
     uint32_t run_count = 0;
     if (!mmio_plan_release(phys, end, &run_count) ||
         !mmio_registry_fits(run_count, lease_count)) {
-        raw_spin_unlock(&mmio_lock);
+        kernel_spin_unlock(&mmio_lock);
         return;
     }
 
@@ -1539,7 +1502,7 @@ void paging_release_mmio(uint64_t phys, uint64_t len)
         uint64_t first = run->start < phys ? phys : run->start;
         uint64_t last = run->end > end ? end : run->end;
         if (!mmio_verify_leaves(first, last)) {
-            raw_spin_unlock(&mmio_lock);
+            kernel_spin_unlock(&mmio_lock);
             return;
         }
     }
@@ -1565,7 +1528,7 @@ void paging_release_mmio(uint64_t phys, uint64_t len)
     for (uint32_t i = 0; i < lease_count; ++i) mmio_leases[i] = mmio_lease_work[i];
     mmio_lease_count = lease_count;
     smp_flush_user_tlb();
-    raw_spin_unlock(&mmio_lock);
+    kernel_spin_unlock(&mmio_lock);
 }
 
 /** @brief Retire a physical policy claim after its owner's aliases are gone.
@@ -1577,9 +1540,9 @@ void paging_release_mmio(uint64_t phys, uint64_t len)
 void paging_cache_claim_release(struct paging_cache_claim *claim)
 {
     if(!claim)return;
-    raw_spin_lock(&mmio_lock);
+    kernel_spin_lock(&mmio_lock);
     if(!claim->active || !claim->previous || *claim->previous!=claim) {
-        raw_spin_unlock(&mmio_lock);return;
+        kernel_spin_unlock(&mmio_lock);return;
     }
     struct paging_cache_claim old=*claim;
     cache_claim_tree=cache_tree_remove(cache_claim_tree,claim);
@@ -1599,7 +1562,7 @@ void paging_cache_claim_release(struct paging_cache_claim *claim)
             }
         }
     }
-    raw_spin_unlock(&mmio_lock);
+    kernel_spin_unlock(&mmio_lock);
 }
 /** @brief Preserve bootstrap MMIO validation API with precise permanent UC/NX.
  * @param phys Physical device start; covering pages are rounded outward.
@@ -1665,13 +1628,13 @@ static bool user_address_valid(uint64_t address)
  * @param address Low canonical virtual address.
  * @return PTE pointer or NULL for a missing, large, or inaccessible path.
  */
-static uint64_t *address_space_pte(const struct mm_struct *as, uint64_t address)
+static uint64_t *address_space_pte(const struct address_space *as, uint64_t address)
 {
-    if (!as || !as->pgd || !user_address_valid(address)) return NULL;
+    if (!as || !as->pml4 || !user_address_valid(address)) return NULL;
     uint32_t pml4_index = (uint32_t)((address >> 39) & 511u);
     uint32_t pdpt_index = (uint32_t)((address >> 30) & 511u);
     uint32_t pd_index = (uint32_t)((address >> 21) & 511u);
-    uint64_t pml4e = as->pgd[pml4_index];
+    uint64_t pml4e = as->pml4[pml4_index];
     uint64_t *pdpt = table_from_entry(pml4e);
     if (!pdpt || !(pml4e & RELIEFNT_PAGE_USER)) return NULL;
     uint64_t pdpte = pdpt[pdpt_index];
@@ -1691,7 +1654,7 @@ static uint64_t *address_space_pte(const struct mm_struct *as, uint64_t address)
  * @param as Caller-stabilized address space, nullable.
  * @param va User byte address. @return Leaf kind, or EMPTY for invalid input.
  */
-enum paging_user_entry_kind paging_user_entry_kind(const struct mm_struct *as,
+enum paging_user_entry_kind paging_user_entry_kind(const struct address_space *as,
                                                    uint64_t va)
 {
     uint64_t *pte = address_space_pte(as, va);
@@ -1708,9 +1671,9 @@ enum paging_user_entry_kind paging_user_entry_kind(const struct mm_struct *as,
  * @param page Receives a candidate address. @return Two candidate, one skip,
  * zero complete/invalid; at most four hierarchy entries are examined per call.
  */
-int paging_user_pressure_step(struct mm_struct *as, uint64_t *cursor, uint64_t *page)
+int paging_user_pressure_step(struct address_space *as, uint64_t *cursor, uint64_t *page)
 {
-    if (!as || !as->pgd || !cursor || !page || (*cursor & (PAGE_SIZE - 1)) ||
+    if (!as || !as->pml4 || !cursor || !page || (*cursor & (PAGE_SIZE - 1)) ||
         *cursor < RELIEFNT_USER_BASE || *cursor >= RELIEFNT_USER_TOP) return 0;
     uint64_t va = *cursor;
     if (va >= RELIEFNT_KERNEL_HOLE_START && va < RELIEFNT_KERNEL_HOLE_END) {
@@ -1718,7 +1681,7 @@ int paging_user_pressure_step(struct mm_struct *as, uint64_t *cursor, uint64_t *
         return 1;
     }
     static const uint8_t shifts[] = {39, 30, 21};
-    uint64_t *table = as->pgd;
+    uint64_t *table = as->pml4;
     for (unsigned level = 0; level < 3; ++level) {
         uint64_t entry = table[(va >> shifts[level]) & 511u];
         uint64_t required = RELIEFNT_PAGE_PRESENT | RELIEFNT_PAGE_USER |
@@ -1816,14 +1779,14 @@ static bool find_user_leaf_in_table(const uint64_t *table, uint32_t level,
  * @return True when a user leaf owns backing in the range; false when empty
  *         or invalid. Only allocated table branches are traversed.
  */
-bool address_space_user_page_next(const struct mm_struct *as, uint64_t start,
+bool address_space_user_page_next(const struct address_space *as, uint64_t start,
                                   uint64_t end, uint64_t *out_page,
                                   uint64_t *out_phys, uint64_t *out_flags)
 {
-    if (!as || !as->pgd || !out_page || start < RELIEFNT_USER_BASE ||
+    if (!as || !as->pml4 || !out_page || start < RELIEFNT_USER_BASE ||
         start >= end || end > RELIEFNT_USER_TOP)
         return false;
-    return find_user_leaf_in_table(as->pgd, 0, 0, start, end, out_page,
+    return find_user_leaf_in_table(as->pml4, 0, 0, start, end, out_page,
                                    out_phys, out_flags, false);
 }
 
@@ -1833,14 +1796,14 @@ bool address_space_user_page_next(const struct mm_struct *as, uint64_t start,
  * @param out_phys Optional PFN output, zero for swap. @param out_flags Optional flags.
  * @return True on a found leaf, false for an empty range or invalid input.
  */
-bool address_space_user_entry_next(const struct mm_struct *as, uint64_t start,
+bool address_space_user_entry_next(const struct address_space *as, uint64_t start,
                                    uint64_t end, uint64_t *out_page,
                                    uint64_t *out_phys, uint64_t *out_flags)
 {
-    if (!as || !as->pgd || !out_page || start < RELIEFNT_USER_BASE ||
+    if (!as || !as->pml4 || !out_page || start < RELIEFNT_USER_BASE ||
         start >= end || end > RELIEFNT_USER_TOP)
         return false;
-    return find_user_leaf_in_table(as->pgd, 0, 0, start, end, out_page,
+    return find_user_leaf_in_table(as->pml4, 0, 0, start, end, out_page,
                                    out_phys, out_flags, true);
 }
 
@@ -1850,7 +1813,7 @@ bool address_space_user_entry_next(const struct mm_struct *as, uint64_t start,
  * @param end Exclusive end no greater than USER_TOP.
  * @return True when no backed leaf exists; false for an occupied or invalid range.
  */
-bool address_space_user_range_free(const struct mm_struct *as, uint64_t start,
+bool address_space_user_range_free(const struct address_space *as, uint64_t start,
                                    uint64_t end)
 {
     uint64_t page;
@@ -2142,7 +2105,7 @@ static void release_replaced_tables(uint64_t old_entry, uint64_t new_entry,
  * the physical direct map. The first construction attempt also seals bootstrap
  * cache retyping before any independently retained user alias can exist.
  */
-static bool address_space_create_internal(struct mm_struct *as, bool *exhausted,
+static bool address_space_create_internal(struct address_space *as, bool *exhausted,
                                           uint64_t *free_pages)
 {
     __atomic_store_n(&mmio_boot_retype_closed,true,__ATOMIC_RELEASE);
@@ -2154,16 +2117,16 @@ static bool address_space_create_internal(struct mm_struct *as, bool *exhausted,
         fork_cow_note_allocation_failure(exhausted, free_pages);
          return false;
     }
-    as->pgd = (uint64_t *)mm_phys_to_virt(phys);
-    if (!as->pgd) {
+    as->pml4 = (uint64_t *)mm_phys_to_virt(phys);
+    if (!as->pml4) {
 
         mm_free_page(phys);
-        as->pgd = NULL;
+        as->pml4 = NULL;
         return false;
     }
     for (uint32_t i = 0; i < 512; ++i) {
-        if (i == 0) as->pgd[i] = kernel_hole_pml4e;
-        else as->pgd[i] = i >= 256 ? kernel_pml4[i] : 0;
+        if (i == 0) as->pml4[i] = kernel_hole_pml4e;
+        else as->pml4[i] = i >= 256 ? kernel_pml4[i] : 0;
     }
     as->cr3 = phys;
     return true;
@@ -2174,7 +2137,7 @@ static bool address_space_create_internal(struct mm_struct *as, bool *exhausted,
  * @return True on construction, false on invalid output or allocation failure.
  * Execution-owned context; even an unsuccessful attempt seals the boot phase.
  */
-bool address_space_create(struct mm_struct *as)
+bool address_space_create(struct address_space *as)
 {
     return address_space_create_internal(as, NULL, NULL);
 }
@@ -2188,16 +2151,16 @@ bool address_space_create(struct mm_struct *as)
  *         parent PTEs unchanged.
  */
 /* The hint is private to the unpublished fork transaction. */
-static bool prepare_user_range_with_stage_hint(struct mm_struct *as, uint64_t start,
+static bool prepare_user_range_with_stage_hint(struct address_space *as, uint64_t start,
                                                 uint64_t end, bool *allocation_exhausted,
                                                 uint64_t *failure_free_pages);
 
-static bool address_space_clone_cow_internal(struct mm_struct *source,
-                                             struct mm_struct *destination,
+static bool address_space_clone_cow_internal(struct address_space *source,
+                                             struct address_space *destination,
                                              bool *allocation_exhausted, uint64_t *failure_free_pages)
 {
     if (allocation_exhausted) *allocation_exhausted = false;
-    if (!source || !destination || !source->pgd) {
+    if (!source || !destination || !source->pml4) {
 
         return false;
     }
@@ -2206,7 +2169,7 @@ static bool address_space_clone_cow_internal(struct mm_struct *source,
         return false;
     }
     for (uint32_t pi = 0; pi < 256; ++pi) {
-        uint64_t pml4e = source->pgd[pi];
+        uint64_t pml4e = source->pml4[pi];
         uint64_t *src_pdpt;
         if (!(pml4e & RELIEFNT_PAGE_PRESENT) ||
             !(pml4e & RELIEFNT_PAGE_TABLE_OWNED)) continue;
@@ -2245,7 +2208,7 @@ static bool address_space_clone_cow_internal(struct mm_struct *source,
 
                     goto fail;
                 }
-                uint64_t *dst_pdpt = table_from_entry(destination->pgd[pi]);
+                uint64_t *dst_pdpt = table_from_entry(destination->pml4[pi]);
                 uint64_t *dst_pd = dst_pdpt ? table_from_entry(dst_pdpt[di]) : NULL;
                 uint64_t *dst_leaf_table = dst_pd ? table_from_entry(dst_pd[ti]) : NULL;
                 if (!dst_leaf_table) {  goto fail; }
@@ -2309,7 +2272,7 @@ static bool address_space_clone_cow_internal(struct mm_struct *source,
     }
     /* Protect the parent only after every child allocation/reference succeeded. */
     for (uint32_t pi = 0; pi < 256; ++pi) {
-        uint64_t pml4e = source->pgd[pi];
+        uint64_t pml4e = source->pml4[pi];
         uint64_t *pdpt = table_from_entry(pml4e);
         if (!pdpt || !(pml4e & RELIEFNT_PAGE_TABLE_OWNED)) continue;
         for (uint32_t di = 0; di < 512; ++di) {
@@ -2342,10 +2305,10 @@ fail:
     return false;
 }
 
-bool address_space_clone_cow(struct mm_struct *source, struct mm_struct *destination)
+bool address_space_clone_cow(struct address_space *source, struct address_space *destination)
 { return address_space_clone_cow_internal(source, destination, NULL, NULL); }
 
-bool address_space_clone_cow_fork(struct mm_struct *source, struct mm_struct *destination,
+bool address_space_clone_cow_fork(struct address_space *source, struct address_space *destination,
                                   bool *allocation_exhausted, uint64_t *failure_free_pages)
 { return address_space_clone_cow_internal(source, destination, allocation_exhausted, failure_free_pages); }
 
@@ -2356,13 +2319,13 @@ bool address_space_clone_cow_fork(struct mm_struct *source, struct mm_struct *de
  * @return True for a representable valid snapshot; no allocation or ownership
  * is retained. The caller must repeat after a wait or any MM change.
  */
-bool address_space_fork_page_cost(const struct mm_struct *source,
+bool address_space_fork_page_cost(const struct address_space *source,
                                   uint32_t *pages, uint64_t *swapped)
 {
-    if (!source || !source->pgd || !pages || !swapped) return false;
+    if (!source || !source->pml4 || !pages || !swapped) return false;
     uint64_t need = 1, slots = 0;
     for (uint32_t pi = 0; pi < 256; ++pi) {
-        uint64_t pml4e = source->pgd[pi];
+        uint64_t pml4e = source->pml4[pi];
         if (!(pml4e & RELIEFNT_PAGE_PRESENT) || !(pml4e & RELIEFNT_PAGE_TABLE_OWNED)) continue;
         uint64_t *pdpt = table_from_entry(pml4e);
         if (!pdpt) return false;
@@ -2437,13 +2400,13 @@ static void destroy_user_branch(uint64_t entry, uint32_t table_level)
 /** @brief Release all private user tables and leaf ownership, then clear as.
  * @param as Address space to destroy; NULL is ignored.
  */
-void address_space_destroy(struct mm_struct *as)
+void address_space_destroy(struct address_space *as)
 {
     if (!as) return;
-    if (as->pgd) {
+    if (as->pml4) {
         if (mm_context_destroy) mm_context_destroy(as);
         for (uint32_t i = 0; i < 256; ++i)
-            destroy_user_branch(as->pgd[i], 1);
+            destroy_user_branch(as->pml4[i], 1);
         mm_free_page(as->cr3);
     }
     for (size_t i = 0; i < sizeof(*as); ++i) ((uint8_t *)as)[i] = 0;
@@ -2458,7 +2421,7 @@ void address_space_destroy(struct mm_struct *as)
  * @return True when all 4 KiB leaf tables are privately writable; false leaves
  *         existing mappings untouched and frees every staged table page.
  */
-static bool prepare_user_range_with_stage_hint(struct mm_struct *as, uint64_t start,
+static bool prepare_user_range_with_stage_hint(struct address_space *as, uint64_t start,
                                                 uint64_t end, bool *allocation_exhausted,
                                                 uint64_t *failure_free_pages)
 {
@@ -2468,7 +2431,7 @@ static bool prepare_user_range_with_stage_hint(struct mm_struct *as, uint64_t st
     uint64_t *stage_root;
     uint64_t old_root[512];
     bool needs_change = false;
-    if (!as || !as->pgd || start < RELIEFNT_USER_BASE || start >= end ||
+    if (!as || !as->pml4 || start < RELIEFNT_USER_BASE || start >= end ||
         end > RELIEFNT_USER_TOP ||
         (start < RELIEFNT_KERNEL_HOLE_END && end > RELIEFNT_KERNEL_HOLE_START)) {
 
@@ -2478,11 +2441,11 @@ static bool prepare_user_range_with_stage_hint(struct mm_struct *as, uint64_t st
     end_region = align_down(end - 1, PAGE_SIZE_2M) + PAGE_SIZE_2M;
     if (end_region - first_region == PAGE_SIZE_2M) {
         enum user_region_preparation result = prepare_empty_user_region(
-            as->pgd, first_region, allocation_exhausted, failure_free_pages);
+            as->pml4, first_region, allocation_exhausted, failure_free_pages);
         if (result != USER_REGION_NEEDS_STAGING) return result == USER_REGION_READY;
     }
     for (uint64_t region = first_region; region < end_region; region += PAGE_SIZE_2M) {
-        if (!user_region_prepared(as->pgd, region)) {
+        if (!user_region_prepared(as->pml4, region)) {
             needs_change = true;
             break;
         }
@@ -2500,8 +2463,8 @@ static bool prepare_user_range_with_stage_hint(struct mm_struct *as, uint64_t st
         return false;
     }
     for (uint32_t i = 0; i < 512; ++i) {
-        stage_root[i] = as->pgd[i];
-        old_root[i] = as->pgd[i];
+        stage_root[i] = as->pml4[i];
+        old_root[i] = as->pml4[i];
     }
     for (uint64_t region = first_region; region < end_region; region += PAGE_SIZE_2M) {
         uint32_t pml4_index = (uint32_t)((region >> 39) & 511u);
@@ -2518,13 +2481,13 @@ static bool prepare_user_range_with_stage_hint(struct mm_struct *as, uint64_t st
              goto rollback;
         }
     }
-    for (uint32_t i = 0; i < 512; ++i) as->pgd[i] = stage_root[i];
-    publish_staged_children(as->pgd, 0);
+    for (uint32_t i = 0; i < 512; ++i) as->pml4[i] = stage_root[i];
+    publish_staged_children(as->pml4, 0);
     mm_free_page(stage_phys);
     paging_note_mm_change();
     smp_flush_user_tlb();
     for (uint32_t i = 0; i < 256; ++i)
-        release_replaced_tables(old_root[i], as->pgd[i], 1);
+        release_replaced_tables(old_root[i], as->pml4[i], 1);
     return true;
 rollback:
     for (uint32_t i = 0; i < 256; ++i)
@@ -2533,7 +2496,7 @@ rollback:
     return false;
 }
 
-bool address_space_prepare_user_range(struct mm_struct *as, uint64_t start, uint64_t end)
+bool address_space_prepare_user_range(struct address_space *as, uint64_t start, uint64_t end)
 { return prepare_user_range_with_stage_hint(as, start, end, NULL, NULL); }
 
 /** @brief Install one owned user leaf with caller-validated protection flags.
@@ -2546,7 +2509,7 @@ bool address_space_prepare_user_range(struct mm_struct *as, uint64_t start, uint
  * Empty leaves need no cross-CPU invalidation; any prior removal and any
  * staged parent replacement must already have completed their invalidation.
  */
-bool address_space_map_user_page(struct mm_struct *as, uint64_t vaddr,
+bool address_space_map_user_page(struct address_space *as, uint64_t vaddr,
                                  uint64_t phys, uint64_t flags)
 {
     uint64_t page = align_down(vaddr, PAGE_SIZE);
@@ -2572,7 +2535,7 @@ bool address_space_map_user_page(struct mm_struct *as, uint64_t vaddr,
  * @param flags Validated protection bits. @return True when an empty leaf is
  * installed; caller retains responsibility for its separately prepared slot.
  */
-bool address_space_map_user_swap(struct mm_struct *as, uint64_t vaddr,
+bool address_space_map_user_swap(struct address_space *as, uint64_t vaddr,
                                  uint64_t flags)
 {
     const uint64_t allowed = RELIEFNT_PAGE_WRITABLE | RELIEFNT_PAGE_NOEXEC |
@@ -2594,7 +2557,7 @@ bool address_space_map_user_swap(struct mm_struct *as, uint64_t vaddr,
  * @param as Execution-owned root. @param vaddr User byte address.
  * @return Original PTE, or zero when not an eligible backed user leaf.
  */
-uint64_t paging_user_swap_freeze(struct mm_struct *as, uint64_t vaddr)
+uint64_t paging_user_swap_freeze(struct address_space *as, uint64_t vaddr)
 {
     uint64_t page = align_down(vaddr, PAGE_SIZE);
     uint64_t *pte = address_space_pte(as, page);
@@ -2614,7 +2577,7 @@ uint64_t paging_user_swap_freeze(struct mm_struct *as, uint64_t vaddr)
  * @param original Snapshot returned by paging_user_swap_freeze.
  * @return True when the same physical leaf was restored.
  */
-bool paging_user_swap_restore(struct mm_struct *as, uint64_t vaddr, uint64_t original)
+bool paging_user_swap_restore(struct address_space *as, uint64_t vaddr, uint64_t original)
 {
     uint64_t page = align_down(vaddr, PAGE_SIZE);
     uint64_t *pte = address_space_pte(as, page);
@@ -2634,7 +2597,7 @@ bool paging_user_swap_restore(struct mm_struct *as, uint64_t vaddr, uint64_t ori
  * @param as Execution-owned root. @param vaddr User byte address.
  * @param original PTE before freezing. @return True after TLB synchronization.
  */
-bool paging_user_swap_commit(struct mm_struct *as, uint64_t vaddr, uint64_t original)
+bool paging_user_swap_commit(struct address_space *as, uint64_t vaddr, uint64_t original)
 {
     const uint64_t allowed = RELIEFNT_PAGE_WRITABLE | RELIEFNT_PAGE_NOEXEC |
         RELIEFNT_PAGE_PROTNONE | RELIEFNT_PAGE_COW | RELIEFNT_PAGE_PWT |
@@ -2660,7 +2623,7 @@ bool paging_user_swap_commit(struct mm_struct *as, uint64_t vaddr, uint64_t orig
  * @param phys Owned aligned RAM frame. @param writable Resolve COW for a write.
  * @return True on transfer, false when the slot or physical address is invalid.
  */
-bool paging_user_swap_in(struct mm_struct *as, uint64_t vaddr, uint64_t phys,
+bool paging_user_swap_in(struct address_space *as, uint64_t vaddr, uint64_t phys,
                          bool writable)
 {
     const uint64_t allowed = RELIEFNT_PAGE_WRITABLE | RELIEFNT_PAGE_NOEXEC |
@@ -2687,7 +2650,7 @@ bool paging_user_swap_in(struct mm_struct *as, uint64_t vaddr, uint64_t phys,
  * @param as Execution-owned root. @param vaddr User byte address.
  * @param phys Owned aligned RAM frame. @return True after transferring ownership.
  */
-bool paging_user_swap_materialize(struct mm_struct *as, uint64_t vaddr,
+bool paging_user_swap_materialize(struct address_space *as, uint64_t vaddr,
                                   uint64_t phys)
 {
     const uint64_t allowed = RELIEFNT_PAGE_WRITABLE | RELIEFNT_PAGE_NOEXEC |
@@ -2716,7 +2679,7 @@ bool paging_user_swap_materialize(struct mm_struct *as, uint64_t vaddr,
  *              the VMA limits; NX is controlled independently of write access.
  * @return True after an existing backed mapping changes; false on invalid input.
  */
-bool address_space_protect_user_page(struct mm_struct *as, uint64_t vaddr,
+bool address_space_protect_user_page(struct address_space *as, uint64_t vaddr,
                                      uint64_t flags)
 {
     uint64_t page = align_down(vaddr, PAGE_SIZE);
@@ -2758,7 +2721,7 @@ bool address_space_protect_user_page(struct mm_struct *as, uint64_t vaddr,
  * @param vaddr Address within the leaf page.
  * @return Physical backing page to the caller, or zero when absent.
  */
-uint64_t address_space_unmap_user_page(struct mm_struct *as, uint64_t vaddr)
+uint64_t address_space_unmap_user_page(struct address_space *as, uint64_t vaddr)
 {
     uint64_t page = align_down(vaddr, PAGE_SIZE);
     uint64_t *pte;
@@ -2792,7 +2755,7 @@ uint64_t address_space_unmap_user_page(struct mm_struct *as, uint64_t vaddr)
  * @param vaddr Address within the mapping.
  * @return Aligned physical page, or zero when no backing exists.
  */
-uint64_t address_space_user_page_phys(const struct mm_struct *as, uint64_t vaddr)
+uint64_t address_space_user_page_phys(const struct address_space *as, uint64_t vaddr)
 {
     uint64_t *pte = address_space_pte(as, vaddr);
     return pte && ((*pte & RELIEFNT_PAGE_PRESENT) || !(*pte & RELIEFNT_PAGE_SWAP)) &&
@@ -2805,7 +2768,7 @@ uint64_t address_space_user_page_phys(const struct mm_struct *as, uint64_t vaddr
  * @param vaddr Address within the queried page.
  * @return Leaf flags, or zero if unmapped or outside the user range.
  */
-uint64_t address_space_user_page_flags(const struct mm_struct *as, uint64_t vaddr)
+uint64_t address_space_user_page_flags(const struct address_space *as, uint64_t vaddr)
 {
     uint64_t *pte = address_space_pte(as, vaddr);
     return pte ? (*pte & ~RELIEFNT_PHYS_ADDR_MASK) : 0;
@@ -2816,14 +2779,14 @@ uint64_t address_space_user_page_flags(const struct mm_struct *as, uint64_t vadd
  * @param vaddr Address within the queried page.
  * @return True for a present user PTE.
  */
-bool address_space_user_page_readable(const struct mm_struct *as, uint64_t vaddr)
+bool address_space_user_page_readable(const struct address_space *as, uint64_t vaddr)
 {
     uint64_t *pte = address_space_pte(as, vaddr);
     return pte && ((*pte & (RELIEFNT_PAGE_PRESENT | RELIEFNT_PAGE_USER)) ==
                    (RELIEFNT_PAGE_PRESENT | RELIEFNT_PAGE_USER));
 }
 
-static bool address_space_user_write_branches(const struct mm_struct *as, uint64_t vaddr);
+static bool address_space_user_write_branches(const struct address_space *as, uint64_t vaddr);
 
 /** @brief Retry a fault after another thread installed adequate page permissions.
  * @param as Address space sharing the mapping.
@@ -2833,7 +2796,7 @@ static bool address_space_user_write_branches(const struct mm_struct *as, uint64
  * COW write fault can retain PRESENT after a sibling made the leaf writable;
  * retry it only when all current user branches also authorize the write.
  */
-bool address_space_retry_mapped_user_page(const struct mm_struct *as,
+bool address_space_retry_mapped_user_page(const struct address_space *as,
                                           uint64_t vaddr, uint64_t fault_error)
 {
     uint64_t *pte;
@@ -2861,7 +2824,7 @@ bool address_space_retry_mapped_user_page(const struct mm_struct *as,
  * @return True for a present user-writable leaf, including a shared cache
  * first-write notification leaf; the latter remains hardware read-only.
  */
-bool address_space_user_page_writable(const struct mm_struct *as, uint64_t vaddr)
+bool address_space_user_page_writable(const struct address_space *as, uint64_t vaddr)
 {
     uint64_t *pte = address_space_pte(as, vaddr);
     uint64_t required = RELIEFNT_PAGE_PRESENT | RELIEFNT_PAGE_USER;
@@ -2876,11 +2839,11 @@ bool address_space_user_page_writable(const struct mm_struct *as, uint64_t vaddr
  * large, absent and supervisor branches are rejected. No leaf is modified,
  * no frame is retained and no allocator, provider or sleeping path is entered.
  */
-static bool address_space_user_write_branches(const struct mm_struct *as, uint64_t vaddr)
+static bool address_space_user_write_branches(const struct address_space *as, uint64_t vaddr)
 {
-    if (!as || !as->pgd || !user_address_valid(vaddr)) return false;
+    if (!as || !as->pml4 || !user_address_valid(vaddr)) return false;
     const uint64_t required=RELIEFNT_PAGE_PRESENT|RELIEFNT_PAGE_USER|RELIEFNT_PAGE_WRITABLE;
-    uint64_t entry=__atomic_load_n(&as->pgd[(vaddr>>39)&511u],__ATOMIC_SEQ_CST);
+    uint64_t entry=__atomic_load_n(&as->pml4[(vaddr>>39)&511u],__ATOMIC_SEQ_CST);
     if ((entry&required)!=required || (entry&PAGE_SIZE_FLAG)) return false;
     uint64_t *table=table_from_entry(entry); if (!table) return false;
     entry=__atomic_load_n(&table[(vaddr>>30)&511u],__ATOMIC_SEQ_CST);
@@ -2898,7 +2861,7 @@ static bool address_space_user_write_branches(const struct mm_struct *as, uint64
  * rejected before taking a data lock. No allocation, TLB update or reference
  * transfer; the caller keeps MM/page ownership stable throughout the copy.
  */
-bool address_space_user_page_copyable(const struct mm_struct *as, uint64_t vaddr, bool writing)
+bool address_space_user_page_copyable(const struct address_space *as, uint64_t vaddr, bool writing)
 {
     if (writing && !address_space_user_write_branches(as, vaddr)) return false;
     uint64_t flags = address_space_user_page_flags(as, vaddr);
@@ -2920,7 +2883,7 @@ bool address_space_user_page_copyable(const struct mm_struct *as, uint64_t vaddr
  * provider I/O, sleeping or reference transfer. Concurrent hardware A/D-bit
  * changes are tolerated by the atomic PTE update.
  */
-bool address_space_shared_write_fault(struct mm_struct *as, uint64_t vaddr)
+bool address_space_shared_write_fault(struct address_space *as, uint64_t vaddr)
 {
     uint64_t page=align_down(vaddr,PAGE_SIZE), *pte=address_space_pte(as,page);
     if (!pte || !page_cache_note_write || !address_space_user_write_branches(as,page)) return false;
@@ -2945,7 +2908,7 @@ bool address_space_shared_write_fault(struct mm_struct *as, uint64_t vaddr)
      * @param as Borrowed execution-owned address space. @param page User page.
      * The fixture must not alter the PTE or transfer a frame reference.
      */
-    extern void paging_test_before_shared_write_publish(struct mm_struct *as, uint64_t page);
+    extern void paging_test_before_shared_write_publish(struct address_space *as, uint64_t page);
     paging_test_before_shared_write_publish(as,page);
 #endif
     do {
@@ -2962,7 +2925,7 @@ bool address_space_shared_write_fault(struct mm_struct *as, uint64_t vaddr)
  * @param vaddr Page-aligned user address whose cache page is already dirty.
  * @return True if changed. The caller must complete a TLB shootdown before I/O.
  */
-bool address_space_rearm_shared_write(struct mm_struct *as, uint64_t vaddr)
+bool address_space_rearm_shared_write(struct address_space *as, uint64_t vaddr)
 {
     uint64_t *pte = address_space_pte(as, vaddr);
     if (!pte) return false;
@@ -2985,7 +2948,7 @@ bool address_space_rearm_shared_write(struct mm_struct *as, uint64_t vaddr)
  * @param vaddr Address within the mapping.
  * @return True for a backed leaf marked as device memory.
  */
-bool address_space_user_page_is_device(const struct mm_struct *as, uint64_t vaddr)
+bool address_space_user_page_is_device(const struct address_space *as, uint64_t vaddr)
 {
     uint64_t *pte = address_space_pte(as, vaddr);
     return pte && (*pte & RELIEFNT_PAGE_BACKED) &&
@@ -2996,7 +2959,7 @@ bool address_space_user_page_is_device(const struct mm_struct *as, uint64_t vadd
  * @param as Address space to inspect.
  * @return Per-address-space mapped byte count divided by 1024.
  */
-uint64_t address_space_user_memory_kib(const struct mm_struct *as)
+uint64_t address_space_user_memory_kib(const struct address_space *as)
 {
     return as ? as->user_page_count * (PAGE_SIZE / 1024ULL) : 0;
 }
@@ -3005,13 +2968,13 @@ uint64_t address_space_user_memory_kib(const struct mm_struct *as)
  * @param as Address space to inspect.
  * @return Resident user bytes in KiB.
  */
-uint64_t address_space_user_resident_kib(const struct mm_struct *as)
+uint64_t address_space_user_resident_kib(const struct address_space *as)
 {
     uint64_t pages = 0;
-    if (!as || !as->pgd) return 0;
+    if (!as || !as->pml4) return 0;
     for (uint32_t pi = 0; pi < 256; ++pi) {
-        uint64_t *pdpt = table_from_entry(as->pgd[pi]);
-        if (!pdpt || !(as->pgd[pi] & RELIEFNT_PAGE_TABLE_OWNED)) continue;
+        uint64_t *pdpt = table_from_entry(as->pml4[pi]);
+        if (!pdpt || !(as->pml4[pi] & RELIEFNT_PAGE_TABLE_OWNED)) continue;
         for (uint32_t di = 0; di < 512; ++di) {
             uint64_t *pd = table_from_entry(pdpt[di]);
             if (!pd || !(pdpt[di] & RELIEFNT_PAGE_TABLE_OWNED) ||
@@ -3038,7 +3001,7 @@ uint64_t address_space_user_resident_kib(const struct mm_struct *as)
  * @param stack_top Exclusive stack end, at or below USER_TOP.
  * @return True when all initial pages are mapped.
  */
-bool address_space_map_user_stack(struct mm_struct *as, uint64_t stack_top)
+bool address_space_map_user_stack(struct address_space *as, uint64_t stack_top)
 {
     uint64_t first;
     uint32_t mapped = 0;
@@ -3071,7 +3034,7 @@ bool address_space_map_user_stack(struct mm_struct *as, uint64_t stack_top)
  * @param page Aligned virtual page address.
  * @return True for an existing or newly mapped stack page.
  */
-bool address_space_map_user_stack_page(struct mm_struct *as, uint64_t page)
+bool address_space_map_user_stack_page(struct address_space *as, uint64_t page)
 {
     uint64_t phys;
     if (!as || (page & (PAGE_SIZE - 1)) || !user_address_valid(page)) return false;
@@ -3093,7 +3056,7 @@ bool address_space_map_user_stack_page(struct mm_struct *as, uint64_t page)
  * read-only translation to unchanged backing can safely retry its write.
  * Replaced backing stays retained through synchronous TLB invalidation.
  */
-bool address_space_handle_cow_fault(struct mm_struct *as, uint64_t vaddr)
+bool address_space_handle_cow_fault(struct address_space *as, uint64_t vaddr)
 {
     uint64_t page = align_down(vaddr, PAGE_SIZE);
     uint64_t *pte;
@@ -3218,18 +3181,13 @@ bool paging_io_map_device_page(uint64_t address,uint64_t physical,uint64_t cache
     const uint64_t cache_mask=RELIEFNT_PAGE_PWT|RELIEFNT_PAGE_PCD|RELIEFNT_PAGE_PAT;
     if (!nx_enabled || !io_page_address(address) || (physical & (PAGE_SIZE - 1)) ||
         !physical || !paging_phys_addressable(physical, PAGE_SIZE) ||
-        (cache_bits & ~cache_mask)) return false;
-    raw_spin_lock(&mmio_lock);
-    if (paging_kernel_direct_map_range(physical, PAGE_SIZE) &&
-        !permanent_io_alias(physical, cache_bits)) {
-        raw_spin_unlock(&mmio_lock);
-        return false;
-    }
+        paging_kernel_direct_map_range(physical, PAGE_SIZE) || (cache_bits&~cache_mask)) return false;
+    kernel_spin_lock(&mmio_lock);
     uint64_t *pte = kernel_shared_leaf(address, true);
-    if (!pte || *pte) { raw_spin_unlock(&mmio_lock); return false; }
+    if (!pte || *pte) { kernel_spin_unlock(&mmio_lock); return false; }
     *pte = physical | RELIEFNT_PAGE_PRESENT | RELIEFNT_PAGE_WRITABLE |
         RELIEFNT_PAGE_NOEXEC | cache_bits;
-    raw_spin_unlock(&mmio_lock);
+    kernel_spin_unlock(&mmio_lock);
     return true;
 }
 
@@ -3240,13 +3198,15 @@ bool paging_io_map_device_page(uint64_t address,uint64_t physical,uint64_t cache
  * rejection. Empty owned tables are detached before the single shootdown and
  * freed only after it; physical device pages are never freed or dereferenced.
  */
-static bool unmap_kernel_range(uint64_t address, uint64_t bytes)
+bool paging_io_unmap_range(uint64_t address, uint64_t bytes)
 {
-    raw_spin_lock(&mmio_lock);
+    if (!io_page_address(address) || !bytes || (bytes & (PAGE_SIZE - 1)) ||
+        bytes > RELIEFNT_IOREMAP_END - address) return false;
+    kernel_spin_lock(&mmio_lock);
     for (uint64_t offset = 0; offset < bytes; offset += PAGE_SIZE) {
         uint64_t *pte = kernel_shared_leaf(address + offset, false);
         if (!pte || !(*pte & RELIEFNT_PAGE_PRESENT)) {
-            raw_spin_unlock(&mmio_lock); return false;
+            kernel_spin_unlock(&mmio_lock); return false;
         }
     }
     for (uint64_t offset = 0; offset < bytes; offset += PAGE_SIZE)
@@ -3283,55 +3243,8 @@ static bool unmap_kernel_range(uint64_t address, uint64_t bytes)
         uint64_t next = table[0];
         mm_free_page(retired); retired = next;
     }
-    raw_spin_unlock(&mmio_lock);
+    kernel_spin_unlock(&mmio_lock);
     return true;
-}
-
-bool paging_io_unmap_range(uint64_t address, uint64_t bytes)
-{
-    if (!io_page_address(address) || !bytes || (bytes & (PAGE_SIZE - 1)) ||
-        bytes > RELIEFNT_IOREMAP_END - address) return false;
-    return unmap_kernel_range(address, bytes);
-}
-
-_Static_assert(VMALLOC_END < RELIEFNT_IOREMAP_BASE &&
-               (VMALLOC_START >> 39) == (RELIEFNT_IOREMAP_BASE >> 39),
-               "vmalloc must stay inside the shared kernel branch");
-
-/** @brief Install RAM aliases in the supervisor NX window. Caller owns the reserved VA. */
-int vmap_pages_range_noflush(unsigned long addr, unsigned long end, pgprot_t prot,
-                             struct page **pages, unsigned int page_shift)
-{
-    if (!nx_enabled || page_shift != PAGE_SHIFT || !pages || addr < VMALLOC_START ||
-        end <= addr || end - 1 > VMALLOC_END || ((addr | end) & ~PAGE_MASK) ||
-        (prot != PAGE_KERNEL && prot != PAGE_KERNEL_RO))
-        return -EINVAL;
-    unsigned long cursor = addr;
-    int ret = 0;
-    for (; cursor < end; cursor += PAGE_SIZE, ++pages) {
-        struct page *page = *pages;
-        if (!page || !page->head || !page->phys || (page->phys & ~PAGE_MASK) ||
-            !paging_kernel_direct_map_range(page->phys, PAGE_SIZE)) {
-            ret = -EINVAL;
-            break;
-        }
-        raw_spin_lock(&mmio_lock);
-        uint64_t *pte = kernel_shared_leaf(cursor, true);
-        if (!pte) ret = -ENOMEM;
-        else if (*pte) ret = -EBUSY;
-        else *pte = page->phys | prot;
-        raw_spin_unlock(&mmio_lock);
-        if (ret) break;
-    }
-    if (ret && cursor != addr) (void)unmap_kernel_range(addr, cursor - addr);
-    return ret;
-}
-
-void vunmap_range(unsigned long addr, unsigned long end)
-{
-    if (addr < VMALLOC_START || end <= addr || end - 1 > VMALLOC_END ||
-        ((addr | end) & ~PAGE_MASK)) return;
-    (void)unmap_kernel_range(addr, end - addr);
 }
 
 #ifdef CONFIG_MODULES
@@ -3368,22 +3281,22 @@ bool paging_module_map_page(uint64_t address,uint64_t physical,uint64_t *origina
        (physical >= RELIEFNT_KERNEL_HOLE_START && physical < RELIEFNT_KERNEL_HOLE_END) ||
        !paging_kernel_direct_map_range(physical,PAGE_SIZE) ||
        !original_alias) return false;
-    raw_spin_lock(&mmio_lock);
+    kernel_spin_lock(&mmio_lock);
     for(uint32_t i=0;i<mmio_run_count;++i) if(physical>=mmio_runs[i].start && physical<mmio_runs[i].end) {
-        raw_spin_unlock(&mmio_lock); return false;
+        kernel_spin_unlock(&mmio_lock); return false;
     }
     uint64_t *alias=mmio_leaf(physical);
     if(!alias || !(*alias&RELIEFNT_PAGE_PRESENT) ||
        (*alias&(RELIEFNT_PAGE_USER|RELIEFNT_PAGE_PCD|RELIEFNT_PAGE_PWT))) {
-        raw_spin_unlock(&mmio_lock); return false;
+        kernel_spin_unlock(&mmio_lock); return false;
     }
     uint64_t *pte=kernel_shared_leaf(address,true);
-    if(!pte || *pte) { raw_spin_unlock(&mmio_lock); return false; }
+    if(!pte || *pte) { kernel_spin_unlock(&mmio_lock); return false; }
     *original_alias=*alias&~RELIEFNT_PHYS_ADDR_MASK;
     *alias|=RELIEFNT_PAGE_NOEXEC|RELIEFNT_PAGE_WRITABLE;
     *pte=physical|RELIEFNT_PAGE_PRESENT|RELIEFNT_PAGE_WRITABLE|RELIEFNT_PAGE_NOEXEC;
     smp_flush_user_tlb();
-    raw_spin_unlock(&mmio_lock); return true;
+    kernel_spin_unlock(&mmio_lock); return true;
 }
 /** @brief Query a stable module leaf under the shared map lock.
  * @param address Aligned module virtual page.
@@ -3394,14 +3307,14 @@ bool paging_module_map_page(uint64_t address,uint64_t physical,uint64_t *origina
 bool paging_module_page(uint64_t address,uint64_t *physical,uint64_t *flags)
 {
     if(!module_page_address(address)) return false;
-    raw_spin_lock(&mmio_lock);
+    kernel_spin_lock(&mmio_lock);
     uint64_t *pte=kernel_shared_leaf(address,false);
     bool found=pte && (*pte&RELIEFNT_PAGE_PRESENT) && !(*pte&RELIEFNT_PAGE_USER);
     if(found) {
         if(physical) *physical=*pte&RELIEFNT_PHYS_ADDR_MASK;
         if(flags) *flags=*pte&~RELIEFNT_PHYS_ADDR_MASK;
     }
-    raw_spin_unlock(&mmio_lock); return found;
+    kernel_spin_unlock(&mmio_lock); return found;
 }
 /** @brief Seal module and physical aliases using a globally synchronized RO/NX intermediate state.
  * @param address Mapped module virtual page whose execution is excluded by caller.
@@ -3413,12 +3326,12 @@ bool paging_module_protect_page(uint64_t address,uint64_t flags)
 {
     if(!module_page_address(address) || flags&~(RELIEFNT_PAGE_WRITABLE|RELIEFNT_PAGE_NOEXEC) ||
        ((flags&RELIEFNT_PAGE_WRITABLE) && !(flags&RELIEFNT_PAGE_NOEXEC))) return false;
-    raw_spin_lock(&mmio_lock);
+    kernel_spin_lock(&mmio_lock);
     uint64_t *pte=kernel_shared_leaf(address,false);
     uint64_t physical=pte ? *pte&RELIEFNT_PHYS_ADDR_MASK : 0;
     uint64_t *alias=physical ? mmio_existing_leaf(physical) : NULL;
     if(!pte || !(*pte&RELIEFNT_PAGE_PRESENT) || !alias) {
-        raw_spin_unlock(&mmio_lock); return false;
+        kernel_spin_unlock(&mmio_lock); return false;
     }
     *alias=(*alias|RELIEFNT_PAGE_NOEXEC)&~RELIEFNT_PAGE_WRITABLE;
     *pte=physical|RELIEFNT_PAGE_PRESENT|RELIEFNT_PAGE_NOEXEC;
@@ -3428,7 +3341,7 @@ bool paging_module_protect_page(uint64_t address,uint64_t flags)
         *pte=physical|RELIEFNT_PAGE_PRESENT|flags;
         smp_flush_user_tlb();
     }
-    raw_spin_unlock(&mmio_lock); return true;
+    kernel_spin_unlock(&mmio_lock); return true;
 }
 /** @brief Unmap quiescent module RAM before restoring aliases and reclaiming empty tables.
  * @param address Aligned module virtual page with no admitted users/execution.
@@ -3438,10 +3351,10 @@ bool paging_module_protect_page(uint64_t address,uint64_t flags)
 uint64_t paging_module_unmap_page(uint64_t address,uint64_t original_alias)
 {
     if(!module_page_address(address)) return 0;
-    raw_spin_lock(&mmio_lock);
+    kernel_spin_lock(&mmio_lock);
     uint64_t *pte=kernel_shared_leaf(address,false);
     if(!pte || !(*pte&RELIEFNT_PAGE_PRESENT)) {
-        raw_spin_unlock(&mmio_lock); return 0;
+        kernel_spin_unlock(&mmio_lock); return 0;
     }
     uint64_t physical=*pte&RELIEFNT_PHYS_ADDR_MASK;
     uint64_t *alias=mmio_existing_leaf(physical);
@@ -3459,7 +3372,7 @@ uint64_t paging_module_unmap_page(uint64_t address,uint64_t original_alias)
     smp_flush_user_tlb();
     if(free_pt) mm_free_page(pt_phys);
     if(free_pd) mm_free_page(pd_phys);
-    raw_spin_unlock(&mmio_lock); return physical;
+    kernel_spin_unlock(&mmio_lock); return physical;
 }
 #endif
 

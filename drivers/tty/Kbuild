@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # Objects are owned by this directory; child modules own their own lists.
-obj-y := tty_io.o tty_port.o tty_buffer.o tty_ioctl.o tty_baudrate.o n_tty.o tty_jobctrl.o pty.o vt/ serial/
+obj-y := input/ pty/ serial/
 
 include $(srctree)/scripts/Makefile.module

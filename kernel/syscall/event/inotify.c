@@ -22,7 +22,7 @@ static void inotify_wake(void *context)
  */
 int64_t syscall_inotify_init(uint32_t flags)
 {
-    struct task_struct *task = sched_current_task();
+    struct task *task = sched_current_task();
     struct fsnotify_instance *instance = NULL;
     struct task_file *file = NULL;
     int fd, rc;
@@ -34,7 +34,7 @@ int64_t syscall_inotify_init(uint32_t flags)
     if (fd < 0) { fsnotify_put(instance); return fd; }
     file->kind = TASK_FILE_KIND_INOTIFY;
     file->flags = flags & IN_NONBLOCK;
-    task_fd_set_descriptor_flags(task, fd, (flags & IN_CLOEXEC) ? RELIEFOS_FD_CLOEXEC : 0);
+    file->fd_flags = (flags & IN_CLOEXEC) ? RELIEFOS_FD_CLOEXEC : 0;
     file->node.type = RELIEFOS_FS_TYPE_DEVICE;
     file->aux = (uint64_t)(uintptr_t)instance;
     return fd;
@@ -45,7 +45,7 @@ int64_t syscall_inotify_init(uint32_t flags)
  * @param out Receives the borrowed instance on success.
  * @return Zero, EBADF for an invalid descriptor, EINVAL for a different kind.
  */
-static int inotify_instance_for_fd(struct task_struct *task, int fd,
+static int inotify_instance_for_fd(struct task *task, int fd,
                                    struct fsnotify_instance **out)
 {
     struct task_file *file = task_file_for_io(task, fd);
@@ -64,7 +64,7 @@ static int inotify_instance_for_fd(struct task_struct *task, int fd,
  */
 int64_t syscall_inotify_add_watch(int fd, uint64_t pathname, uint32_t mask)
 {
-    struct task_struct *task = sched_current_task();
+    struct task *task = sched_current_task();
     struct fsnotify_instance *instance;
     struct vfs_lookup_result found = {0};
     struct fsnotify_key key;
@@ -115,7 +115,7 @@ short task_inotify_poll(const struct task_file *file)
  * @param output User pointer to an int. @return Zero, EFAULT or retry token.
  * The count is sampled only after user-page preparation, which may wait.
  */
-int64_t task_inotify_fionread(struct task_struct *task, const struct task_file *file,
+int64_t task_inotify_fionread(struct task *task, const struct task_file *file,
                              uint64_t output)
 {
     int rc = swap_prepare_user_range(task, output, sizeof(int), true);
@@ -136,7 +136,7 @@ int64_t task_inotify_fionread(struct task_struct *task, const struct task_file *
  * record. Private prerequisite contention instead preserves the head and
  * returns an accepted prefix, preventing a retry from duplicating records.
  */
-int64_t task_inotify_read(struct task_struct *task, struct task_file *file,
+int64_t task_inotify_read(struct task *task, struct task_file *file,
                           uint64_t buffer, uint64_t count)
 {
     struct fsnotify_instance *instance = (struct fsnotify_instance *)(uintptr_t)file->aux;

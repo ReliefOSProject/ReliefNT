@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include "../internal.h"
 #include "vector_internal.h"
+#include <reliefnt/kmsg.h>
 #include <reliefnt/net_udp.h>
 #include <reliefnt/net_packet.h>
 #include <reliefnt/netlink.h>
@@ -10,6 +11,30 @@
 /* Standalone vector fixtures may omit the anonymous inotify provider. */
 extern short task_inotify_poll(const struct task_file *) __attribute__((weak));
 
+/** @brief Gather a kmsg writev into one record before publishing it.
+ * @param task Borrowed caller under execution ownership.
+ * @param file Canonical kmsg open description supplying its rate limit.
+ * @param iov Imported vector. @param count Number of elements.
+ * @param length Sum of the component byte counts.
+ * @return Accepted bytes or a validation/import errno; no partial records.
+ */
+static int64_t write_kmsg_vector(struct task *task, struct task_file *file, const struct iovec *iov,
+                                  uint32_t count,uint64_t length)
+{
+    if(length>KMSG_MESSAGE_MAX)return -LINUX_EINVAL;
+    char record[KMSG_MESSAGE_MAX];
+    size_t at=0;
+    for(uint32_t i=0;i<count;++i) {
+        if(!iov[i].iov_len)continue;
+        uint64_t address=(uintptr_t)iov[i].iov_base;
+        int rc=swap_prepare_user_range(task,address,iov[i].iov_len,false);
+        if(rc==SWAP_STORAGE_CONTENDED)return KERNEL_SYSCALL_SWAP_CONTENDED;
+        if(rc || !user_range_ok(address,iov[i].iov_len))return -LINUX_EFAULT;
+        __builtin_memcpy(record+at,iov[i].iov_base,iov[i].iov_len);
+        at+=iov[i].iov_len;
+    }
+    return kmsg_write_record(record, at, &file->aux2);
+}
 /** @brief Canonicalize only ABI arguments consumed by a vector syscall.
  * @param number Native operation selector.
  * @param raw Borrowed six-register argument array.
@@ -32,7 +57,7 @@ static void regular_vector_args(uint64_t number,const uint64_t raw[6],uint64_t o
  * @return None. A mismatch invokes common queue/drain/provider cleanup before
  * new descriptor admission. Matching retries retain imported user metadata.
  */
-void task_vector_enter(struct task_struct *task,const struct trap_frame *frame)
+void task_vector_enter(struct task *task,const struct trap_frame *frame)
 {
     if(!task || !frame || !task->vector_io || frame->rax==LINUX_SYS_RT_SIGRETURN)return;
     uint64_t raw[]={frame->rdi,frame->rsi,frame->rdx,frame->r10,frame->r8,frame->r9},args[6];
@@ -47,7 +72,7 @@ void task_vector_enter(struct task_struct *task,const struct trap_frame *frame)
  * entry. No OFD reference is owned here; common admission retains its provider.
  * No allocation, I/O or graph/module lock occurs during this release.
  */
-void task_vector_cancel(struct task_struct *task)
+void task_vector_cancel(struct task *task)
 {
     if(!task)return;struct task_vector_state *state=task->vector_io;task->vector_io=NULL;kernel_free(state);
 }
@@ -57,7 +82,7 @@ void task_vector_cancel(struct task_struct *task)
  * @return Completed elements plus accepted current-element prefix, or zero
  * without a vector. Pure snapshot; no ownership change, allocation or I/O.
  */
-uint64_t task_vector_progress(const struct task_struct *task)
+uint64_t task_vector_progress(const struct task *task)
 {return task && task->vector_io ? task->vector_io->completed+(task->regular_io.active ? task->regular_io.done : 0) : 0;}
 
 /** @brief Finish one ordinary vector after all queued/kernel I/O is quiescent.
@@ -68,7 +93,7 @@ uint64_t task_vector_progress(const struct task_struct *task)
  * drains storage before freeing metadata; actual file position already tracks
  * accepted nonpositional bytes. No provider/graph/module lock spans draining.
  */
-static int64_t regular_vector_finish(struct task_struct *task,struct task_file *file,int error)
+static int64_t regular_vector_finish(struct task *task,struct task_file *file,int error)
 {
     uint64_t accepted=task_vector_progress(task);
     if(task->waiting_queue)kernel_wait_queue_remove(task->waiting_queue,task);
@@ -92,7 +117,7 @@ static int64_t regular_vector_finish(struct task_struct *task,struct task_file *
  * A daemon EAGAIN returns earlier completed elements when available.
  * No graph/module lock spans I/O.
  */
-static int64_t regular_vector_io(struct task_struct *task,struct task_file *file,uint64_t number,
+static int64_t regular_vector_io(struct task *task,struct task_file *file,uint64_t number,
                                    const uint64_t raw[6],bool writing,bool positional,uint64_t position)
 {
     if(!task || task->syscall_file!=file || task->syscall_file_number!=number)return -RELIEFOS_EBADF;
@@ -158,7 +183,7 @@ static int64_t regular_vector_io(struct task_struct *task,struct task_file *file
  * Specialized device/socket APIs preserve their own handling.
  * All backend work runs under execution ownership without graph/module locks.
  */
-int64_t syscall_vector_io(struct task_struct *task,uint64_t number,uint64_t a0,uint64_t a1,uint64_t a2,
+int64_t syscall_vector_io(struct task *task,uint64_t number,uint64_t a0,uint64_t a1,uint64_t a2,
                             uint64_t a3,uint64_t a4,uint64_t a5)
 {
     struct task_file *file = task_file_for_io(task, (int)a0);
@@ -192,16 +217,15 @@ int64_t syscall_vector_io(struct task_struct *task,uint64_t number,uint64_t a0,u
     if (positional && !current_position && (int64_t)position < 0)
         return -RELIEFOS_EINVAL;
     if (file && (file->flags & TASK_FILE_FLAG_PATH)) return -LINUX_EBADF;
-    bool regular = file && file->node.type == RELIEFOS_FS_TYPE_FILE && file->filp.f_path.mnt &&
-        !file->character_file && !task_file_is_anon(file) && !(file->flags & (TASK_FILE_FLAG_DEV_NODE | TASK_FILE_FLAG_DEV_SHM |
-                                                 TASK_FILE_FLAG_SOCKET_UNIX | TASK_FILE_FLAG_SOCKET_INET));
-    if (regular && positional_flags) {
-        struct kiocb check = {.ki_filp = &file->filp};
-        int error = kiocb_set_rw_flags(&check, positional_flags, writing);
-        if (error) return error;
-    } else if (positional_flags && !provider_readv && !provider_writev)
+    bool proc_kmsg = file && (file->node.flags & STORAGE_NODE_FLAG_PROC_KMSG);
+    if (file && (file->node.flags & STORAGE_NODE_FLAG_NSFS))
+        return writing ? -LINUX_EBADF : -LINUX_EINVAL;
+    if (positional_flags && !provider_readv && !provider_writev)
         return -RELIEFOS_EOPNOTSUPP;
-    if (!file || !(writing ? file_can_write(file) : file_can_read(file))) return -RELIEFOS_EBADF;
+    if (file ? !(writing ? file_can_write(file) : file_can_read(file)) :
+        (!task_pty_for_io(task, (int)a0) &&
+         ((uint32_t)a0 >= SCHED_TASK_STDIO_MAX ||
+          (sched_task_fds(task)->closed_stdio_mask & (1u << (uint32_t)a0))))) return -RELIEFOS_EBADF;
     if (a2 > UIO_MAXIOV) return -RELIEFOS_EINVAL;
     if (!a2) return provider_readv ? character_file_readv(file->character_file,task,file,NULL,0,
         positional && !current_position,position,positional_flags) : 0;
@@ -217,7 +241,9 @@ int64_t syscall_vector_io(struct task_struct *task,uint64_t number,uint64_t a0,u
         return task_socket_vector_user(task,file,a1,(uint32_t)a2,writing);
     }
 #endif
-    if (regular) {
+    if(file && file->node.type==RELIEFOS_FS_TYPE_FILE && file->path_ref.mount &&
+       !file->character_file && !proc_kmsg &&
+       !(file->flags&(TASK_FILE_FLAG_DEV_NODE|TASK_FILE_FLAG_DEV_SHM|TASK_FILE_FLAG_SOCKET_UNIX|TASK_FILE_FLAG_SOCKET_INET))) {
         const uint64_t raw[]={a0,a1,a2,a3,a4,a5};
         return regular_vector_io(task,file,number,raw,writing,positional && !current_position,position);
     }
@@ -256,59 +282,47 @@ int64_t syscall_vector_io(struct task_struct *task,uint64_t number,uint64_t a0,u
 #endif
         requested += iov[i].iov_len;
     }
-    if (file && (file->flags & TASK_FILE_FLAG_PIPE)) {
-        if (positional && !current_position) return -ESPIPE;
-        struct iov_iter iter;
-#ifdef CONFIG_SWAP
-        size_t left = requested > 32768 ? 32768 : requested;
-        for (size_t i = 0; i < a2 && left; ++i) {
-            size_t len = iov[i].iov_len < left ? iov[i].iov_len : left;
-            if (!len) continue;
-            int rc = swap_prepare_user_range(task, (uintptr_t)iov[i].iov_base, len, !writing);
-            if (rc) return rc;
-            left -= len;
-        }
-        if (requested > 32768) requested = 32768;
-#endif
-        iov_iter_init(&iter, writing ? ITER_SOURCE : ITER_DEST, iov, a2, requested);
-        return writing ? vfs_iter_write(&file->filp, &iter, NULL, 0) :
-                         vfs_iter_read(&file->filp, &iter, NULL, 0);
-    }
     if(provider_readv)return character_file_readv(file->character_file,task,file,iov,a2,
         positional && !current_position,position,positional_flags);
     if(provider_writev)return character_file_writev(file->character_file,task,file,iov,a2,
         positional && !current_position,position,positional_flags);
     if (!requested) return 0;
+    if (writing && task_device_is(file,STORAGE_DEV_KIND_KMSG)) {
+        if (positional && !current_position) return -LINUX_ESPIPE;
+        return write_kmsg_vector(task, file, iov,(uint32_t)a2,requested);
+    }
     if (positional && !current_position) {
         if (!file) return -RELIEFOS_EINVAL;
         if (file->node.type != RELIEFOS_FS_TYPE_FILE) return -RELIEFOS_ESPIPE;
-        saved_offset = file->filp.f_pos;
-        file->filp.f_pos = position;
+        saved_offset = file->offset;
+        file->offset = position;
         restore_position = true;
     }
     if (file && (file->flags & TASK_FILE_FLAG_SOCKET_UNIX)) {
-        if (restore_position) file->filp.f_pos = saved_offset;
+        if (restore_position) file->offset = saved_offset;
         return task_socket_vector(file, iov, (uint32_t)a2, requested, writing);
     }
     total = 0;
+    enum pty_read_phase phase = PTY_READ_FIRST;
     for (uint64_t i = 0; i < a2; ++i) {
         if (!iov[i].iov_len) continue;
         /* Once a vector copied a record, never park on a later empty vector. */
         if (total && file && file->kind == TASK_FILE_KIND_INOTIFY &&
             task_inotify_poll && !task_inotify_poll(file)) break;
+        if (total && proc_kmsg && !printk_stream_poll(NULL)) break;
         /* The vector loop already validated its request. Reuse the same
          * scalar checks without recursively allocating the large legacy
          * dispatcher frame for every iovec. */
         int64_t part = writing
             ? syscall_io_write(a0, (uintptr_t)iov[i].iov_base, iov[i].iov_len)
-            : syscall_io_read(a0, (uintptr_t)iov[i].iov_base, iov[i].iov_len);
+            : syscall_io_read_iter(a0, (uintptr_t)iov[i].iov_base, iov[i].iov_len, &phase);
         if (part < 0) {
-            if (restore_position) file->filp.f_pos = saved_offset;
+            if (restore_position) file->offset = saved_offset;
             return total ? total : part;
         }
         total += part;
-        if ((uint64_t)part < iov[i].iov_len) break;
+        if (phase == PTY_READ_CONTROL || (uint64_t)part < iov[i].iov_len) break;
     }
-    if (restore_position) file->filp.f_pos = saved_offset;
+    if (restore_position) file->offset = saved_offset;
     return total;
 }

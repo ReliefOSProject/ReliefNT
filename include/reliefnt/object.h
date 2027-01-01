@@ -5,7 +5,7 @@
 #ifndef RELIEFNT_OBJECT_H
 #define RELIEFNT_OBJECT_H
 
-#include <linux/spinlock.h>
+#include <reliefnt/lock.h>
 #include <reliefnt/types.h>
 
 #define KERNEL_OBJECT_MAX 256u
@@ -29,7 +29,7 @@ struct kernel_object_slot {
 };
 
 struct kernel_object_table {
-    raw_spinlock_t lock;
+    struct kernel_spinlock lock;
     void *objects[KERNEL_OBJECT_MAX];
     uint16_t generations[KERNEL_OBJECT_MAX];
     uint16_t types[KERNEL_OBJECT_MAX];

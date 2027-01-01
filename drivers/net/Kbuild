@@ -1,5 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
-obj-y := ethernet/ vmxnet3/ usb/
-obj-$(CONFIG_WLAN) += wireless/
+# Objects are owned by this directory; child modules own their own lists.
+obj-y := e1000/ e1000e/ i225/ r8169/ rtl8139/ vmxnet3/
+obj-$(CONFIG_QEMU_WLAN) += qemu_wlan/
+obj-$(CONFIG_IWL9000) += iwl9000/
+obj-$(CONFIG_USB_RTL8153) += rtl8153/
 
 include $(srctree)/scripts/Makefile.module

@@ -16,7 +16,7 @@
  * @return Zero, EFAULT or a private prerequisite-contention marker. Nested
  * callers do no slot I/O and retain the original checked-usercopy behavior.
  */
-static int clone_prepare_operand(struct task_struct *task,uint64_t address,uint64_t size,bool writing)
+static int clone_prepare_operand(struct task *task,uint64_t address,uint64_t size,bool writing)
 {
 #ifdef CONFIG_SWAP
     if(task && kernel_execution_is_outermost()) {
@@ -43,7 +43,7 @@ int64_t syscall_clone_prepared(const struct trap_frame *frame,uint64_t flags,
                                uint64_t child_tid,uint64_t tls)
 {
     int rc=sched_clone_validate_flags(flags,tls);if(rc)return rc;
-    struct task_struct *task=sched_current_task();
+    struct task *task=sched_current_task();
     if(flags&CLONE_PARENT_SETTID) {
         rc=clone_prepare_operand(task,parent_tid,4,true);if(rc)return rc;
         if(!user_range_writable(parent_tid,4))return -LINUX_EFAULT;
@@ -85,7 +85,7 @@ int64_t syscall_clone3(const struct trap_frame *frame, uint64_t arguments, uint6
 {
     if (size > 4096) return -LINUX_E2BIG;
     if (size < CLONE_ARGS_SIZE_VER0) return -LINUX_EINVAL;
-    struct task_struct *task=sched_current_task();
+    struct task *task=sched_current_task();
     const unsigned char *bytes=(const unsigned char *)(uintptr_t)arguments;
 #ifdef CONFIG_SWAP
     struct task_user_text snapshot={0};
@@ -143,7 +143,7 @@ int64_t syscall_clone3(const struct trap_frame *frame, uint64_t arguments, uint6
  * CAP_SYS_ADMIN, or is owned by the user scope created in the same operation.
  * UTS-only and network-only unshare retain filesystem sharing.
  */
-int64_t syscall_unshare(struct task_struct *task, uint64_t flags)
+int64_t syscall_unshare(struct task *task, uint64_t flags)
 {
     uint64_t supported = CLONE_NEWNS | CLONE_NEWUSER | CLONE_NEWUTS | CLONE_NEWNET |
         CLONE_NEWPID | CLONE_NEWIPC | CLONE_NEWCGROUP | CLONE_FS | CLONE_SYSVSEM;

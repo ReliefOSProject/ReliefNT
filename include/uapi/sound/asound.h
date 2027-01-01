@@ -9,9 +9,9 @@
 #define _UAPI__SOUND_ASOUND_H
 
 /*
- * Source: Linux v6.12 include/uapi/sound/asound.h
- * https://raw.githubusercontent.com/torvalds/linux/v6.12/include/uapi/sound/asound.h
- * SHA256: 55dfb41936b4d2b837e8ae979cca3424f1f978f28dbc87aef2d97246b8eeac45
+ * Source: Linux v6.14 include/uapi/sound/asound.h
+ * https://raw.githubusercontent.com/torvalds/linux/v6.14/include/uapi/sound/asound.h
+ * SHA256: ec647abccd554aab1ebbf77af42efac11748384f027870eb90cba974b6bcda0a
  * ReliefOS export adjustment: use the local UAPI include closure and omit
  * kernel address-space annotations from the installed user ABI.
  */
@@ -716,7 +716,7 @@ enum {
  *  Raw MIDI section - /dev/snd/midi??
  */
 
-#define SNDRV_RAWMIDI_VERSION		SNDRV_PROTOCOL_VERSION(2, 0, 4)
+#define SNDRV_RAWMIDI_VERSION		SNDRV_PROTOCOL_VERSION(2, 0, 5)
 
 enum {
 	SNDRV_RAWMIDI_STREAM_OUTPUT = 0,
@@ -728,6 +728,9 @@ enum {
 #define SNDRV_RAWMIDI_INFO_INPUT		0x00000002
 #define SNDRV_RAWMIDI_INFO_DUPLEX		0x00000004
 #define SNDRV_RAWMIDI_INFO_UMP			0x00000008
+#define SNDRV_RAWMIDI_INFO_STREAM_INACTIVE	0x00000010
+
+#define SNDRV_RAWMIDI_DEVICE_UNKNOWN		0
 
 struct snd_rawmidi_info {
 	unsigned int device;		/* RO/WR (control): device number */
@@ -740,7 +743,8 @@ struct snd_rawmidi_info {
 	unsigned char subname[32];	/* name of active or selected subdevice */
 	unsigned int subdevices_count;
 	unsigned int subdevices_avail;
-	unsigned char reserved[64];	/* reserved for future use */
+	int tied_device;		/* R: tied rawmidi device (UMP/legacy) */
+	unsigned char reserved[60];	/* reserved for future use */
 };
 
 #define SNDRV_RAWMIDI_MODE_FRAMING_MASK		(7<<0)

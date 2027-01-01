@@ -4,8 +4,6 @@
 #include <reliefnt/file_limits.h>
 #include <reliefnt/fuse.h>
 #include <reliefnt/pipe.h>
-#include <linux/gfp.h>
-#include <linux/splice.h>
 #include <reliefnt/net_udp.h>
 #include <reliefnt/net_packet.h>
 #include <reliefnt/netlink.h>
@@ -25,7 +23,7 @@ struct task_transfer_state {
     uint32_t flags, vector_count, vector_index;
     uint64_t vector_offset;
     struct iovec *vectors;
-    struct page *page;
+    struct task_pipe_page *page;
     uint8_t pipe_offsets;
 #ifdef CONFIG_SWAP
     uint8_t offsets_captured,publish_index;
@@ -48,12 +46,12 @@ static void transfer_notify(struct task_transfer_state *state)
     state->notified = true;
     if (!vfs_notify_event) return;
     if (state->number == LINUX_SYS_TEE) {
-        vfs_notify_event(&state->input->filp.f_path, IN_ACCESS);
-        vfs_notify_event(&state->output->filp.f_path, IN_MODIFY);
+        vfs_notify_event(&state->input->path_ref, IN_ACCESS);
+        vfs_notify_event(&state->output->path_ref, IN_MODIFY);
         return;
     }
-    if (state->output) vfs_notify_event(&state->output->filp.f_path, IN_MODIFY);
-    if (state->input) vfs_notify_event(&state->input->filp.f_path, IN_ACCESS);
+    if (state->output) vfs_notify_event(&state->output->path_ref, IN_MODIFY);
+    if (state->input) vfs_notify_event(&state->input->path_ref, IN_ACCESS);
 }
 
 /** @brief Release a suspended copy's kernel buffer and original descriptors.
@@ -63,7 +61,7 @@ static void transfer_notify(struct task_transfer_state *state)
  * released only when owned by this task; both references retire independently
  * even when they name the same OFD. No scheduler/graph/module lock spans I/O.
  */
-void task_transfer_cancel(struct task_struct *task)
+void task_transfer_cancel(struct task *task)
 {
     if(!task || !task->transfer_io)return;
     struct task_transfer_state *state=task->transfer_io;task->transfer_io=NULL;
@@ -73,7 +71,7 @@ void task_transfer_cancel(struct task_struct *task)
     if (state->pipe_call) {
         task_pipe_unreserve(state->input, false, task->pid);
         task_pipe_unreserve(state->output, true, task->pid);
-        if (state->page) put_page(state->page);
+        task_pipe_page_put(state->page);
     }
     if(state->locked) {
         if(state->input && state->input->io_owner==task->pid)state->input->io_owner=0;
@@ -89,7 +87,7 @@ void task_transfer_cancel(struct task_struct *task)
  * Matching meaningful argument registers keep original OFDs and copied offset
  * inputs. No allocation; common retirement may drain old I/O without locks.
  */
-void task_transfer_enter(struct task_struct *task,const struct trap_frame *frame)
+void task_transfer_enter(struct task *task,const struct trap_frame *frame)
 {
     if(!task || !frame || !task->transfer_io || frame->rax==LINUX_SYS_RT_SIGRETURN)return;
     const struct task_transfer_state *state=task->transfer_io;
@@ -106,7 +104,7 @@ void task_transfer_enter(struct task_struct *task,const struct trap_frame *frame
  * @return Zero or negative EFAULT/EINVAL. Execution-owned usercopy may fault;
  * no filesystem/module/graph lock is held and no pointer is retained as data.
  */
-static int transfer_offset(struct task_struct *task,uint64_t address,uint64_t *position)
+static int transfer_offset(struct task *task,uint64_t address,uint64_t *position)
 {
     if(!address)return 0;
 #ifdef CONFIG_SWAP
@@ -131,7 +129,7 @@ static int transfer_offset(struct task_struct *task,uint64_t address,uint64_t *p
  * retained. Namespace handles are not sendfile sources, even for count zero.
  * Matching retries use original objects after close/fd reuse.
  */
-static int transfer_begin(struct task_struct *task,bool range,const uint64_t args[6])
+static int transfer_begin(struct task *task,bool range,const uint64_t args[6])
 {
     uint64_t number=range ? LINUX_SYS_COPY_FILE_RANGE : LINUX_SYS_SENDFILE;
     struct task_transfer_state *state=task->transfer_io;
@@ -153,14 +151,14 @@ static int transfer_begin(struct task_struct *task,bool range,const uint64_t arg
     if(range && (input->node.type==RELIEFOS_FS_TYPE_DIR || output->node.type==RELIEFOS_FS_TYPE_DIR))return -EISDIR;
     if(!file_can_read(input) || !file_can_write(output))return -EBADF;
     if(input->node.type!=RELIEFOS_FS_TYPE_FILE || (input->node.flags&STORAGE_NODE_FLAG_PROC))return -EINVAL;
-    if (!range && input->filp.f_op && !(input->filp.f_mode & FMODE_CAN_READ)) return -EINVAL;
+    if(!range && (input->node.flags&STORAGE_NODE_FLAG_NSFS))return -EINVAL;
     if(range && output->node.type!=RELIEFOS_FS_TYPE_FILE)return -EINVAL;
     if(!range && output->node.type!=RELIEFOS_FS_TYPE_FILE &&
        !(output->flags&(TASK_FILE_FLAG_PIPE|TASK_FILE_FLAG_SOCKET_UNIX|TASK_FILE_FLAG_SOCKET_INET)))return -EINVAL;
     if(output->flags&RELIEFOS_O_APPEND)return range ? -EBADF : -EINVAL;
-    if(!vfs_path_node(&input->filp.f_path) ||
-       (output->node.type==RELIEFOS_FS_TYPE_FILE && !vfs_path_node(&output->filp.f_path)))return -EBADF;
-    if(range && !vfs_path_same_filesystem(&input->filp.f_path,&output->filp.f_path))return -EXDEV;
+    if(!vfs_path_node(&input->path_ref) ||
+       (output->node.type==RELIEFOS_FS_TYPE_FILE && !vfs_path_node(&output->path_ref)))return -EBADF;
+    if(range && !vfs_path_same_filesystem(&input->path_ref,&output->path_ref))return -EXDEV;
     state=kernel_malloc(sizeof(*state)+RELIEFOS_FS_IO_SLICE_BYTES);if(!state)return -ENOMEM;
     *state=(struct task_transfer_state){.range=range,.number=number,
         .input_user=args[range ? 1 : 2],.output_user=range ? args[3] : 0};
@@ -197,7 +195,7 @@ capture_offsets:
  * peer OFD is owned by another task. Provider metadata I/O is synchronous.
  * Do not apply stored-file growth limits to generated control destinations.
  */
-static int transfer_prepare(struct task_struct *task)
+static int transfer_prepare(struct task *task)
 {
     struct task_transfer_state *state=task->transfer_io;
     if(state->prepared)return 0;
@@ -205,21 +203,21 @@ static int transfer_prepare(struct task_struct *task)
         if((state->input->io_owner && state->input->io_owner!=task->pid) ||
            (state->output->io_owner && state->output->io_owner!=task->pid))return -EAGAIN;
         state->input->io_owner=state->output->io_owner=task->pid;state->locked=true;
-        if(!state->input_user)state->input_position=state->input->filp.f_pos;
-        if(!state->output_user)state->output_position=state->output->filp.f_pos;
+        if(!state->input_user)state->input_position=state->input->offset;
+        if(!state->output_user)state->output_position=state->output->offset;
     }
     if(state->input_position>INT64_MAX || state->output_position>INT64_MAX)return -EOVERFLOW;
     if(state->count>(uint64_t)INT64_MAX-state->input_position ||
        (state->output->node.type==RELIEFOS_FS_TYPE_FILE && state->count>(uint64_t)INT64_MAX-state->output_position))return -EOVERFLOW;
-    struct kstat status;
-    int rc=vfs_path_stat(&state->input->filp.f_path,&status);
+    struct linux_stat_abi status;
+    int rc=vfs_path_stat(&state->input->path_ref,&status);
     if(rc){state->waiting_io=rc==-EAGAIN && !fuse_daemon_replied_eagain(task);return rc;}
     state->waiting_io=false;
-    if(status.size<0)return -EIO;
-    uint64_t size=(uint64_t)status.size;
+    if(status.st_size<0)return -EIO;
+    uint64_t size=(uint64_t)status.st_size;
     if(state->input_position>=size)state->count=0;
     else if(state->count>size-state->input_position)state->count=size-state->input_position;
-    if(state->range && state->count && vfs_path_same_inode(&state->input->filp.f_path,&state->output->filp.f_path) &&
+    if(state->range && state->count && vfs_path_same_inode(&state->input->path_ref,&state->output->path_ref) &&
        state->output_position<state->input_position+state->count &&
        state->input_position<state->output_position+state->count)return -EINVAL;
     if(state->output->node.type==RELIEFOS_FS_TYPE_FILE &&
@@ -237,7 +235,7 @@ static int transfer_prepare(struct task_struct *task)
  * ownership is required; usercopy may fault without graph/module spinlocks.
  * This helper neither releases state nor acquires new filesystem references.
  */
-static int transfer_publish_offsets(struct task_struct *task,struct task_transfer_state *state,
+static int transfer_publish_offsets(struct task *task,struct task_transfer_state *state,
                                     bool prepare)
 {
     const uint64_t pointers[]={state->input_user,state->output_user};
@@ -275,7 +273,7 @@ static int transfer_publish_offsets(struct task_struct *task,struct task_transfe
  * pending transfer is drained before release; no user alias survives a wait.
  * Permanent errors retain the ordinary interrupted-copy EFAULT behavior.
  */
-int task_transfer_prepare_interrupt(struct task_struct *task)
+int task_transfer_prepare_interrupt(struct task *task)
 {
     if(!task || !task->transfer_io || !task->transfer_io->total)return 0;
     struct task_transfer_state *state=task->transfer_io;
@@ -296,7 +294,7 @@ int task_transfer_prepare_interrupt(struct task_struct *task)
  * output mapping removed during the wait. Drains before publication but leaves
  * original OFDs/state for common cleanup; no graph/module lock spans either.
  */
-int64_t task_transfer_interrupt(struct task_struct *task)
+int64_t task_transfer_interrupt(struct task *task)
 {
     if(!task || !task->transfer_io)return 0;
     struct task_transfer_state *state=task->transfer_io;
@@ -315,7 +313,7 @@ int64_t task_transfer_interrupt(struct task_struct *task)
  * once before offset publication, including when that publication faults.
  * Final puts run without locks.
  */
-static int64_t transfer_complete(struct task_struct *task)
+static int64_t transfer_complete(struct task *task)
 {
     struct task_transfer_state *state=task->transfer_io;
     int64_t result=state->total ? (int64_t)state->total : state->error;
@@ -330,7 +328,7 @@ static int64_t transfer_complete(struct task_struct *task)
         task->fuse_daemon_eagain=false;
 #endif
         int rc=state->output->provider_file ? vfs_file_sync(state->output->provider_file,data_only) :
-            vfs_path_sync_after_write(&state->output->filp.f_path,data_only);
+            vfs_path_sync_after_write(&state->output->path_ref,data_only);
         if(rc==-EAGAIN && !fuse_daemon_replied_eagain(task)){state->waiting_io=true;return rc;}
         state->waiting_io=false;
         if(rc)result=rc;
@@ -361,8 +359,8 @@ static int transfer_output(struct task_transfer_state *state,uint32_t *written)
     uint32_t count=state->buffered-state->consumed;*written=0;
     if(output->node.type==RELIEFOS_FS_TYPE_FILE)
         return output->provider_file ? vfs_file_write(output->provider_file,state->output_position,bytes,count,written) :
-            vfs_path_write(&output->filp.f_path,state->output_position,bytes,count,written);
-    int rc=output->flags&TASK_FILE_FLAG_PIPE ? kernel_write(&output->filp,bytes,count,NULL) :
+            vfs_path_write(&output->path_ref,state->output_position,bytes,count,written);
+    int rc=output->flags&TASK_FILE_FLAG_PIPE ? task_pipe_write(output,bytes,count) :
         output->flags&TASK_FILE_FLAG_SOCKET_UNIX ? task_socket_write(output,bytes,count) :
         task_inet_write(output,bytes,count);
     if(rc<0)return rc;
@@ -379,7 +377,7 @@ static int transfer_output(struct task_transfer_state *state,uint32_t *written)
  * for kernel-buffer safety; after a completed chunk, a 2ms fairness boundary
  * returns legal positive progress rather than imposing a fixed copy ceiling.
  */
-static int64_t transfer_run(struct task_struct *task)
+static int64_t transfer_run(struct task *task)
 {
     struct task_transfer_state *state=task->transfer_io;
     storage_set_io_async_context(false);
@@ -398,7 +396,7 @@ static int64_t transfer_run(struct task_struct *task)
             struct storage_read_cursor *cursor = direct_ext ? NULL : &state->input->read_cursor;
             rc=state->input->provider_file ?
                 vfs_file_read(state->input->provider_file,state->input_position,state->bytes,length,&read) :
-                vfs_path_read_cursor(&state->input->filp.f_path,state->input_position,state->bytes,length,&read,cursor);
+                vfs_path_read_cursor(&state->input->path_ref,state->input_position,state->bytes,length,&read,cursor);
             if (rc == -EAGAIN && !read && !fuse_daemon_replied_eagain(task)) {
                 state->waiting_io=true;
                 return rc;
@@ -413,11 +411,11 @@ static int64_t transfer_run(struct task_struct *task)
         rc=transfer_output(state,&written);
         if(written) {
             state->consumed+=written;state->total+=written;state->input_position+=written;
-            if(!state->input_user)state->input->filp.f_pos=state->input_position;
+            if(!state->input_user)state->input->offset=state->input_position;
             if(state->output->node.type==RELIEFOS_FS_TYPE_FILE) {
                 state->output_position+=written;
-                if(!state->output_user)state->output->filp.f_pos=state->output_position;
-                state->output->node=*vfs_path_node(&state->output->filp.f_path);state->output->read_cursor.valid=0;
+                if(!state->output_user)state->output->offset=state->output_position;
+                state->output->node=*vfs_path_node(&state->output->path_ref);state->output->read_cursor.valid=0;
             }
         }
         if(rc==KERNEL_SYSCALL_BLOCKED)return rc;
@@ -449,7 +447,7 @@ static int64_t transfer_run(struct task_struct *task)
  */
 int64_t syscall_sendfile(uint64_t out_fd_arg,uint64_t in_fd_arg,uint64_t offset_arg,uint64_t count_arg)
 {
-    struct task_struct *task=sched_current_task();if(!task)return -EPERM;
+    struct task *task=sched_current_task();if(!task)return -EPERM;
     uint64_t args[]={out_fd_arg,in_fd_arg,offset_arg,count_arg,0,0};
     int rc=transfer_begin(task,false,args);return rc ? rc : transfer_run(task);
 }
@@ -469,7 +467,7 @@ int64_t syscall_sendfile(uint64_t out_fd_arg,uint64_t in_fd_arg,uint64_t offset_
 int64_t syscall_copy_file_range(uint64_t in_fd_arg,uint64_t off_in_arg,uint64_t out_fd_arg,
                                    uint64_t off_out_arg,uint64_t len_arg,uint64_t flags_arg)
 {
-    struct task_struct *task=sched_current_task();if(!task)return -EPERM;
+    struct task *task=sched_current_task();if(!task)return -EPERM;
     uint64_t args[]={in_fd_arg,off_in_arg,out_fd_arg,off_out_arg,len_arg,flags_arg};
     int rc=transfer_begin(task,true,args);return rc ? rc : transfer_run(task);
 }
@@ -498,7 +496,7 @@ static bool splice_packet(const struct task_file *file)
  * @param position Required snapshot output. @return Zero, EFAULT or prerequisite contention.
  * Linux permits readable offset inputs to fail publication after the transfer.
  */
-static int splice_offset(struct task_struct *task, uint64_t address, uint64_t *position)
+static int splice_offset(struct task *task, uint64_t address, uint64_t *position)
 {
     if (!address) return 0;
     int rc = swap_prepare_user_range(task, address, sizeof(int64_t), false);
@@ -511,7 +509,7 @@ static int splice_offset(struct task_struct *task, uint64_t address, uint64_t *p
  * @param task Execution-owned transfer owner. @return Zero, errno or prerequisite contention.
  * Bounds-checks every original vector before applying MAX_RW_COUNT, without prefaulting data.
  */
-static int splice_vectors(struct task_struct *task)
+static int splice_vectors(struct task *task)
 {
     struct task_transfer_state *state = task->transfer_io;
     if (state->vectors_captured) return 0;
@@ -543,7 +541,7 @@ static int splice_vectors(struct task_struct *task)
  * @param args Meaningful register arguments, with unused registers zeroed.
  * @return Zero, errno or prerequisite contention. Retried calls reuse OFDs and imported metadata.
  */
-static int splice_begin(struct task_struct *task, uint64_t number, const uint64_t args[6])
+static int splice_begin(struct task *task, uint64_t number, const uint64_t args[6])
 {
     struct task_transfer_state *state = task->transfer_io;
     if (!state) {
@@ -590,7 +588,7 @@ static int splice_begin(struct task_struct *task, uint64_t number, const uint64_
  * @param task Execution-owned transfer owner. @return Zero or negative errno/retry.
  * Pipe offsets and descriptor rights precede type checks. No pipe reservation is held on offset waits.
  */
-static int splice_prepare(struct task_struct *task)
+static int splice_prepare(struct task *task)
 {
     struct task_transfer_state *state = task->transfer_io;
     if (state->prepared) return 0;
@@ -611,21 +609,21 @@ static int splice_prepare(struct task_struct *task)
         if (pointer) return -EINVAL;
     } else if (file->node.type != RELIEFOS_FS_TYPE_FILE &&
                !(file->flags & TASK_FILE_FLAG_DEV_BLOCK) &&
-               (!file->filp.f_op || (in_pipe ? !file->filp.f_op->splice_write :
-                                                !file->filp.f_op->splice_read))) return -EINVAL;
+               !task_device_is(file, STORAGE_DEV_KIND_ZERO) &&
+               !task_device_is(file, in_pipe ? STORAGE_DEV_KIND_NULL : STORAGE_DEV_KIND_FULL)) return -EINVAL;
     if (in_pipe && (output->flags & RELIEFOS_O_APPEND)) return -EINVAL;
     if (!splice_socket(file)) {
         if (!state->locked) {
             if (file->io_owner && file->io_owner != task->pid) return -EAGAIN;
             file->io_owner = task->pid; state->locked = true;
             if (!pointer) {
-                if (in_pipe) state->output_position = file->filp.f_pos;
-                else state->input_position = file->filp.f_pos;
+                if (in_pipe) state->output_position = file->offset;
+                else state->input_position = file->offset;
             }
         }
         uint64_t position = in_pipe ? state->output_position : state->input_position;
         if (position > INT64_MAX || state->args[4] > INT64_MAX - position) return -EINVAL;
-        if (in_pipe && !file->character_file) {
+        if (in_pipe && !task_device_is(file, STORAGE_DEV_KIND_NULL) && !task_device_is(file, STORAGE_DEV_KIND_ZERO)) {
             int rc = task_file_limit_write(task, position, &state->count, true);
             if (rc) return rc;
         }
@@ -654,13 +652,13 @@ static void splice_advance_vectors(struct task_transfer_state *state, uint32_t c
  * @param task Execution-owned vmsplice source. @return Progress, errno or an internal wait.
  * Page preparation precedes pinning. Published frames survive task exit, unmap, fork and tee.
  */
-static int64_t splice_user_to_pipe(struct task_struct *task)
+static int64_t splice_user_to_pipe(struct task *task)
 {
     struct task_transfer_state *state = task->transfer_io;
     splice_advance_vectors(state, 0);
     while (state->total < state->count) {
         int rc = task_pipe_reserve(state->output, true,
-            state->total || (state->flags & SPLICE_F_NONBLOCK));
+            state->total || (state->flags & LINUX_SPLICE_F_NONBLOCK));
         if (rc < 0) return rc;
         struct iovec *vector = &state->vectors[state->vector_index];
         uint64_t address = (uintptr_t)vector->iov_base + state->vector_offset;
@@ -669,10 +667,10 @@ static int64_t splice_user_to_pipe(struct task_struct *task)
         rc = swap_prepare_user_range(task, address, length, false);
         if (rc == SWAP_STORAGE_CONTENDED) return KERNEL_SYSCALL_SWAP_CONTENDED;
         if (rc < 0) return -EFAULT;
-        struct page *page = task_pipe_page_pin(task, address & ~4095ULL, &rc);
+        struct task_pipe_page *page = task_pipe_page_pin(task, address & ~4095ULL, &rc);
         if (!page) return rc;
         rc = task_pipe_append(state->output, page, offset, length);
-        if (rc < 0) { put_page(page); return rc; }
+        if (rc < 0) { task_pipe_page_put(page); return rc; }
         state->total += length;
         splice_advance_vectors(state, length);
     }
@@ -684,7 +682,7 @@ static int64_t splice_user_to_pipe(struct task_struct *task)
  * @param length Slice length bounded by remaining vector capacity.
  * @return Zero, EFAULT or prerequisite contention. Consume the slice only after full success.
  */
-static int splice_copy_to_vectors(struct task_struct *task, const void *bytes, uint32_t length)
+static int splice_copy_to_vectors(struct task *task, const void *bytes, uint32_t length)
 {
     struct task_transfer_state *state = task->transfer_io;
     uint32_t index = state->vector_index, copied = 0;
@@ -707,12 +705,12 @@ static int splice_copy_to_vectors(struct task_struct *task, const void *bytes, u
  * @param task Execution-owned caller. @return Zero, errno or an internal wait.
  * Reads return available progress without waiting for additional pipe writers.
  */
-static int64_t splice_pipe_to_user(struct task_struct *task)
+static int64_t splice_pipe_to_user(struct task *task)
 {
     struct task_transfer_state *state = task->transfer_io;
     while (state->total < state->count) {
         int rc = task_pipe_reserve(state->input, false,
-            state->total || (state->flags & SPLICE_F_NONBLOCK));
+            state->total || (state->flags & LINUX_SPLICE_F_NONBLOCK));
         if (rc <= 0) return rc;
         const void *bytes = NULL;
         uint32_t length = task_pipe_peek(state->input, &bytes);
@@ -735,9 +733,12 @@ static int splice_read_bytes(struct task_transfer_state *state, void *bytes, uin
 {
     struct task_file *input = state->input;
     *read = 0;
+    if (task_device_is(input, STORAGE_DEV_KIND_ZERO) || task_device_is(input, STORAGE_DEV_KIND_FULL)) {
+        __builtin_memset(bytes, 0, length); *read = length; return 0;
+    }
     if (splice_socket(input)) {
         int rc = input->flags & TASK_FILE_FLAG_SOCKET_UNIX ?
-            task_socket_splice_read(input, bytes, length, state->flags & SPLICE_F_NONBLOCK) :
+            task_socket_splice_read(input, bytes, length, state->flags & LINUX_SPLICE_F_NONBLOCK) :
             task_inet_read(input, bytes, length);
         if (rc < 0) return rc;
         *read = (uint32_t)rc; return 0;
@@ -745,7 +746,7 @@ static int splice_read_bytes(struct task_transfer_state *state, void *bytes, uin
     bool direct_ext = (input->flags & LINUX_O_DIRECT) && input->node.flags == STORAGE_NODE_FLAG_EXT_FAMILY;
     struct storage_read_cursor *cursor = direct_ext ? NULL : &input->read_cursor;
     return input->provider_file ? vfs_file_read(input->provider_file, state->input_position, bytes, length, read) :
-        vfs_path_read_cursor(&input->filp.f_path, state->input_position, bytes, length, read, cursor);
+        vfs_path_read_cursor(&input->path_ref, state->input_position, bytes, length, read, cursor);
 }
 
 /** @brief Receive one socket message into all admitted destination pipe slots.
@@ -754,28 +755,28 @@ static int splice_read_bytes(struct task_transfer_state *state, void *bytes, uin
  * of the message. Linux packet truncation uses the requested extent and available
  * slots together. Temporary pages and the receive buffer retire before a wait.
  */
-static int splice_packet_to_pipe(struct task_struct *task)
+static int splice_packet_to_pipe(struct task *task)
 {
     struct task_transfer_state *state = task->transfer_io;
-    bool nonblocking = (state->flags & SPLICE_F_NONBLOCK) || (state->output->flags & RELIEFOS_O_NONBLOCK);
+    bool nonblocking = (state->flags & LINUX_SPLICE_F_NONBLOCK) || (state->output->flags & RELIEFOS_O_NONBLOCK);
     int available = task_pipe_reserve(state->output, true, nonblocking);
     if (available < 0) return available;
     uint32_t length = state->count < (uint64_t)available ? (uint32_t)state->count : (uint32_t)available;
     uint32_t slots = (length + 4095u) / 4096u;
-    struct page **pages = kernel_malloc(slots * sizeof(*pages) + length);
+    struct task_pipe_page **pages = kernel_malloc(slots * sizeof(*pages) + length);
     if (!pages) return -ENOMEM;
     void *bytes = pages + slots;
     uint32_t allocated = 0, read = 0;
     int rc = -ENOMEM;
     for (; allocated < slots; ++allocated) {
-        pages[allocated] = alloc_page(GFP_KERNEL_ACCOUNT);
+        pages[allocated] = task_pipe_page_alloc(state->output);
         if (!pages[allocated]) goto release;
     }
     rc = splice_read_bytes(state, bytes, length, &read);
     if (read > length) { rc = -EIO; goto release; }
     for (uint32_t i = 0, copied = 0; copied < read; ++i) {
         uint32_t take = read - copied < 4096u ? read - copied : 4096u;
-        __builtin_memcpy(page_address(pages[i]), (uint8_t *)bytes + copied, take);
+        __builtin_memcpy(task_pipe_page_bytes(pages[i]), (uint8_t *)bytes + copied, take);
         int accepted = task_pipe_append(state->output, pages[i], 0, take);
         if (accepted < 0) { rc = accepted; break; }
         pages[i] = NULL;
@@ -783,7 +784,7 @@ static int splice_packet_to_pipe(struct task_struct *task)
         copied += take;
     }
 release:
-    for (uint32_t i = 0; i < allocated; ++i) if (pages[i]) put_page(pages[i]);
+    for (uint32_t i = 0; i < allocated; ++i) task_pipe_page_put(pages[i]);
     kernel_free(pages);
     return rc;
 }
@@ -792,35 +793,20 @@ release:
  * @param task Execution-owned caller. @return Zero, errno or a retained provider/pipe wait.
  * A write reservation protects the free slot while a source callback is suspended.
  */
-static int64_t splice_file_to_pipe(struct task_struct *task)
+static int64_t splice_file_to_pipe(struct task *task)
 {
     struct task_transfer_state *state = task->transfer_io;
     if (splice_packet(state->input)) return splice_packet_to_pipe(task);
-    bool nonblocking = (state->flags & SPLICE_F_NONBLOCK) || (state->output->flags & RELIEFOS_O_NONBLOCK);
+    bool nonblocking = (state->flags & LINUX_SPLICE_F_NONBLOCK) || (state->output->flags & RELIEFOS_O_NONBLOCK);
     uint64_t started = time_work_counter_us();
     while (state->total < state->count) {
         int rc = task_pipe_reserve(state->output, true, nonblocking || state->total);
         if (rc < 0) return rc;
-        if (state->input->filp.f_op && state->input->filp.f_op->splice_read) {
-            struct pipe_inode_info *pipe = get_pipe_info(&state->output->filp, true);
-            if (!pipe) return -EINVAL;
-            loff_t pos = state->input_position;
-            pipe_lock(pipe);
-            ssize_t n = vfs_splice_read(&state->input->filp, &pos, pipe,
-                                        state->count - state->total, state->flags);
-            pipe_unlock(pipe);
-            if (n > 0) {
-                state->total += n;
-                state->input_position = pos;
-                if (!state->input_user) state->input->filp.f_pos = pos;
-            }
-            return n < 0 ? n : 0;
-        }
-        if (!state->page) state->page = alloc_page(GFP_KERNEL_ACCOUNT);
+        if (!state->page) state->page = task_pipe_page_alloc(state->output);
         if (!state->page) return -ENOMEM;
         uint32_t length = state->count - state->total < 4096 ? (uint32_t)(state->count - state->total) : 4096u;
         uint32_t read = 0;
-        rc = splice_read_bytes(state, page_address(state->page), length, &read);
+        rc = splice_read_bytes(state, task_pipe_page_bytes(state->page), length, &read);
         if (read > length) return -EIO;
         if (rc == -EAGAIN && read) storage_drain_task_io(task->pid);
         state->waiting_io = rc == -EAGAIN && !read &&
@@ -829,9 +815,10 @@ static int64_t splice_file_to_pipe(struct task_struct *task)
             int accepted = task_pipe_append(state->output, state->page, 0, read);
             if (accepted < 0) return accepted;
             state->page = NULL; state->total += read;
-            if (!splice_socket(state->input)) {
+            if (!splice_socket(state->input) && !task_device_is(state->input, STORAGE_DEV_KIND_ZERO) &&
+                !task_device_is(state->input, STORAGE_DEV_KIND_FULL)) {
                 state->input_position += read;
-                if (!state->input_user) state->input->filp.f_pos = state->input_position;
+                if (!state->input_user) state->input->offset = state->input_position;
             }
         }
         if (rc || !read || read < length || splice_socket(state->input) || time_work_counter_us() - started >= 2000) return rc;
@@ -847,6 +834,9 @@ static int splice_write_page(struct task_transfer_state *state, const void *byte
 {
     struct task_file *output = state->output;
     *written = 0;
+    if (task_device_is(output, STORAGE_DEV_KIND_NULL) || task_device_is(output, STORAGE_DEV_KIND_ZERO)) {
+        *written = length; return 0;
+    }
     if (splice_socket(output)) {
         int rc = output->flags & TASK_FILE_FLAG_SOCKET_UNIX ?
             task_socket_write(output, bytes, length) : task_inet_write(output, bytes, length);
@@ -855,7 +845,7 @@ static int splice_write_page(struct task_transfer_state *state, const void *byte
         *written = (uint32_t)rc; return 0;
     }
     return output->provider_file ? vfs_file_write(output->provider_file, state->output_position, bytes, length, written) :
-        vfs_path_write(&output->filp.f_path, state->output_position, bytes, length, written);
+        vfs_path_write(&output->path_ref, state->output_position, bytes, length, written);
 }
 
 /** @brief Send up to sixteen pipe slices as one packet-preserving socket message.
@@ -887,28 +877,15 @@ static int splice_write_packet(struct task_transfer_state *state, uint32_t *leng
  * @param task Execution-owned caller. @return Zero, errno or a retained provider/stream wait.
  * Source bytes and page owners retire only after accepted output, including short writes.
  */
-static int64_t splice_pipe_to_file(struct task_struct *task)
+static int64_t splice_pipe_to_file(struct task *task)
 {
     struct task_transfer_state *state = task->transfer_io;
-    bool nonblocking = (state->flags & SPLICE_F_NONBLOCK) || (state->input->flags & RELIEFOS_O_NONBLOCK);
+    bool nonblocking = (state->flags & LINUX_SPLICE_F_NONBLOCK) || (state->input->flags & RELIEFOS_O_NONBLOCK);
     bool packet = splice_packet(state->output);
     uint64_t started = time_work_counter_us();
     while (state->total < state->count) {
         int rc = task_pipe_reserve(state->input, false, nonblocking || state->total);
         if (rc <= 0) return rc;
-        if (state->output->filp.f_op && state->output->filp.f_op->splice_write) {
-            struct pipe_inode_info *pipe = get_pipe_info(&state->input->filp, true);
-            if (!pipe) return -EINVAL;
-            loff_t pos = state->output_position;
-            ssize_t n = state->output->filp.f_op->splice_write(pipe, &state->output->filp,
-                                        &pos, state->count - state->total, state->flags);
-            if (n > 0) {
-                state->total += n;
-                state->output_position = pos;
-                if (!state->output_user) state->output->filp.f_pos = pos;
-            }
-            return n < 0 ? n : 0;
-        }
         const void *bytes = NULL;
         uint32_t length = task_pipe_peek(state->input, &bytes);
         if (length > state->count - state->total) length = (uint32_t)(state->count - state->total);
@@ -924,10 +901,11 @@ static int64_t splice_pipe_to_file(struct task_struct *task)
         if (written) {
             task_pipe_consume(state->input, written);
             state->total += written;
-            if (!splice_socket(state->output)) {
+            if (!splice_socket(state->output) && !task_device_is(state->output, STORAGE_DEV_KIND_NULL) &&
+                !task_device_is(state->output, STORAGE_DEV_KIND_ZERO)) {
                 state->output_position += written;
-                if (!state->output_user) state->output->filp.f_pos = state->output_position;
-                if (vfs_path_node(&state->output->filp.f_path)) state->output->node = *vfs_path_node(&state->output->filp.f_path);
+                if (!state->output_user) state->output->offset = state->output_position;
+                if (vfs_path_node(&state->output->path_ref)) state->output->node = *vfs_path_node(&state->output->path_ref);
                 state->output->read_cursor.valid = 0;
             }
         }
@@ -940,7 +918,7 @@ static int64_t splice_pipe_to_file(struct task_struct *task)
  * @param task Execution-owned caller. @return Linux result, errno or retained kernel wait.
  * Final EAGAIN retires state. Storage waits retain state for entry classification.
  */
-static int64_t splice_run(struct task_struct *task)
+static int64_t splice_run(struct task *task)
 {
     struct task_transfer_state *state = task->transfer_io;
     storage_set_io_async_context(false);
@@ -951,7 +929,7 @@ static int64_t splice_run(struct task_struct *task)
         if (state->number == LINUX_SYS_VMSPLICE)
             rc = state->output ? splice_user_to_pipe(task) : splice_pipe_to_user(task);
         else if ((state->input->flags & TASK_FILE_FLAG_PIPE) && (state->output->flags & TASK_FILE_FLAG_PIPE)) {
-            bool nonblocking = (state->flags & SPLICE_F_NONBLOCK) ||
+            bool nonblocking = (state->flags & LINUX_SPLICE_F_NONBLOCK) ||
                 ((state->input->flags | state->output->flags) & RELIEFOS_O_NONBLOCK);
             rc = task_pipe_link(state->input, state->output, (uint32_t)state->count, nonblocking, state->number == LINUX_SYS_TEE);
             if (rc > 0) { state->total = (uint64_t)rc; rc = 0; }
@@ -977,9 +955,9 @@ int64_t syscall_splice(uint64_t number, uint64_t a0, uint64_t a1, uint64_t a2,
 {
     if (number == LINUX_SYS_SPLICE && !a4) return 0;
     uint32_t flags = (uint32_t)(number == LINUX_SYS_SPLICE ? a5 : a3);
-    if (flags & ~SPLICE_F_ALL) return -EINVAL;
+    if (flags & ~LINUX_SPLICE_F_ALL) return -EINVAL;
     if (number == LINUX_SYS_TEE && !a2) return 0;
-    struct task_struct *task = sched_current_task();
+    struct task *task = sched_current_task();
     if (!task) return -EPERM;
     uint64_t args[] = {a0, a1, a2, a3, number == LINUX_SYS_SPLICE ? a4 : 0, number == LINUX_SYS_SPLICE ? a5 : 0};
     if (task->transfer_io && (task->transfer_io->number != number ||

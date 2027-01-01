@@ -14,6 +14,7 @@
 #include <reliefnt/arch.h>
 #include <reliefnt/coredump.h>
 #include <reliefnt/smp.h>
+#include <reliefnt/futex.h>
 #include <reliefnt/fuse.h>
 #include <reliefnt/wait.h>
 #include <reliefnt/lock.h>
@@ -28,10 +29,10 @@
 #include <reliefnt/storage.h>
 #ifdef CONFIG_SWAP
 /** @brief Cancel an interrupted fork's scalar-only private reclaim state. */
-extern void sched_fork_reclaim_cancel(struct task_struct *) __attribute__((weak));
+extern void sched_fork_reclaim_cancel(struct task *) __attribute__((weak));
 #endif
 
-static struct kernel_signal_action *signal_action(struct task_struct *task, int sig)
+static struct kernel_signal_action *signal_action(struct task *task, int sig)
 {
     if (!task || sig <= 0 || sig >= LINUX_NSIG) return NULL;
     return &sched_task_actions(task)[sig];
@@ -107,7 +108,7 @@ static bool signal_coredump(int sig)
  * @param frame Live or saved user context, nullable outside signal delivery.
  * @param info Delivered siginfo, nullable outside signal delivery.
  */
-static void signal_default_action(struct task_struct *task, int sig,
+static void signal_default_action(struct task *task, int sig,
                                   const struct trap_frame *frame, const struct linux_siginfo *info)
 {
     if (!task || task->state == TASK_EXITED) return;
@@ -133,7 +134,7 @@ static void signal_default_action(struct task_struct *task, int sig,
             coredump_start(task, frame, info);
         task->exit_signal = (uint32_t)sig;
         {
-            struct task_struct *leader = sched_find(sched_task_tgid(task));
+            struct task *leader = sched_find(sched_task_tgid(task));
             if (leader) leader->exit_signal = (uint32_t)sig;
             sched_exit_group(sched_task_tgid(task), (uint64_t)(128 + sig));
         }
@@ -141,7 +142,7 @@ static void signal_default_action(struct task_struct *task, int sig,
     }
 }
 
-int kernel_signal_set_action(struct task_struct *task, int signal_number,
+int kernel_signal_set_action(struct task *task, int signal_number,
                              uint64_t handler, uint64_t mask, uint32_t flags,
                              uint64_t restorer,
                              struct kernel_signal_action *previous)
@@ -170,7 +171,7 @@ int kernel_signal_set_action(struct task_struct *task, int signal_number,
     return 0;
 }
 
-int kernel_signal_queue_task(struct task_struct *task, int signal_number)
+int kernel_signal_queue_task(struct task *task, int signal_number)
 {
     return kernel_signal_queue_task_info(task, signal_number, NULL);
 }
@@ -182,7 +183,7 @@ int kernel_signal_queue_task(struct task_struct *task, int signal_number)
  * @param info Native signal payload, or NULL for a kernel-generated signal.
  * @return Zero on success, negative errno for invalid target or exhausted RT queue.
  */
-int kernel_signal_queue_task_info(struct task_struct *task, int signal_number,
+int kernel_signal_queue_task_info(struct task *task, int signal_number,
                                   const struct linux_siginfo *info)
 {
     struct kernel_signal_action *action;
@@ -254,7 +255,7 @@ int kernel_signal_queue_task_info(struct task_struct *task, int signal_number,
  * their instruction when appropriate.
  * Drains and final resource puts require no scheduler/graph/module spinlock.
  */
-static int signal_setup_frame(struct task_struct *task, int sig,
+static int signal_setup_frame(struct task *task, int sig,
                               struct kernel_signal_action *action,
                               struct trap_frame *frame, const struct linux_siginfo *info)
 {
@@ -363,7 +364,7 @@ static int signal_setup_frame(struct task_struct *task, int sig,
         }
         if (task->waiting_queue) kernel_wait_queue_remove(task->waiting_queue, task);
         syscall_record_lock_cancel(task);
-        if (nr == __NR_futex || nr == __NR_futex_wait || nr == __NR_futex_waitv) futex_cancel_wait(task);
+        if (nr == __NR_futex || nr == __NR_futex_wait) futex_cancel_wait(task);
         if (nr == __NR_rt_sigtimedwait) {
             task->sigwait_deadline = task->sigwait_mask = 0;
             task->sigwait_active = 0;
@@ -452,7 +453,7 @@ static int signal_setup_frame(struct task_struct *task, int sig,
  * If this interrupted task owns an actual provider request, drain it before
  * retrying page-in; the existing signal settlement still owns its staged data.
  */
-static int signal_prepare_range(struct task_struct *task, uint64_t address, uint64_t size,
+static int signal_prepare_range(struct task *task, uint64_t address, uint64_t size,
                                 bool write_access)
 {
     int ret = swap_prepare_user_range(task, address, size, write_access);
@@ -471,7 +472,7 @@ static int signal_prepare_range(struct task_struct *task, uint64_t address, uint
  * @param frame Original saved frame. @return Prerequisite or ordinary error.
  * Invalid destinations keep the existing late-copy failure behavior.
  */
-static int signal_prepare_frame(struct task_struct *task, struct kernel_signal_action *action,
+static int signal_prepare_frame(struct task *task, struct kernel_signal_action *action,
                                 const struct trap_frame *frame)
 {
     if (!action->restorer) return 0;
@@ -503,7 +504,7 @@ static int signal_prepare_frame(struct task_struct *task, struct kernel_signal_a
     return ret;
 }
 
-static int signal_deliver_pending_locked(struct task_struct *task, struct trap_frame *frame,
+static int signal_deliver_pending_locked(struct task *task, struct trap_frame *frame,
                                          bool prepare)
 {
     struct kernel_signal_action *action;
@@ -527,7 +528,7 @@ static int signal_deliver_pending_locked(struct task_struct *task, struct trap_f
     }
     /* A completed PI acquisition owns its user lock word. Consume the result
      * before a handler can enter another mutex operation on this thread. */
-    if (task->restart_syscall && task->futex_pi && !__atomic_load_n(&task->futex_result, __ATOMIC_ACQUIRE))
+    if (task->restart_syscall && task->futex_pi && task->futex_state == 2)
         return 0;
     /* signalfd_dequeue checks its queue before signal_pending after a wakeup.
      * Our parked syscall must regain control before return-to-user delivery. */
@@ -614,7 +615,7 @@ static int signal_deliver_pending_locked(struct task_struct *task, struct trap_f
  * @param frame Saved native x86-64 user register frame to update.
  * @return One for a handler frame, zero for no handler, or a negative stack-copy error.
  */
-int kernel_signal_deliver_pending(struct task_struct *task, struct trap_frame *frame)
+int kernel_signal_deliver_pending(struct task *task, struct trap_frame *frame)
 {
     uint64_t flags;
     kernel_execution_lock_irqsave(&flags);
@@ -629,7 +630,7 @@ int kernel_signal_deliver_pending(struct task_struct *task, struct trap_frame *f
  * terminal preparation error. Accepted work keeps caught signals queued;
  * default fatal, stop, continue and ignored actions remain effective.
  */
-int kernel_signal_deliver_pending_outer(struct task_struct *task, struct trap_frame *frame)
+int kernel_signal_deliver_pending_outer(struct task *task, struct trap_frame *frame)
 {
     if (!kernel_execution_is_outermost()) return -EDEADLK;
 #ifdef CONFIG_SWAP
@@ -665,7 +666,7 @@ int kernel_signal_deliver_pending_outer(struct task_struct *task, struct trap_fr
     return signal_deliver_pending_locked(task, frame, true);
 }
 
-void kernel_signal_force_fault(struct task_struct *task, int sig, int code, uint64_t address)
+void kernel_signal_force_fault(struct task *task, int sig, int code, uint64_t address)
 {
     uint64_t flags, bit = 1ULL << (sig - 1);
     kernel_execution_lock_irqsave(&flags);
@@ -680,7 +681,7 @@ void kernel_signal_force_fault(struct task_struct *task, int sig, int code, uint
     kernel_execution_unlock_irqrestore(flags);
 }
 
-int64_t kernel_signal_rt_sigreturn(struct task_struct *task, struct trap_frame *frame)
+int64_t kernel_signal_rt_sigreturn(struct task *task, struct trap_frame *frame)
 {
     struct linux_rt_sigframe user_frame;
     uint8_t fpstate[RELIEFNT_FPU_STATE_MAX_SIZE + 4u] __attribute__((aligned(64)));
@@ -792,7 +793,7 @@ int64_t kernel_signal_rt_sigreturn(struct task_struct *task, struct trap_frame *
     return 0;
 }
 
-void kernel_signal_reset_handlers(struct task_struct *task)
+void kernel_signal_reset_handlers(struct task *task)
 {
     if (!task) return;
     task->signal_stack_base = 0;
@@ -810,7 +811,7 @@ void kernel_signal_reset_handlers(struct task_struct *task)
     task->sigsuspend_active = 0;
 }
 
-void kernel_signal_state_snapshot(const struct task_struct *task,
+void kernel_signal_state_snapshot(const struct task *task,
                                   struct kernel_signal_action actions[KERNEL_SIGNAL_ACTION_MAX],
                                   uint64_t *pending, uint64_t *blocked,
                                   uint64_t *ignored)

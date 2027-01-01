@@ -1,4 +1,0 @@
-# SPDX-License-Identifier: Apache-2.0
-obj-y := apic/ acpi/ rtc.o reboot.o
-
-include $(srctree)/scripts/Makefile.module

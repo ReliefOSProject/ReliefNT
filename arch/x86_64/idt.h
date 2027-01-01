@@ -5,7 +5,7 @@
 #ifndef RELIEFNT_X86_64_IDT_H
 #define RELIEFNT_X86_64_IDT_H
 
-struct task_struct;
+struct task;
 struct trap_frame;
 
 /**
@@ -27,11 +27,11 @@ void idt_load(void);
  * @param frame Interrupted register state, including the CPU error code and user iret frame.
  * @return The task selected by the existing user-return scheduler, or NULL if it cannot select one.
  */
-struct task_struct *general_protection_dispatch(struct trap_frame *frame);
+struct task *general_protection_dispatch(struct trap_frame *frame);
 
 /** @brief Deliver a user breakpoint from the hardware's post-instruction frame.
  * @param frame Saved vector-3 registers and user iret frame.
  * @return The task selected for user return, or NULL on invalid scheduling. */
-struct task_struct *breakpoint_dispatch(struct trap_frame *frame);
+struct task *breakpoint_dispatch(struct trap_frame *frame);
 
 #endif

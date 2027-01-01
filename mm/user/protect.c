@@ -37,14 +37,14 @@ static void task_release_retired_leaves(struct retired_user_leaf *retired,unsign
  * @return None. Backed leaves are traversed sparsely in bounded batches;
  *         each batch is synchronously retired before its owners are released.
  */
-void task_unmap_pages(struct task_struct *task, uint64_t start, uint64_t end)
+void task_unmap_pages(struct task *task, uint64_t start, uint64_t end)
 {
     uint64_t cursor = start;
     struct retired_user_leaf retired[32];
     unsigned count = 0;
     bool invalidated = false;
     if (!task || start >= end) return;
-    struct mm_struct *as = sched_task_as(task);
+    struct address_space *as = sched_task_as(task);
     while (cursor < end) {
         uint64_t page;
         uint64_t flags;
@@ -91,7 +91,7 @@ void task_unmap_pages(struct task_struct *task, uint64_t start, uint64_t end)
  */
 int64_t syscall_mm_mprotect(uint64_t addr, uint64_t len, uint64_t prot)
 {
-    struct task_struct *task = sched_current_task();
+    struct task *task = sched_current_task();
     uint64_t mapped_len;
     uint64_t end;
     if (!task || task->kind != TASK_KIND_USER || (addr & (PAGE_SIZE - 1ULL))) {
@@ -103,7 +103,7 @@ int64_t syscall_mm_mprotect(uint64_t addr, uint64_t len, uint64_t prot)
     if (prot & ~(uint64_t)(LINUX_PROT_READ | LINUX_PROT_WRITE | LINUX_PROT_EXEC)) {
         return -RELIEFOS_EINVAL;
     }
-    struct mm_struct *as = sched_task_as(task);
+    struct address_space *as = sched_task_as(task);
     end = addr + mapped_len;
     /* Validate every page first. Linux permits mprotect to cover adjacent
      * VMAs with different attributes, but rejects a range containing a hole. */
@@ -248,7 +248,8 @@ int64_t syscall_mm_mprotect(uint64_t addr, uint64_t len, uint64_t prot)
             storage_inode_retain(left->inode);
             if (left->device_mapping) (void)device_mapping_get(left->device_mapping);
             left->end = cursor;
-            device_vma_open(left);
+            if (left->device_mapping)
+                left->device_physical = device_mapping_physical(left->device_mapping,left->device_map_offset);
         }
         if (piece_end < original.end) {
             struct task_vma *right = task_vma_free_slot(task);
@@ -260,7 +261,8 @@ int64_t syscall_mm_mprotect(uint64_t addr, uint64_t len, uint64_t prot)
             if (right->device_mapping) (void)device_mapping_get(right->device_mapping);
             right->start = piece_end;
             if(right->device_mapping)right->device_map_offset=original.device_map_offset+piece_end-original.start;
-            device_vma_open(right);
+            if (right->device_mapping)
+                right->device_physical = device_mapping_physical(right->device_mapping,right->device_map_offset);
             if (right->flags & TASK_VMA_FLAG_FILE) {
                 right->file_offset += piece_end - original.start;
             }
@@ -270,6 +272,7 @@ int64_t syscall_mm_mprotect(uint64_t addr, uint64_t len, uint64_t prot)
         vma->end = piece_end;
         if (vma->device_mapping) {
             vma->device_map_offset=original.device_map_offset+cursor-original.start;
+            vma->device_physical=device_mapping_physical(vma->device_mapping,vma->device_map_offset);
         }
         if (vma->flags & TASK_VMA_FLAG_FILE) {
             vma->file_offset += cursor - original.start;
@@ -289,7 +292,7 @@ int64_t syscall_mm_mprotect(uint64_t addr, uint64_t len, uint64_t prot)
  */
 int64_t syscall_mm_munmap(uint64_t addr, uint64_t len)
 {
-    struct task_struct *task = sched_current_task();
+    struct task *task = sched_current_task();
     uint64_t mapped_len;
     uint64_t start = addr;
     uint64_t end;
@@ -368,6 +371,8 @@ int64_t syscall_mm_munmap(uint64_t addr, uint64_t len)
         } else if (remove_start == original.start) {
             vma->start = remove_end;
             if(vma->device_mapping)vma->device_map_offset=original.device_map_offset+remove_end-original.start;
+            if (vma->device_mapping)
+                vma->device_physical = device_mapping_physical(vma->device_mapping,vma->device_map_offset);
             if (vma->flags & TASK_VMA_FLAG_FILE) {
                 vma->file_offset += remove_end - original.start;
             }
@@ -385,7 +390,8 @@ int64_t syscall_mm_munmap(uint64_t addr, uint64_t len)
             if (right->device_mapping) (void)device_mapping_get(right->device_mapping);
             right->start = remove_end;
             if(right->device_mapping)right->device_map_offset=original.device_map_offset+remove_end-original.start;
-            device_vma_open(right);
+            if (right->device_mapping)
+                right->device_physical = device_mapping_physical(right->device_mapping,right->device_map_offset);
             if (right->flags & TASK_VMA_FLAG_FILE) {
                 right->file_offset += remove_end - original.start;
             }

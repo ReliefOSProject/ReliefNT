@@ -1,5 +1,4 @@
 /* SPDX-License-Identifier: Apache-2.0 */
-#include <reliefnt/lock.h>
 #include "../../block/core/storage_internal.h"
 #include <linux/errno.h>
 

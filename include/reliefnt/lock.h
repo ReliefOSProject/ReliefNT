@@ -1,11 +1,50 @@
 /*
- * Recursive execution ownership and admission of concurrent readers.
+ * ReliefOS kernel synchronization primitives.
+ * Provides interrupt-safe spin locks for short non-sleeping critical sections.
  */
 #ifndef RELIEFNT_LOCK_H
 #define RELIEFNT_LOCK_H
 
 #include <reliefnt/types.h>
 
+struct kernel_spinlock {
+    volatile uint32_t state;
+};
+
+#define KERNEL_SPINLOCK_INIT { 0u }
+
+/** @brief Initialize an exclusively owned, unpublished lock to unlocked.
+ * @param lock Caller-owned lock storage; NULL is ignored. No wait/allocation;
+ * must not reset an active lock or one reachable by another CPU/IRQ.
+ */
+void kernel_spin_init(struct kernel_spinlock *lock);
+/** @brief Acquire CPU-wide exclusion while polling required TLB progress.
+ * @param lock Stable shared lock, nullable no-op. Nonrecursive; caller controls
+ * IRQ exclusion and lock order, never waits on an IRQ that needs this lock.
+ * No scheduling/allocation or ownership transfer; release on the same path.
+ */
+void kernel_spin_lock(struct kernel_spinlock *lock);
+/** @brief Publish prior protected accesses before relinquishing lock ownership.
+ * @param lock Stable lock owned by this execution context, NULL accepted.
+ * No wait/allocation/IRQ change; does not release unrelated lifetime references.
+ */
+void kernel_spin_unlock(struct kernel_spinlock *lock);
+uint64_t kernel_irq_save(void);
+void kernel_irq_restore(uint64_t flags);
+/** @brief Disable local interrupts and acquire one nonrecursive spinlock.
+ * @param lock Stable shared lock, nullable no-op. @param flags Optional saved IRQ output.
+ * IRQ/task safe; preserves the caller's original IRQ state and never schedules
+ * or allocates. Caller controls lock order, holds no recursive instance and
+ * releases on the same context with kernel_spin_unlock_irqrestore.
+ */
+void kernel_spin_lock_irqsave(struct kernel_spinlock *lock, uint64_t *flags);
+/** @brief Release a spinlock before restoring the matching caller IRQ state.
+ * @param lock Borrowed lock held by this context, nullable.
+ * @param flags Exact IRQ state from its matching acquisition.
+ * IRQ/task safe, no allocation, wait or resource-reference transfer. Restoring
+ * enabled IRQs occurs only after protected accesses have been published.
+ */
+void kernel_spin_unlock_irqrestore(struct kernel_spinlock *lock, uint64_t flags);
 /**
  * @brief Acquire recursive execution ownership with FIFO admission and local IRQs masked.
  * @param flags Optional writable original IRQ-state output, paired with the matching unlock.

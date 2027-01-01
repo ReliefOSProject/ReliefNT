@@ -10,40 +10,26 @@
 #include <reliefnt/trap.h>
 #include <reliefnt/types.h>
 #include <reliefnt/eevdf.h>
-#include <linux/pid_namespace.h>
-#include <linux/ipc_namespace.h>
-#include <linux/cgroup.h>
+#include <reliefnt/pid_namespace.h>
+#include <reliefnt/ipc_namespace.h>
+#include <reliefnt/cgroup_namespace.h>
 #include <reliefnt/heap.h>
 #include <reliefos/auth_abi.h>
 #include <reliefnt/elf.h>
-#include <linux/fs.h>
-#include <uapi/linux/magic.h>
 #include <linux/resource.h>
 #include <linux/time.h>
 #include <linux/uio.h>
-#include <linux/cred_types.h>
+#include <linux/capability.h>
 #include <linux/sem.h>
-#include <linux/rbtree_types.h>
-#include <linux/spinlock_types_raw.h>
-#include <linux/spinlock_types.h>
-#include <linux/nsproxy.h>
-#include <linux/sched/prio.h>
 
-struct rt_mutex_waiter;
-struct futex_q;
-struct rt_rq;
-struct sched_rt_entity {
-    struct list_head run_list;
-    unsigned long timeout;
-    unsigned long watchdog_stamp;
-    unsigned int time_slice;
-    unsigned short on_rq, on_list;
-    struct sched_rt_entity *back;
-    struct rt_rq *rt_rq;
-};
-
+struct audio_file;
+struct audio_control_file;
+struct audio_oss_file;
+struct audio_mixer_file;
+struct drm_file;
+struct drm_prime_file;
 struct task_epoll_watch;
-struct pid;
+struct task_identity;
 struct cgroup;
 struct vfs_exec_source;
 struct task_transfer_state;
@@ -54,10 +40,13 @@ struct core_dump;
 #define SCHED_TASK_NAME_LEN 32u
 /* Initial task-table capacity; the scheduler grows beyond this value. */
 #define SCHED_TASK_MAX 64u
+#define SCHED_TASK_FILE_MAX 64u
 /* Linux-compatible initial soft RLIMIT_NOFILE; never an enumeration ceiling. */
 #define SCHED_TASK_NOFILE_DEFAULT 1024u
+#define SCHED_NR_OPEN 1048576u
+#define SCHED_TASK_STDIO_MAX 3u
 /* An OFD diagnostic label must fit a NAME_MAX anonymous label plus slash,
- * deleted suffix and NUL. Object lookup/lifetime uses f_path, not this text. */
+ * deleted suffix and NUL. Object lookup/lifetime uses path_ref, not this text. */
 #define SCHED_TASK_FILE_PATH_LEN ((RELIEFOS_FS_PATH_LEN > VFS_NAME_MAX + sizeof("/ (deleted)")) ? \
     RELIEFOS_FS_PATH_LEN : VFS_NAME_MAX + sizeof("/ (deleted)"))
 /* Linux MAX_ARG_STRINGS / MAX_ARG_STRLEN; the total budget follows RLIMIT_STACK. */
@@ -110,6 +99,9 @@ struct task_vma {
     uint64_t end;
     uint64_t file_offset;
     uint64_t file_limit;
+    /* First physical page of device-backed mappings (shmem, framebuffer, provider);
+     * zero for ordinary file and anonymous mappings. */
+    uint64_t device_physical;
     struct storage_node file_node;
     struct storage_inode_ref *inode;
     struct device_mapping *device_mapping;
@@ -122,10 +114,11 @@ struct task_vma {
     struct vfs_exec_source *exec_source;
     struct sysv_shm_attachment *sysv_shm_attachment;
     uint64_t device_map_offset;
-    void *device_private_data;
 };
 
 struct task_file {
+    struct task_file *description;
+    uint32_t references;
     uint32_t used;
     uint32_t scm_references;
     uint32_t scm_gc_seen;
@@ -135,8 +128,9 @@ struct task_file {
     struct reliefos_permissions socket_permissions; /* Anonymous inode; not the bind path. */
     struct linux_timespec socket_ctime;
     uint32_t flags;
+    uint32_t fd_flags;
     uint32_t flock_type;
-    uint64_t record_lock_owner; /* Opaque OFD lock serial. */
+    uint64_t record_lock_owner; /* Stable OFD lock serial, preserved on promotion. */
     uint32_t kind;
     /* Captured OFD rights survive dup/fork and SCM_RIGHTS transfer. */
     uint64_t landlock_denied;
@@ -145,30 +139,65 @@ struct task_file {
     struct task_epoll_watch *epoll_watches;
     struct storage_node node;
     struct storage_inode_ref *inode;
+    /* Canonical OFD owns one mount/dentry pair, independent of its display name. */
+    struct vfs_path path_ref;
+    struct block_device_ref block_ref; /* Canonical OFD owns exact native device/code. */
     struct vfs_open_file *provider_file; /* Optional state shared by this canonical OFD. */
     struct character_file *character_file; /* Exact character provider owned once per canonical OFD. */
 #ifdef CONFIG_FUSE_FS
     struct fuse_connection *fuse_connection; /* Owned by an open /dev/fuse description. */
 #endif
     bool inode_write_access; /* One writable lease per canonical OFD. */
-    bool mount_write_access; /* Writer charge against f_path's attachment. */
+    bool mount_write_access; /* Writer charge against path_ref's attachment. */
     bool notify_open; /* OPEN was published for this OFD; emit CLOSE only once. */
-    struct file filp;
-    struct inode file_inode;
+    uint64_t offset;
     uint64_t aux;
+    /* Device state such as the evdev EVIOCGRAB token or kmsg rate window. */
     uint64_t aux2;
     uint64_t eventfd_read_generation;
     uint64_t eventfd_write_generation;
+    /* Standard PCM device state owned by the open file description. */
+    struct audio_file *audio_file;
+    /* ALSA control state owned by the open file description. */
+    struct audio_control_file *audio_control_file;
+    /* OSS /dev/dsp state owned by the open file description. */
+    struct audio_oss_file *audio_oss_file;
+    /* OSS /dev/mixer state owned by the open file description. */
+    struct audio_mixer_file *audio_mixer_file;
+    /* ALSA /dev/snd/timer state owned by the open file description. */
+    struct audio_timer_file *audio_timer_file;
+    /* DRM primary-node state owned by the open file description. */
+    struct drm_file *drm_file;
+    /* Same-device PRIME buffer metadata owned by the file description. */
+    struct drm_prime_file *drm_prime_file;
+    uint64_t drm_prime_ino;
+    uint64_t drm_prime_size;
+    uint32_t drm_prime_uid;
+    uint32_t drm_prime_gid;
+    uint32_t input_vt; /* evdev graphical-VT filter, zero for the raw stream. */
+    uint8_t input_vt_manual; /* EVIOCSVT explicitly selected the filter mode. */
+    bool input_revoked; /* EVIOCREVOKE applies to the canonical OFD. */
+    bool input_revoked_readable; /* Input queued at the time of revocation. */
     struct storage_read_cursor read_cursor;
     char path[SCHED_TASK_FILE_PATH_LEN];
 };
 
 #define TASK_FILE_KIND_SIGNALFD 1u
+#define TASK_FILE_KIND_DRM_PRIME 4u
 #define TASK_FILE_KIND_INOTIFY 5u
+#define TASK_FILE_KIND_DRM_SYNC 6u /* aux: OFD-owned Linux sync_file. */
 #define TASK_FILE_KIND_PIDFD 7u   /* aux: owned task_identity, aux2: identity inode. */
+#define TASK_FILE_KIND_FS_CONTEXT 8u /* aux: OFD-owned filesystem configuration. */
 #define TASK_FILE_KIND_LANDLOCK 9u /* aux: OFD-owned mutable Landlock ruleset. */
 
+static inline struct task_file *task_file_description(struct task_file *file)
+{
+    return file && file->description ? file->description : file;
+}
+
 #define TASK_FILE_FLAG_PIPE       0x80000000u
+#define TASK_FILE_FLAG_PIPE_WRITE 0x40000000u
+#define TASK_FILE_FLAG_DEV_NULL   0x20000000u
 #define TASK_FILE_FLAG_DEV_NODE   0x10000000u
 #define TASK_FILE_FLAG_DEV_BLOCK  0x02000000u
 #define TASK_FILE_FLAG_SOCKET     0x08000000u
@@ -186,46 +215,34 @@ struct task_file {
  * the open path translates it into this private bit. */
 #define TASK_FILE_FLAG_PATH        0x00000004u
 
-/** @brief Return the sole backing description of a retained Linux file. */
-static inline struct task_file *task_file_from_filp(struct file *filp)
-{
-    return (struct task_file *)((char *)filp - offsetof(struct task_file, filp));
-}
+struct task_pty_description {
+    struct vfs_path path_ref;
+    uint32_t references;
+    uint32_t status_flags;
+    uint32_t pty_id;
+    uint32_t endpoint;
+    /* Epoll watches borrow this stable PTY OFD identity until final release. */
+    struct task_epoll_watch *epoll_watches;
+};
 
-/** @brief Translate native descriptor types to the Linux F_GETFL flags. */
-static inline unsigned int task_file_status_flags(const struct task_file *file)
-{
-    if (file->flags & TASK_FILE_FLAG_PATH)
-        return LINUX_O_PATH | (file->flags & (LINUX_O_DIRECTORY | LINUX_O_NOFOLLOW));
-    unsigned int mask = LINUX_O_ACCMODE | LINUX_O_APPEND | LINUX_O_NONBLOCK |
-        LINUX_O_SYNC | LINUX_O_LARGEFILE | LINUX_O_NOFOLLOW | LINUX_O_NOATIME | LINUX_O_TMPFILE;
-    if ((file->flags & LINUX_O_TMPFILE) == LINUX_O_TMPFILE)
-        mask |= LINUX_O_ASYNC | LINUX_O_DIRECT;
-    if (file->flags & TASK_FILE_FLAG_PIPE) mask |= LINUX_O_DIRECT;
-    if (file->kind == TASK_FILE_KIND_PIDFD)
-        mask |= LINUX_O_EXCL; /* PIDFD_THREAD */
-    return file->flags & mask;
-}
+/* Aliases of the standard streams for a process attached to a PTY. */
+struct task_pty_fd {
+    uint32_t used;
+    int32_t fd;
+    uint32_t stream;
+    /* Descriptor flags: currently only FD_CLOEXEC. */
+    uint32_t flags;
+    /* Initial flags before promotion; shared flags live in description. */
+    uint32_t status_flags;
+    /* Unix98 PTY endpoints use an explicit session and direction. Legacy
+     * aliases leave pty_id/endpoint zero and continue using stream. */
+    uint32_t pty_id;
+    uint32_t endpoint;
+    struct task_pty_description *description;
+};
 
-/** @brief Anonymous file descriptions dispatch directly through the registered file operations. */
-static inline bool task_file_is_anon(const struct task_file *file)
-{
-    const struct inode *inode = file->filp.f_inode;
-    return inode && inode->i_sb && inode->i_sb->s_magic == ANON_INODE_FS_MAGIC;
-}
-
-/** @brief Initialize the Linux file fields after assigning its open mode. */
-static inline void task_file_init_filp(struct task_file *file)
-{
-    struct file *filp = &file->filp;
-    filp->f_flags = task_file_status_flags(file);
-    if (filp->f_inode)
-        return;
-    filp->f_inode = &file->file_inode;
-    filp->f_mode = (file->flags & TASK_FILE_FLAG_PATH) ? FMODE_PATH :
-        OPEN_FMODE(file->flags) | FMODE_LSEEK | FMODE_PREAD | FMODE_PWRITE;
-}
-
+#define TASK_PTY_ENDPOINT_MASTER 1u
+#define TASK_PTY_ENDPOINT_SLAVE  2u
 
 enum task_state {
     TASK_READY = 0,
@@ -287,7 +304,7 @@ struct task_process_state {
     uint32_t flags;
     uint64_t cpu_ticks;
     uint64_t cpu_user_ticks, cpu_system_ticks;
-    int prio, static_prio, normal_prio;
+    int32_t priority;
     /* CPUs on which this task may execute. A zero mask is treated as all
      * discovered CPUs for compatibility with older task initializers. */
     uint64_t affinity_mask;
@@ -298,7 +315,7 @@ struct task_process_state {
 };
 
 struct task_address_space_state {
-    struct mm_struct as;
+    struct address_space as;
     struct task_vma vmas[SCHED_TASK_VMA_MAX];
     struct task_vma *vma_extra;
     uint32_t vma_extra_count;
@@ -320,18 +337,37 @@ struct task_address_space_state {
     bool executable_denied_write;
     /* MM-owned executable identity. Diagnostic task.path never reopens it;
      * this path keeps the actual filesystem provider alive across rename. */
-    struct path executable_path;
+    struct vfs_path executable_path;
     /* Linux membarrier registration commands are process/MM scoped. */
     uint32_t membarrier_registrations;
     uint64_t saved_auxv[34];
     uint32_t saved_auxv_bytes;
 };
 
-struct files_struct;
+struct task_fd_table_state {
+    struct task_file files[SCHED_TASK_FILE_MAX];
+    struct task_file stdio_files[SCHED_TASK_STDIO_MAX];
+    /* Bits for closed implicit stdin/stdout/stderr descriptors. */
+    uint32_t closed_stdio_mask;
+    /* Bits for implicit stdio descriptors marked close-on-exec by
+     * close_range(CLOSE_RANGE_CLOEXEC). */
+    uint32_t cloexec_stdio_mask;
+    struct task_file *file_extra;
+    uint32_t file_extra_count;
+    uint32_t file_extra_capacity;
+    /* PTY aliases are descriptor-indexed but stored separately because they
+     * may have no task_file payload. The vector is owned by this fd table and
+     * can move on growth; count is the scan bound, including empty slots. */
+    struct task_pty_fd *pty_fds;
+    uint32_t pty_fd_count;
+    uint32_t pty_fd_capacity;
+    uint32_t references;
+    uint64_t lock_owner;
+};
 
 struct task_fs_paths {
-    struct mnt_namespace *ns; /* Owned independently of root/cwd attachment membership. */
-    struct path root,cwd;
+    struct vfs_namespace *ns; /* Owned independently of root/cwd attachment membership. */
+    struct vfs_path root,cwd;
 };
 
 struct task_fs_state {
@@ -371,6 +407,12 @@ struct task_cpu_itimer {
     uint64_t interval_ns;
 };
 
+struct task_groups {
+    uint32_t references;
+    uint32_t count;
+    uint32_t ids[];
+};
+
 struct task_credentials_state {
     struct user_namespace *user_ns; /**< Owning user namespace; NULL is the initial namespace. */
     uint32_t uid;
@@ -381,29 +423,27 @@ struct task_credentials_state {
     uint32_t sgid;
     uint32_t fsuid;
     uint32_t fsgid;
-    struct group_info *groups;
+    struct task_groups *groups;
+    uint32_t role;
+    uint32_t session_id;
+    uint32_t umask;
     uint64_t cap_effective;
     uint64_t cap_permitted;
     uint64_t cap_inheritable;
     uint64_t cap_bset;
     uint64_t cap_ambient;
     uint32_t securebits;
-    refcount_t cred_reserved; /* Zero distinguishes the borrowed task view. */
-    uint32_t role;
-    uint32_t session_id;
-    uint32_t umask;
     char username[RELIEFOS_AUTH_USERNAME_LEN];
     char home[RELIEFOS_AUTH_HOME_LEN];
     char cwd[RELIEFOS_FS_PATH_LEN];
     char root_dir[RELIEFOS_FS_PATH_LEN];
 };
 
-_Static_assert(offsetof(struct task_credentials_state, role) == sizeof(struct cred),
-               "credentials must overlay exactly the typed identity prefix");
-_Static_assert(offsetof(struct task_credentials_state, groups) == offsetof(struct cred, group_info) &&
-               offsetof(struct task_credentials_state, cap_effective) == offsetof(struct cred, cap_effective) &&
-               offsetof(struct task_credentials_state, cred_reserved) == offsetof(struct cred, usage),
-               "native and Linux credential fields must agree");
+struct task_terminal_state {
+    uint32_t pty_id;
+    uint32_t wait_pty_id;
+    uint32_t controlling_pty_id;
+};
 
 struct task_loader_state {
     const void *image;
@@ -452,7 +492,7 @@ struct task_sysv_sem_state {
     struct sysv_sem_wait_list *list;
     struct sysv_sem_array *array;
     struct sysv_sem_undo *undo;
-    struct task_struct *task;
+    struct task *task;
     struct linux_sembuf *ops;
     struct linux_sembuf fast_ops[64];
     uint64_t deadline;
@@ -467,7 +507,7 @@ struct task_sysv_msg_state {
     struct task_sysv_msg_state *previous, *next;
     struct sysv_msg_queue *queue;
     struct sysv_message *message;
-    struct task_struct *task;
+    struct task *task;
     uint64_t buffer, size;
     int64_t type;
     uint32_t flags, number;
@@ -489,7 +529,7 @@ struct task_mmsg_state {
  * cover Linux's ordinary two-path operations; a linked extension has no fixed
  * operand cap. Entries own copied text and, for paths, mount/dentry references. */
 struct task_lookup_path {
-    struct path root,start;
+    struct vfs_path root,start;
     struct vfs_walk *walk;
     struct vfs_lookup_result result;
     /* An exec operand may own an inode read guard through a suspended walk.
@@ -504,9 +544,9 @@ struct task_lookup_extra;
 struct task_lookup_scope {
     struct task_lookup_path paths[2];
     struct task_lookup_extra *extra;
-    struct mnt_namespace *ns; /* Owned from the first retained pathname operand. */
+    struct vfs_namespace *ns; /* Owned from the first retained pathname operand. */
 #ifdef CONFIG_FUSE_FS
-    struct path created; /* O_CREAT committed before an asynchronous open. */
+    struct vfs_path created; /* O_CREAT committed before an asynchronous open. */
 #endif
     uint64_t number,args[6];
     uint64_t ioctl_deadline_us; /* Absolute deadline of a suspended driver wait. */
@@ -522,14 +562,19 @@ struct task_futex_timeout {
     bool armed;
 };
 
-struct task_struct {
-    void *worker_private;
+struct task {
     /* Lazily allocated PID identity, retained independently by proc inodes. */
-    struct pid *identity_token;
-    spinlock_t alloc_lock;
-    struct nsproxy *nsproxy;
-    /* Active PID namespace is independent of the future child namespace. */
+    struct task_identity *identity_token;
+    /* Owned UTS scope, retained across exec and until task retirement. */
+    struct uts_namespace *uts_ns;
+    /* Owned network scope, retained independently by each created socket. */
+    struct net_namespace *net_ns;
+    /* Owned IPC scope until namespace replacement or resource release. */
+    struct ipc_namespace *ipc_ns;
+    struct cgroup_namespace *cgroup_ns;
+    /* Active PID namespace and namespace selected for future children. */
     struct pid_namespace *pid_ns;
+    struct pid_namespace *pid_ns_for_children;
     uint8_t pid_map_count;
     struct task_pid_number pid_numbers[PID_NAMESPACE_MAX_LEVEL];
     /* Owned non-root membership or zombie charge, protected by scheduler_lock. */
@@ -540,12 +585,7 @@ struct task_struct {
      * Protected by scheduler_lock; excluded from per-thread CPU clocks. */
     uint64_t retired_user_ticks, retired_system_ticks;
     struct eevdf_entity fair;
-    unsigned int policy, rt_priority;
-    struct sched_rt_entity rt;
-    raw_spinlock_t pi_lock;
-    struct rb_root_cached pi_waiters;
-    struct task_struct *pi_top_task;
-    struct rt_mutex_waiter *pi_blocked_on;
+    uint32_t sched_policy;
     bool sched_reset_on_fork;
     uint64_t start_uptime_ms;
     bool no_new_privs;
@@ -610,9 +650,9 @@ struct task_struct {
      * parent points at the child whose exec/exit releases it.  Both fields
      * are zero for ordinary processes and are maintained under
      * scheduler_lock. */
-    struct task_struct *vfork_parent;
-    struct task_struct *vfork_child;
-    struct files_struct *files;
+    struct task *vfork_parent;
+    struct task *vfork_child;
+    struct task_fd_table_state *shared_files;
     struct task_fs_state *shared_fs;
     struct task_lookup_scope lookup_scope;
     struct task_transfer_state *transfer_io;
@@ -642,8 +682,8 @@ struct task_struct {
     uint32_t next_posix_timer_id;
     bool child_waiting; /* Armed under scheduler_lock only for child-event sleep. */
     struct kernel_wait_queue *waiting_queue; /* Owns the links below while linked. */
-    struct task_struct *wait_next; /* Intrusive queue successor; protected by queue->lock. */
-    struct task_struct *wait_prev; /* Intrusive queue predecessor; protected by queue->lock. */
+    struct task *wait_next; /* Intrusive queue successor; protected by queue->lock. */
+    struct task *wait_prev; /* Intrusive queue predecessor; protected by queue->lock. */
     uint32_t wait_minimum; /* Minimum resource threshold for satisfied wakes. */
     uint32_t poll_source_mask; /* Protected by the global poll queue while linked. */
     struct task_file *socket_receive_file;
@@ -663,10 +703,6 @@ struct task_struct {
         bool active, complete;
     } tcp_receive;
     struct task_file *syscall_file;
-    /* A blocked file operation may need a stable snapshot across retries.
-     * The OFD pins the provider until this release callback has returned. */
-    void *syscall_file_state;
-    void (*syscall_file_state_release)(void *state);
 #ifdef CONFIG_FUSE_FS
     struct fuse_request *fuse_requests; /* Wire exchanges owned by the current invocation. */
     struct fuse_inode *fuse_writer;
@@ -681,6 +717,8 @@ struct task_struct {
     /* Owned inode/read-deny lease across finit_module snapshot I/O retries. */
     struct storage_inode_ref *module_file_inode;
     struct task_file *fifo_open_file; /* Unpublished endpoint held during FIFO rendezvous. */
+    uint32_t tty_old_pgrp;
+    struct task_pty_fd syscall_pty;
     int32_t syscall_fd;
     uint32_t syscall_file_number;
     struct {
@@ -696,13 +734,22 @@ struct task_struct {
     struct task_sysv_msg_state sysv_msg;
     struct task_sysv_sem_state sysv_sem;
     struct sysv_sem_undo_list *sysv_undo;
+    struct task *futex_next;
+    uint64_t futex_key;
+    uint64_t futex_domain;
+    uint64_t futex_address;
     struct task_futex_timeout futex_timeout;
-    struct futex_q *futex_q;
-    struct list_head pi_state_list;
-    unsigned int futex_waitv_count;
-    int futex_state;
-    int futex_result;
+    uint32_t futex_bitset;
+    int32_t futex_state;
     bool futex_pi;
+    struct task *futex_pi_owner;
+    int32_t futex_pi_result;
+    uint64_t futex_pi_page;
+#define SCHED_FUTEX_WAITV_MAX 128
+    uint32_t futex_waitv_count;
+    uint32_t futex_waitv_index;
+    uint64_t futex_waitv_domain[SCHED_FUTEX_WAITV_MAX];
+    uint64_t futex_waitv_key[SCHED_FUTEX_WAITV_MAX];
     union {
         struct task_process_state process;
         struct {
@@ -726,7 +773,7 @@ struct task_struct {
             uint32_t flags;
             uint64_t cpu_ticks;
             uint64_t cpu_user_ticks, cpu_system_ticks;
-            int prio, static_prio, normal_prio;
+            int32_t priority;
             uint64_t affinity_mask;
             uint32_t mlockall_flags;
             uint16_t gs_selector;
@@ -736,7 +783,7 @@ struct task_struct {
     union {
         struct task_address_space_state address_space;
         struct {
-            struct mm_struct as;
+            struct address_space as;
             struct task_vma vmas[SCHED_TASK_VMA_MAX];
             struct task_vma *vma_extra;
             uint32_t vma_extra_count;
@@ -744,6 +791,22 @@ struct task_struct {
             uint64_t program_break_base;
             uint64_t program_break;
             uint64_t program_data_size;
+        };
+    };
+    union {
+        struct task_fd_table_state fd_table;
+        struct {
+            struct task_file files[SCHED_TASK_FILE_MAX];
+            struct task_file stdio_files[SCHED_TASK_STDIO_MAX];
+            uint32_t closed_stdio_mask;
+            struct task_file *file_extra;
+            uint32_t file_extra_count;
+            uint32_t file_extra_capacity;
+            struct task_pty_fd *pty_fds;
+            uint32_t pty_fd_count;
+            uint32_t pty_fd_capacity;
+            uint32_t file_references;
+            uint64_t lock_owner;
         };
     };
     union {
@@ -767,7 +830,6 @@ struct task_struct {
     };
     union {
         struct task_credentials_state credentials;
-        struct cred cred_view;
         struct {
             struct user_namespace *user_ns;
             uint32_t uid;
@@ -778,17 +840,16 @@ struct task_struct {
             uint32_t sgid;
             uint32_t fsuid;
             uint32_t fsgid;
-            struct group_info *groups;
+            struct task_groups *groups;
+            uint32_t role;
+            uint32_t session_id;
+            uint32_t umask;
             uint64_t cap_effective;
             uint64_t cap_permitted;
             uint64_t cap_inheritable;
             uint64_t cap_bset;
             uint64_t cap_ambient;
             uint32_t securebits;
-            refcount_t cred_reserved; /* Zero distinguishes the borrowed task view. */
-            uint32_t role;
-            uint32_t session_id;
-            uint32_t umask;
             char username[RELIEFOS_AUTH_USERNAME_LEN];
             char home[RELIEFOS_AUTH_HOME_LEN];
             char cwd[RELIEFOS_FS_PATH_LEN];
@@ -798,7 +859,14 @@ struct task_struct {
     /* Root/cwd are independently owned FS objects. Scalar credential copies
      * during staged exec must neither copy nor replace their references. */
     struct task_fs_paths fs_paths;
-    struct signal_struct *signal;
+    union {
+        struct task_terminal_state terminal_state;
+        struct {
+            uint32_t pty_id;
+            uint32_t wait_pty_id;
+            uint32_t controlling_pty_id;
+        };
+    };
     union {
         struct task_loader_state loader_state;
         struct {
@@ -834,7 +902,7 @@ struct task_struct {
  * @param task Task owning the overallocated state storage.
  * @return Aligned image with RELIEFNT_FPU_STATE_MAX_SIZE usable bytes.
  */
-static inline uint8_t *sched_task_fpu_state(struct task_struct *task)
+static inline uint8_t *sched_task_fpu_state(struct task *task)
 {
     return (uint8_t *)(((uintptr_t)task->fpu_storage + 63u) & ~(uintptr_t)63u);
 }

@@ -1,5 +1,4 @@
 /* SPDX-License-Identifier: Apache-2.0 */
-#include <linux/dcache.h>
 #include "../internal.h"
 #include <reliefnt/fsnotify_vfs.h>
 #include <linux/inotify.h>
@@ -8,12 +7,12 @@
  * @param task Owner of the published slot. @param fd Successful descriptor.
  * The description retains its path through final CLOSE; O_PATH has no events.
  */
-static void inotify_open_published(struct task_struct *task, int fd)
+static void inotify_open_published(struct task *task, int fd)
 {
     struct task_file *file = task_file_for_fd(task, fd);
-    if (!file || (file->flags & TASK_FILE_FLAG_PATH) || !file->filp.f_path.mnt) return;
+    if (!file || (file->flags & TASK_FILE_FLAG_PATH) || !file->path_ref.mount) return;
     file->notify_open = true;
-    if (vfs_notify_event) vfs_notify_event(&file->filp.f_path, IN_OPEN);
+    if (vfs_notify_event) vfs_notify_event(&file->path_ref, IN_OPEN);
 }
 
 /** @brief Apply open-time truncation with inode-wide writer admission.
@@ -25,11 +24,11 @@ static void inotify_open_published(struct task_struct *task, int fd)
  */
 static int open_truncate_inode(struct task_file *file)
 {
-    if(!file->inode)return vfs_path_truncate(&file->filp.f_path,0);
+    if(!file->inode)return vfs_path_truncate(&file->path_ref,0);
     bool temporary=!file->inode_write_access;
     int rc=temporary ? storage_inode_write_get(file->inode) : 0;if(rc)return rc;
-    rc=vfs_path_truncate(&file->filp.f_path,0);
-    if(!rc)file->node=*vfs_path_node(&file->filp.f_path);
+    rc=vfs_path_truncate(&file->path_ref,0);
+    if(!rc)file->node=*vfs_path_node(&file->path_ref);
     if(temporary)storage_inode_write_put(file->inode);
     return rc;
 }
@@ -45,7 +44,7 @@ static int open_truncate_inode(struct task_file *file)
  * and the charge roll back together. O_PATH acquires neither and never truncates.
  * No graph/module lock spans provider callbacks or I/O.
  */
-static int open_inode_path(struct task_struct *task,const struct path *path,uint32_t flags,
+static int open_inode_path(struct task *task,const struct vfs_path *path,uint32_t flags,
                               const char *diagnostic)
 {
     const struct storage_node *node=vfs_path_node(path);
@@ -54,7 +53,7 @@ static int open_inode_path(struct task_struct *task,const struct path *path,uint
     int fd,rc=0;
     if(shmem) {
         fd=task_allocate_fd(task,0,&file);if(fd<0)return fd;
-        file->flags=flags;task_fd_set_descriptor_flags(task, fd, flags&LINUX_O_CLOEXEC ? RELIEFOS_FD_CLOEXEC : 0);
+        file->flags=flags;file->fd_flags=flags&LINUX_O_CLOEXEC ? RELIEFOS_FD_CLOEXEC : 0;
         rc=task_shm_reopen(file,path);
     } else {
         fd=alloc_task_fd(task,node,flags,diagnostic);if(fd<0)return fd;
@@ -62,19 +61,13 @@ static int open_inode_path(struct task_struct *task,const struct path *path,uint
     }
     if(!rc && !(flags&TASK_FILE_FLAG_PATH)) {
         if(node->type==RELIEFOS_FS_TYPE_FILE && file_can_write(file)) {
-            rc=vfs_path_write_get(&file->filp.f_path);
+            rc=vfs_path_write_get(&file->path_ref);
             if(!rc)file->mount_write_access=true;
         }
-        if (!rc && !shmem && node->type == RELIEFOS_FS_TYPE_FILE) {
-            task_file_init_filp(file);
-            rc = vfs_open(path, &file->filp);
-        }
-        if (!rc && !shmem && !file->filp.f_op)
-            rc = vfs_file_open(path, flags, &file->provider_file);
+        if(!rc && !shmem)rc=vfs_file_open(path,flags,&file->provider_file);
         if(!rc && node->type==RELIEFOS_FS_TYPE_FILE && (flags&LINUX_O_TRUNC))rc=open_truncate_inode(file);
     }
     if(rc){task_discard_file_fd(task,fd);return rc;}
-    if (!shmem && node->type == RELIEFOS_FS_TYPE_FILE) task_regular_file_init(file);
     return fd;
 }
 
@@ -86,7 +79,7 @@ static int open_inode_path(struct task_struct *task,const struct path *path,uint
  * @return Descriptor or negative errno. No visible member is created; path,
  * inode and provider ownership roll back through their normal final-close path.
  */
-static int64_t open_tmpfile_object(struct mnt_namespace *ns,struct task_struct *task,int32_t dirfd,
+static int64_t open_tmpfile_object(struct vfs_namespace *ns,struct task *task,int32_t dirfd,
                                    uint64_t pathname,uint32_t flags,uint32_t mode,
                                    unsigned lookup_policy)
 {
@@ -96,8 +89,8 @@ static int64_t open_tmpfile_object(struct mnt_namespace *ns,struct task_struct *
     if(rc)return rc;
     if(vfs_path_node(&directory.path)->type!=RELIEFOS_FS_TYPE_DIR)rc=-RELIEFOS_ENOTDIR;
     struct reliefos_permissions value;
-    if(!rc)rc=syscall_creation_mode(task,&directory.path,S_IFREG,mode,&value);
-    struct path file_path={0};
+    if(!rc)rc=syscall_creation_mode(task,&directory.path,LINUX_S_IFREG,mode,&value);
+    struct vfs_path file_path={0};
     uint64_t tmp_access = (flags & LINUX_O_ACCMODE) == LINUX_O_WRONLY ? LANDLOCK_ACCESS_FS_WRITE_FILE :
         LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_WRITE_FILE;
     if (!rc) rc = landlock_check_access(task, &directory.path, tmp_access);
@@ -129,7 +122,7 @@ static int64_t open_tmpfile_object(struct mnt_namespace *ns,struct task_struct *
  * Canonical file descriptions and pending FIFO endpoints retain their opening
  * Landlock truncate permissions. Terminal descriptions use the PTY lifecycle.
  */
-int64_t syscall_open_object_resolve(struct mnt_namespace *ns,struct task_struct *task,int32_t dirfd,
+int64_t syscall_open_object_resolve(struct vfs_namespace *ns,struct task *task,int32_t dirfd,
                                   uint64_t pathname,uint32_t flags,uint32_t mode,
                                   unsigned lookup_policy)
 {
@@ -166,7 +159,7 @@ int64_t syscall_open_object_resolve(struct mnt_namespace *ns,struct task_struct 
     }
     bool created=false;
 #ifdef CONFIG_FUSE_FS
-    if (task->lookup_scope.created.mnt) {
+    if (task->lookup_scope.created.mount) {
         vfs_path_put(&found.path);
         vfs_path_get(&task->lookup_scope.created,&found.path);
         created=true;
@@ -175,10 +168,10 @@ int64_t syscall_open_object_resolve(struct mnt_namespace *ns,struct task_struct 
     if(!created && found.missing) {
         struct reliefos_permissions value;
         if(found.trailing)rc=-RELIEFOS_EISDIR;
-        else rc=syscall_creation_mode(task,&found.path,S_IFREG,mode,&value);
+        else rc=syscall_creation_mode(task,&found.path,LINUX_S_IFREG,mode,&value);
         if(!rc) {
-            struct path file={0};
-            rc=vfs_path_create_masked(&found.path,found.last,S_IFREG,&value,NULL,0,
+            struct vfs_path file={0};
+            rc=vfs_path_create_masked(&found.path,found.last,LINUX_S_IFREG,&value,NULL,0,
                                       *sched_task_umask(task),&file);
             if(!rc) {
                 vfs_path_put(&found.path);
@@ -204,9 +197,8 @@ int64_t syscall_open_object_resolve(struct mnt_namespace *ns,struct task_struct 
         rc = landlock_check_access(task, &found.path, access);
     }
     if(!rc && !(flags&TASK_FILE_FLAG_PATH)) {
-        struct inode *inode = d_inode(found.path.dentry);
-        if (inode && IS_IMMUTABLE(inode) &&
-            (flags & (LINUX_O_ACCMODE | LINUX_O_TRUNC))) rc = -EPERM;
+        if((node->flags&STORAGE_NODE_FLAG_NSFS) &&
+           (flags&(LINUX_O_ACCMODE|LINUX_O_TRUNC)))rc=-LINUX_EPERM;
         if(node->type==RELIEFOS_FS_TYPE_DIR && (flags&LINUX_O_ACCMODE)!=LINUX_O_RDONLY)rc=-RELIEFOS_EISDIR;
         uint32_t access=(flags&LINUX_O_ACCMODE)==LINUX_O_RDONLY ? FS_ACCESS_READ :
             (flags&LINUX_O_ACCMODE)==LINUX_O_WRONLY ? FS_ACCESS_WRITE : FS_ACCESS_READ|FS_ACCESS_WRITE;
@@ -216,11 +208,11 @@ int64_t syscall_open_object_resolve(struct mnt_namespace *ns,struct task_struct 
         if(!rc)rc=vfs_path_permissions(&found.path,&value,false);
         if(!rc && (flags&LINUX_O_NOATIME) && task->fsuid!=value.uid &&
            !(task_initial_capabilities(task)&(1ULL<<CAP_FOWNER)))rc=-RELIEFOS_EPERM;
-        if(!rc && (node->type==RELIEFOS_FS_TYPE_SOCKET || (value.mode&S_IFMT)==S_IFSOCK))rc=-LINUX_ENXIO;
+        if(!rc && (node->type==RELIEFOS_FS_TYPE_SOCKET || (value.mode&LINUX_S_IFMT)==LINUX_S_IFSOCK))rc=-LINUX_ENXIO;
     }
     char diagnostic[SCHED_TASK_FILE_PATH_LEN]={0};
     if(!rc) {
-        struct path root={0};
+        struct vfs_path root={0};
         if(!vfs_namespace_root(ns,&root)) {
             (void)vfs_path_format(ns,&root,&found.path,diagnostic,sizeof(diagnostic));vfs_path_put(&root);
         }
@@ -246,7 +238,7 @@ int64_t syscall_open_object_resolve(struct mnt_namespace *ns,struct task_struct 
 }
 
 /** @copydoc syscall_open_object */
-int64_t syscall_open_object(struct mnt_namespace *ns,struct task_struct *task,int32_t dirfd,
+int64_t syscall_open_object(struct vfs_namespace *ns,struct task *task,int32_t dirfd,
                             uint64_t pathname,uint32_t flags,uint32_t mode)
 {
     return syscall_open_object_resolve(ns,task,dirfd,pathname,flags,mode,0);

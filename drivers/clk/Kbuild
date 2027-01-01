@@ -1,3 +1,0 @@
-# SPDX-License-Identifier: Apache-2.0
-obj-y := clk.o clkdev.o clk-devres.o clk-bulk.o clk-fixed-rate.o clk-gate.o clk-fractional-divider.o
-include $(srctree)/scripts/Makefile.module

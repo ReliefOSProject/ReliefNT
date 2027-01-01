@@ -7,7 +7,7 @@
  * @return Zero, EINVAL for partial state or ENODEV without a namespace. Fully
  * inherited state remains unchanged. No allocation or filesystem I/O.
  */
-int sched_task_fs_start(struct task_struct *task,struct mnt_namespace *ns)
+int sched_task_fs_start(struct task *task,struct vfs_namespace *ns)
 {
     if(!task)return -22;
     struct task_fs_paths *paths=sched_task_paths(task);
@@ -15,9 +15,8 @@ int sched_task_fs_start(struct task_struct *task,struct mnt_namespace *ns)
     if(root && cwd && paths->ns)return 0;
     if(root || cwd || paths->ns)return -22;
     if(!ns || !ns->root)return -19;
-    struct path initial={0};int rc=vfs_namespace_root(ns,&initial);if(rc)return rc;
-    get_mnt_ns(ns);
-    paths->ns = ns;
+    struct vfs_path initial={0};int rc=vfs_namespace_root(ns,&initial);if(rc)return rc;
+    paths->ns=vfs_namespace_get(ns);
     paths->root=initial;vfs_path_get(&initial,&paths->cwd);return 0;
 }
 
@@ -30,7 +29,7 @@ void sched_task_fs_paths_put(struct task_fs_paths *paths)
     *paths = (struct task_fs_paths){0};
     vfs_path_put(&old.root);
     vfs_path_put(&old.cwd);
-    put_mnt_ns(old.ns);
+    vfs_namespace_put(old.ns);
 }
 
 /** @brief Retain existing filesystem paths without copying their graph.
@@ -38,8 +37,7 @@ void sched_task_fs_paths_put(struct task_fs_paths *paths)
  */
 static struct task_fs_paths task_fs_paths_get(const struct task_fs_paths *source)
 {
-    get_mnt_ns(source->ns);
-    struct task_fs_paths paths = {.ns = source->ns};
+    struct task_fs_paths paths = {.ns = vfs_namespace_get(source->ns)};
     vfs_path_get(&source->root, &paths.root);
     vfs_path_get(&source->cwd, &paths.cwd);
     return paths;
@@ -51,7 +49,7 @@ static struct task_fs_paths task_fs_paths_get(const struct task_fs_paths *source
  * Acquires all references before releasing old destination handles. No allocation;
  * source lifetime remains independent of child creation or later rollback.
  */
-void sched_task_fs_inherit(struct task_struct *task,const struct task_struct *parent)
+void sched_task_fs_inherit(struct task *task,const struct task *parent)
 {
     struct task_fs_paths next = task_fs_paths_get(sched_task_paths(parent));
     struct task_fs_paths *target = sched_task_paths(task), old = *target;
@@ -65,7 +63,7 @@ void sched_task_fs_inherit(struct task_struct *task,const struct task_struct *pa
  * @param out Empty destination for the owned cloned state.
  * @return Zero or negative errno. On failure all tentative references are put.
  */
-int sched_task_fs_snapshot(const struct task_struct *task, struct user_namespace *owner,
+int sched_task_fs_snapshot(const struct task *task, struct user_namespace *owner,
                            struct task_fs_paths *out)
 {
     const struct task_fs_paths *source = sched_task_paths(task);
@@ -91,14 +89,21 @@ static void task_shared_fs_put(struct task_fs_state *shared)
 
 /** @brief Replace only the calling task's filesystem state after preparation.
  * @param task Execution-owned caller with validated flags and capability.
- * @param prepared Snapshot to consume for CLONE_NEWNS, or NULL for CLONE_FS.
+ * @param new_namespace Snapshot the mount graph as well as separating CLONE_FS.
+ * @param owner Borrowed authority scope for a new graph, ignored for CLONE_FS.
+ * @return Zero or negative errno; failures leave every old owner unchanged.
  */
-void sched_task_fs_unshare(struct task_struct *task, struct task_fs_paths *prepared)
+int sched_task_fs_unshare(struct task *task, bool new_namespace, struct user_namespace *owner)
 {
     struct task_fs_state *shared = task->shared_fs;
-    if (!prepared && !shared) return;
-    struct task_fs_paths next = prepared ? *prepared : task_fs_paths_get(&shared->paths);
-    if (prepared) *prepared = (struct task_fs_paths){0};
+    struct task_fs_paths next = {0};
+    if (new_namespace) {
+        int rc = sched_task_fs_snapshot(task, owner, &next);
+        if (rc) return rc;
+    } else {
+        if (!shared) return 0;
+        next = task_fs_paths_get(&shared->paths);
+    }
 
     if (shared) {
         task->umask = shared->umask;
@@ -110,6 +115,7 @@ void sched_task_fs_unshare(struct task_struct *task, struct task_fs_paths *prepa
     task->shared_fs = NULL;
     sched_task_fs_paths_put(&old);
     task_shared_fs_put(shared);
+    return 0;
 }
 
 /** @brief Replace the caller's graph and paths after pinning the target root.
@@ -117,11 +123,10 @@ void sched_task_fs_unshare(struct task_struct *task, struct task_fs_paths *prepa
  * @param ns Borrowed target graph.
  * @return Zero or negative errno without changing paths on failure.
  */
-int sched_task_fs_join_namespace(struct task_struct *task, struct mnt_namespace *ns)
+int sched_task_fs_join_namespace(struct task *task, struct vfs_namespace *ns)
 {
     if (task->shared_fs && task->shared_fs->references != 1) return -LINUX_EINVAL;
-    get_mnt_ns(ns);
-    struct task_fs_paths next = {.ns = ns};
+    struct task_fs_paths next = {.ns = vfs_namespace_get(ns)};
     int rc = vfs_namespace_root(next.ns, &next.root);
     if (rc) { sched_task_fs_paths_put(&next); return rc; }
     vfs_path_get(&next.root, &next.cwd);
@@ -139,14 +144,14 @@ int sched_task_fs_join_namespace(struct task_struct *task, struct mnt_namespace 
  * @return True if any filesystem-state reference is held outside the task's
  * thread group. Borrows the scheduler task entries under execution ownership.
  */
-bool sched_task_fs_shared_outside_group(const struct task_struct *task)
+bool sched_task_fs_shared_outside_group(const struct task *task)
 {
     const struct task_fs_state *shared = task->shared_fs;
     if (!shared || shared->references == 1) return false;
 
     uint32_t group = sched_task_tgid(task);
     for (uint32_t i = 0; i < task_count; ++i) {
-        const struct task_struct *peer = tasks[i];
+        const struct task *peer = tasks[i];
         if (peer->shared_fs == shared && sched_task_tgid(peer) != group)
             return true;
     }
@@ -158,7 +163,7 @@ bool sched_task_fs_shared_outside_group(const struct task_struct *task)
  * Detaches state before final path and graph puts, which may perform I/O.
  * Nonfinal shared holders drop only their shared state reference.
  */
-void sched_task_fs_release(struct task_struct *task)
+void sched_task_fs_release(struct task *task)
 {
     if(!task)return;
     struct task_fs_state *shared = task->shared_fs;

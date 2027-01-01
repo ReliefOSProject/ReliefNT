@@ -5,7 +5,7 @@
  * @param dst_ip Host-order IPv4 destination.
  * @return Nonzero for a receivable destination.
  */
-static int net_ip_for_us(struct net *ns, uint32_t dst_ip);
+static int net_ip_for_us(struct net_namespace *ns, uint32_t dst_ip);
 
 static uint16_t net_packet_ip_id;
 
@@ -31,7 +31,7 @@ static int net_icmp_errno(uint8_t type, uint8_t code)
  * @param dst_ip Host-order IPv4 destination.
  * @return Nonzero for a receivable destination.
  */
-static int net_ip_for_us(struct net *ns, uint32_t dst_ip)
+static int net_ip_for_us(struct net_namespace *ns, uint32_t dst_ip)
 {
     return net_interface_for_ipv4(ns, dst_ip) != 0 ||
            (dst_ip & 0xf0000000u) == 0xe0000000u ||
@@ -49,7 +49,7 @@ static int net_ip_for_us(struct net *ns, uint32_t dst_ip)
  * @param tcp_wait Optional legacy TCP waiter.
  * Valid ICMP errors retain the offender, MTU and original UDP quote for MSG_ERRQUEUE.
  */
-void net_handle_ipv4_on(struct net *ns, uint32_t ifindex, const uint8_t *frame, uint32_t len,
+void net_handle_ipv4_on(struct net_namespace *ns, uint32_t ifindex, const uint8_t *frame, uint32_t len,
                             struct net_ping_wait *ping_wait,
                             struct net_udp_wait *udp_wait,
                             struct net_tcp_wait *tcp_wait)
@@ -144,7 +144,7 @@ void net_handle_ipv4_on(struct net *ns, uint32_t ifindex, const uint8_t *frame, 
  * @param length Payload bytes.
  * @return Bytes accepted or negative errno. No fragmentation is implemented.
  */
-int net_ipv4_send_raw_on(struct net *ns, uint32_t ifindex, uint32_t destination, uint32_t source, uint8_t protocol,
+int net_ipv4_send_raw_on(struct net_namespace *ns, uint32_t ifindex, uint32_t destination, uint32_t source, uint8_t protocol,
                       bool header_included, const void *data, uint32_t length)
 {
     uint32_t header = header_included ? 0 : 20;

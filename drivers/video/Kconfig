@@ -1,0 +1,38 @@
+# SPDX-License-Identifier: Apache-2.0
+config DRM
+    tristate "DRM/KMS graphics"
+    default y
+    help
+      Linux DRM/KMS with an optional VirtIO-GPU backend. Selecting M builds
+      drm.ko. Device discovery and publication occur when the module loads;
+      the early framebuffer and console remain permanent kernel services.
+      Open card/PRIME descriptors, mappings, asynchronous jobs, resources and
+      hardware callbacks retain the exact module until safely retired.
+
+config DRM_VIRTIO_GPU
+    bool "VirtIO-GPU 2D and VirGL DRM/KMS"
+    depends on DRM && VIRTIO_PCI
+    default y
+    help
+      Modern VirtIO PCI GPU support, Linux VirtGPU GEM/ioctls, KMS,
+      hardware cursor and VirGL rendering with an unmodified Mesa driver.
+      Included in drm.ko when DRM is modular. Venus and host-visible blob
+      resources are not advertised by this configuration.
+
+config DRM_VMWARE_SVGA
+    bool "VMware SVGA II DRM/KMS (experimental)"
+    depends on DRM
+    default y
+    help
+      Support the VMware SVGA II PCI graphics adapter. The driver is included
+      in drm.ko when DRM is modular. A supported VirtIO-GPU takes priority
+      when both backends are configured and their devices are present.
+
+config DRM_INTEL_HD520
+    bool "Intel HD 520 firmware-mode DRM/KMS (experimental)"
+    depends on DRM
+    default n
+    help
+      Support PCI 8086:1916 with a firmware-configured linear single-screen
+      eDP mode. Use the Skylake blitter for framebuffer updates and the
+      primary plane for synchronized flips. Included in drm.ko when modular.

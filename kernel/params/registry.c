@@ -28,7 +28,7 @@ static struct parameter_values *parameters_get(const char *name,struct module **
  * @param builtin Whether descriptors use fully qualified names.
  * @return Borrowed local name or NULL; no allocation or locks.
  */
-static const char *parameter_local(const struct kernel_param *record,const char *module,bool builtin)
+static const char *parameter_local(const struct module_parameter *record,const char *module,bool builtin)
 {
     const char *name=record->name;
     if(!builtin)return name;
@@ -46,12 +46,12 @@ static const char *parameter_local(const struct kernel_param *record,const char 
  * @param builtin Whether table holds fully qualified builtin records.
  * @return Borrowed matching descriptor or NULL. Execution ownership required.
  */
-static const struct kernel_param *parameter_find(struct parameter_values *values,const char *module,const char *name,bool builtin)
+static const struct module_parameter *parameter_find(struct parameter_values *values,const char *module,const char *name,bool builtin)
 {
     for(size_t i=0;i<values->count;++i) {
-        const struct kernel_param *record=&values->records[i];
+        const struct module_parameter *record=&values->records[i];
         const char *local=parameter_local(record,module,builtin);
-        if(record->perm && local && parameter_name_equal(local,name))return record;
+        if(record->permissions && local && parameter_name_equal(local,name))return record;
     }
     return NULL;
 }
@@ -69,12 +69,12 @@ int module_parameter_at(const char *module,size_t index,struct module_parameter_
     if(!values)return -ENOENT;
     int rc=-ENOENT;
     for(size_t i=0;i<values->count;++i) {
-        const struct kernel_param *record=&values->records[i];
+        const struct module_parameter *record=&values->records[i];
         const char *name=parameter_local(record,module,!owner);
-        if(!record->perm || !name || index--)continue;
+        if(!record->permissions || !name || index--)continue;
         size_t length=0;while(name[length])++length;
         if(length>=sizeof(out->name)){rc=-ENAMETOOLONG;break;}
-        __builtin_memcpy(out->name,name,length+1);out->permissions=record->perm;rc=0;break;
+        __builtin_memcpy(out->name,name,length+1);out->permissions=record->permissions;rc=0;break;
     }
     module_put(owner);return rc;
 }
@@ -94,8 +94,8 @@ int module_parameter_read(const char *module,const char *name,uint64_t offset,vo
     if(!module || !name)return -EINVAL;
     struct module *owner;struct parameter_values *values=parameters_get(module,&owner);
     if(!values)return -ENOENT;
-    const struct kernel_param *record=parameter_find(values,module,name,!owner);
-    int rc=!record ? -ENOENT : !(record->perm&0444u) ? -EIO :
+    const struct module_parameter *record=parameter_find(values,module,name,!owner);
+    int rc=!record ? -ENOENT : !(record->permissions&0444u) ? -EIO :
         parameter_value_read(record,offset,buffer,capacity,written);
     module_put(owner);return rc;
 }
@@ -116,9 +116,9 @@ int module_parameter_write(const char *module,const char *name,const void *buffe
     if(length>=4096)return -E2BIG;
     struct module *owner;struct parameter_values *values=parameters_get(module,&owner);
     if(!values)return -ENOENT;
-    const struct kernel_param *record=parameter_find(values,module,name,!owner);
+    const struct module_parameter *record=parameter_find(values,module,name,!owner);
     int rc=record ? 0 : -ENOENT;
-    if(!rc && !(record->perm&0222u))rc=-EIO;
+    if(!rc && !(record->permissions&0222u))rc=-EIO;
     char *text=NULL;
     if(!rc && !(text=kernel_malloc((size_t)length+1)))rc=-ENOMEM;
     if(!rc) {

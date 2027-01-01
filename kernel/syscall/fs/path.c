@@ -2,7 +2,7 @@
 #include <reliefnt/swap.h>
 
 struct object_lookup_credentials {
-    const struct task_struct *task;bool real_ids;
+    const struct task *task;bool real_ids;
 #ifdef CONFIG_SWAP
     bool search_started;
 #endif
@@ -14,7 +14,7 @@ struct object_lookup_credentials {
  * @return Zero or negative errno; metadata I/O runs under execution ownership
  * with no graph lock. Neither callback nor context survives this call.
  */
-static int object_lookup_search(void *context,const struct path *directory)
+static int object_lookup_search(void *context,const struct vfs_path *directory)
 {
     struct object_lookup_credentials *credentials=context;
 #ifdef CONFIG_SWAP
@@ -27,11 +27,11 @@ static int object_lookup_search(void *context,const struct path *directory)
 #ifdef CONFIG_SWAP
 /* Only the first operand of a matching open can retain this walk state.
  * Root/start and text survive waits independently of cwd and user memory. */
-static bool object_open_walk_scope(struct task_struct *task,struct task_lookup_path *saved,bool has_walk)
+static bool object_open_walk_scope(struct task *task,struct task_lookup_path *saved,bool has_walk)
 {
     if(!task || task!=sched_current_task() || !saved || !task->lookup_scope.armed ||
        saved!=&task->lookup_scope.paths[0] || !saved->name || (!!saved->walk)!=has_walk || saved->complete ||
-       !saved->root.mnt || !saved->start.mnt || saved->allow_empty || saved->real_ids ||
+       !saved->root.mount || !saved->start.mount || saved->allow_empty || saved->real_ids ||
        saved->dirfd!=LINUX_AT_FDCWD ||
        (saved->flags&~(TASK_LOOKUP_OPEN_WALK_RECLAIM_FLAG|VFS_LOOKUP_FOLLOW|VFS_LOOKUP_MISSING)))
         return false;
@@ -57,7 +57,7 @@ static bool object_open_walk_scope(struct task_struct *task,struct task_lookup_p
  * across EAGAIN, independently of CLONE_FS path changes, fd close/reuse or
  * user memory changes. No graph, scheduler or module lock spans callbacks.
  */
-static int object_lookup_run(struct mnt_namespace *ns,struct task_struct *task,int32_t dirfd,
+static int object_lookup_run(struct vfs_namespace *ns,struct task *task,int32_t dirfd,
                                 const char *raw,bool allow_empty,bool real_ids,uint32_t lookup_flags,
                                 struct task_lookup_path *saved,struct vfs_lookup_result *out)
 {
@@ -66,7 +66,7 @@ static int object_lookup_run(struct mnt_namespace *ns,struct task_struct *task,i
     if(!task || lookup_flags&~(VFS_LOOKUP_VALID&~VFS_LOOKUP_DIRFD))return -RELIEFOS_EINVAL;
     if(saved && task->lookup_scope.ns)ns=task->lookup_scope.ns;
     if(!ns || !ns->root)return -RELIEFOS_ENODEV;
-    const struct path *root,*start;
+    const struct vfs_path *root,*start;
     if(saved && saved->name) {
 #ifdef CONFIG_SWAP
         if(saved->flags&TASK_LOOKUP_OPEN_WALK_RECLAIM_FLAG) {
@@ -80,7 +80,7 @@ static int object_lookup_run(struct mnt_namespace *ns,struct task_struct *task,i
             if ((lookup_flags & VFS_LOOKUP_SCOPED) &&
                 !vfs_path_within(&saved->start, &saved->result.path))
                 return KERNEL_SYSCALL_PATH_RETRY;
-            *out=saved->result;out->path=(struct path){0};
+            *out=saved->result;out->path=(struct vfs_path){0};
             vfs_path_get(&saved->result.path,&out->path);return 0;
         }
         raw=saved->name;root=&saved->root;start=&saved->start;
@@ -90,7 +90,7 @@ static int object_lookup_run(struct mnt_namespace *ns,struct task_struct *task,i
         if(length==VFS_PATH_MAX)return -RELIEFOS_ENAMETOOLONG;
         struct task_fs_paths *paths=sched_task_paths(task);
         bool pinned_import=saved && saved->flags==TASK_LOOKUP_PATH_IMPORT_KIND &&
-            saved->root.mnt && saved->start.mnt && dirfd==LINUX_AT_FDCWD;
+            saved->root.mount && saved->start.mount && dirfd==LINUX_AT_FDCWD;
         root=pinned_import ? &saved->root : &paths->root;
         start=pinned_import ? &saved->start : &paths->cwd;
         if(!vfs_path_node(root) || !vfs_path_node(start))return -RELIEFOS_ENODEV;
@@ -100,9 +100,14 @@ static int object_lookup_run(struct mnt_namespace *ns,struct task_struct *task,i
             struct task_file *file=task_file_for_io(task,dirfd);
             if(file) {
                 if(raw[0] && file->node.type!=RELIEFOS_FS_TYPE_DIR)return -RELIEFOS_ENOTDIR;
-                start=&file->filp.f_path;
+                start=&file->path_ref;
             }
-            else return -RELIEFOS_EBADF;
+            else {
+                struct task_pty_fd *endpoint=task_pty_for_io(task,dirfd);
+                if(!endpoint || !endpoint->description)return -RELIEFOS_EBADF;
+                if(raw[0])return -RELIEFOS_ENOTDIR;
+                start=&endpoint->description->path_ref;
+            }
             if(!vfs_path_node(start))return -RELIEFOS_EBADF;
             if(raw[0] && vfs_path_node(start)->type!=RELIEFOS_FS_TYPE_DIR)return -RELIEFOS_ENOTDIR;
         }
@@ -110,7 +115,7 @@ static int object_lookup_run(struct mnt_namespace *ns,struct task_struct *task,i
             char *copy=kernel_malloc(length+1);
             if(!copy){return -RELIEFOS_ENOMEM;}
             __builtin_memcpy(copy,raw,length+1);
-            if (!task->lookup_scope.ns) { get_mnt_ns(ns); task->lookup_scope.ns = ns; }
+            if(!task->lookup_scope.ns)task->lookup_scope.ns=vfs_namespace_get(ns);
             if(!pinned_import) {
                 vfs_path_get(root,&saved->root);vfs_path_get(start,&saved->start);
             }
@@ -157,7 +162,7 @@ static int object_lookup_run(struct mnt_namespace *ns,struct task_struct *task,i
 #endif
     }
     if(!rc && saved) {
-        saved->result=*out;saved->result.path=(struct path){0};
+        saved->result=*out;saved->result.path=(struct vfs_path){0};
         vfs_path_get(&out->path,&saved->result.path);saved->complete=true;
     }
     return rc;
@@ -177,7 +182,7 @@ static int object_lookup_run(struct mnt_namespace *ns,struct task_struct *task,i
  * retries; unscoped trusted calls retain only the returned path. No text-prefix route
  * or diagnostic name is consulted; no graph lock spans backend callbacks.
  */
-int resolve_kernel_object_at_flags(struct mnt_namespace *ns,struct task_struct *task,int32_t dirfd,
+int resolve_kernel_object_at_flags(struct vfs_namespace *ns,struct task *task,int32_t dirfd,
                                      const char *raw,bool allow_empty,bool real_ids,
                                      uint32_t lookup_flags,struct vfs_lookup_result *out)
 {
@@ -201,7 +206,7 @@ int resolve_kernel_object_at_flags(struct mnt_namespace *ns,struct task_struct *
  * On EAGAIN a retry uses that copy even if user memory was changed/unmapped.
  * Unscoped copies and all per-call temporaries are released before return.
  */
-int resolve_user_object_at_flags(struct mnt_namespace *ns,struct task_struct *task,int32_t dirfd,
+int resolve_user_object_at_flags(struct vfs_namespace *ns,struct task *task,int32_t dirfd,
                                    uint64_t user_ptr,bool allow_empty,bool real_ids,
                                    uint32_t lookup_flags,struct vfs_lookup_result *out)
 {

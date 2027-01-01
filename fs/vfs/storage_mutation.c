@@ -11,7 +11,7 @@
  * execution ownership required, inode identity revalidated before mutation.
  * Native provider retains open backing, no graph/module lock spans native I/O.
  */
-int storage_backend_remove_node(void *context,const struct path *path,bool directory)
+int storage_backend_remove_node(void *context,const struct vfs_path *path,bool directory)
 {
     struct storage_volume *volume=context;
     if(!vfs_path_valid(path) || !path->dentry->parent)return -EINVAL;
@@ -41,13 +41,13 @@ int storage_backend_remove_node(void *context,const struct path *path,bool direc
  * @return Zero or input/readonly/provider errno. Execution ownership required.
  * Provider commit stays true after the namespace change.
  */
-int storage_backend_rename_node(void *context,const struct path *source,const struct path *parent,
-                                   const char *name,const struct path *target,bool *committed)
+int storage_backend_rename_node(void *context,const struct vfs_path *source,const struct vfs_path *parent,
+                                   const char *name,const struct vfs_path *target,bool *committed)
 {
     if(!committed)return -EINVAL;*committed=false;
     struct storage_volume *volume=context;
     if(!volume || !vfs_path_valid(source) || !vfs_path_valid(parent) || !source->dentry->parent ||
-       source->mnt != parent->mnt)return -EINVAL;
+       source->mount!=parent->mount)return -EINVAL;
     struct storage_node old_parent=source->dentry->parent->node,new_parent=*vfs_path_node(parent);
     const struct storage_node *node=vfs_path_node(source),*replaced=vfs_path_node(target);
     if(node->volume_id!=volume->volume_id || new_parent.volume_id!=volume->volume_id)return -EXDEV;

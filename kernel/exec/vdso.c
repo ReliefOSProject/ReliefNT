@@ -93,7 +93,7 @@ static int vdso_prepare_image(void)
 }
 
 /* Return the first page after a collision, or start when the range is free. */
-static uint64_t vdso_skip_collision(struct task_struct *task, uint64_t start, uint64_t length)
+static uint64_t vdso_skip_collision(struct task *task, uint64_t start, uint64_t length)
 {
     uint64_t end = start + length;
     uint64_t next = start;
@@ -110,7 +110,7 @@ static uint64_t vdso_skip_collision(struct task_struct *task, uint64_t start, ui
     return start;
 }
 
-static uint64_t vdso_find_range(struct task_struct *task, uint64_t length)
+static uint64_t vdso_find_range(struct task *task, uint64_t length)
 {
     const uint64_t low = RELIEFNT_KERNEL_HOLE_END;
     uint64_t stack_top = sched_task_mm(task)->initial_stack_top;
@@ -137,7 +137,7 @@ static uint64_t vdso_find_range(struct task_struct *task, uint64_t length)
     return 0;
 }
 
-static int vdso_reserve_vma(struct task_struct *task, uint32_t *index)
+static int vdso_reserve_vma(struct task *task, uint32_t *index)
 {
     uint32_t capacity = sched_task_vma_capacity(task);
     for (uint32_t i = 0; i <= capacity; ++i) {
@@ -152,7 +152,7 @@ static int vdso_reserve_vma(struct task_struct *task, uint32_t *index)
     return -LINUX_ENOMEM;
 }
 
-int vdso_map_task(struct task_struct *task, uint64_t *ehdr)
+int vdso_map_task(struct task *task, uint64_t *ehdr)
 {
     if (!ehdr) return -LINUX_EINVAL;
     *ehdr = 0;

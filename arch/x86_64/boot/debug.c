@@ -26,7 +26,7 @@ uint64_t arch_user_debug_status(void)
  */
 void arch_user_debug_restore(void)
 {
-    const struct task_struct *task = sched_current_task();
+    const struct task *task = sched_current_task();
     if (!task || !(task->ptrace_dr7 & 0xff)) return;
     uint64_t control = (task->ptrace_dr7 & 0xffff03ffu) | 0x400u;
     __asm__ volatile("mov %0,%%dr0; mov %1,%%dr1; mov %2,%%dr2; mov %3,%%dr3; "

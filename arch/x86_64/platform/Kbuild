@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # Objects are owned by this directory; child modules own their own lists.
-obj-y := platform.o vmware.o
+obj-y := pci.o pci_irq.o platform.o power.o
 
 include $(srctree)/scripts/Makefile.module

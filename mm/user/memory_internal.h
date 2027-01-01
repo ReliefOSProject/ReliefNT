@@ -9,6 +9,7 @@
 #include <reliefnt/chrdev.h>
 #include <reliefnt/device_mapping.h>
 #include <reliefnt/framebuffer.h>
+#include <reliefnt/drm.h>
 #include <reliefnt/mm.h>
 #include <reliefnt/lock.h>
 #include <reliefnt/panic.h>
@@ -138,7 +139,7 @@ int align_user_len(uint64_t len, uint64_t *out);
  * @param task Value supplied by the caller.
  * @return The value or status produced by the operation.
  */
-struct task_vma *task_vma_free_slot(struct task_struct *task);
+struct task_vma *task_vma_free_slot(struct task *task);
 
 /**
  * Find a free VMA slot without retaining a pointer across metadata growth.
@@ -146,7 +147,7 @@ struct task_vma *task_vma_free_slot(struct task_struct *task);
  * @param index_out Receives the stable VMA slot index.
  * @return Zero on success or a negative errno when the store cannot grow.
  */
-int task_vma_free_slot_index(struct task_struct *task, uint32_t *index_out);
+int task_vma_free_slot_index(struct task *task, uint32_t *index_out);
 
 /** @brief Clear one retired VMA after its user PTEs have been removed.
  * @param vma Owned metadata slot, nullable; all backing references are consumed.
@@ -171,7 +172,7 @@ void task_vma_retain_file(struct task_vma *dst,
  * @param end Value supplied by the caller.
  * @return The value or status produced by the operation.
  */
-struct task_vma *task_vma_containing(struct task_struct *task, uint64_t start, uint64_t end);
+struct task_vma *task_vma_containing(struct task *task, uint64_t start, uint64_t end);
 
 /**
  * Task vma can record mapping.
@@ -187,7 +188,7 @@ struct task_vma *task_vma_containing(struct task_struct *task, uint64_t start, u
  *        adjacent mappings coalesce only when this OFD identity also matches.
  * @return The value or status produced by the operation.
  */
-int task_vma_can_record_mapping(struct task_struct *task, uint64_t start, uint64_t end,
+int task_vma_can_record_mapping(struct task *task, uint64_t start, uint64_t end,
                                        uint64_t prot, uint32_t flags,
                                        const struct storage_node *file_node,
                                        uint64_t file_offset, uint32_t max_prot,
@@ -207,7 +208,7 @@ int task_vma_can_record_mapping(struct task_struct *task, uint64_t start, uint64
  *        adjacent mappings coalesce only when this OFD identity also matches.
  * @return The value or status produced by the operation.
  */
-int task_vma_record_mapping(struct task_struct *task, uint64_t start, uint64_t end,
+int task_vma_record_mapping(struct task *task, uint64_t start, uint64_t end,
                                    uint64_t prot, uint32_t flags,
                                    const struct storage_node *file_node,
                                    uint64_t file_offset, uint32_t max_prot,
@@ -220,22 +221,22 @@ int task_vma_record_mapping(struct task_struct *task, uint64_t start, uint64_t e
  * @param end Value supplied by the caller.
  * @return The value or status produced by the operation.
  */
-int task_vma_overlaps(const struct task_struct *task, uint64_t start, uint64_t end);
+int task_vma_overlaps(const struct task *task, uint64_t start, uint64_t end);
 
 /**
  * Task vma count.
  * @param task Value supplied by the caller.
  * @return The value or status produced by the operation.
  */
-uint32_t task_vma_count(const struct task_struct *task);
+uint32_t task_vma_count(const struct task *task);
 
-uint64_t task_vma_total_bytes(const struct task_struct *task);
+uint64_t task_vma_total_bytes(const struct task *task);
 
 /** @brief Check the net address-space cost before publishing a mapping.
  * @param task Execution-owned MM. @param start Destination start.
  * @param end Destination end. @param retiring Bytes at a separate remap source.
  * @return True if the replacement fits the soft RLIMIT_AS. */
-bool task_address_space_can_map(const struct task_struct *task, uint64_t start, uint64_t end,
+bool task_address_space_can_map(const struct task *task, uint64_t start, uint64_t end,
                                 uint64_t retiring);
 
 /** @brief Test whether a VMA is chargeable as private writable data.
@@ -249,12 +250,12 @@ static inline bool task_vma_is_data(uint32_t prot, uint32_t flags)
 
 /** @brief Read the data limit used by Linux VMA admission.
  * @param task Execution-owned user task. @return Byte limit or LINUX_RLIM_INFINITY. */
-uint64_t task_vma_data_limit(const struct task_struct *task);
+uint64_t task_vma_data_limit(const struct task *task);
 
 /** @brief Count private writable VMA bytes outside a replacement interval.
  * @param task Execution-owned MM. @param start Excluded start or zero.
  * @param end Excluded end or zero. @return Virtual data size in bytes. */
-uint64_t task_vma_data_bytes(const struct task_struct *task, uint64_t start, uint64_t end);
+uint64_t task_vma_data_bytes(const struct task *task, uint64_t start, uint64_t end);
 
 /**
  * Task unmap pages.
@@ -262,30 +263,30 @@ uint64_t task_vma_data_bytes(const struct task_struct *task, uint64_t start, uin
  * @param start Value supplied by the caller.
  * @param end Value supplied by the caller.
  */
-void task_unmap_pages(struct task_struct *task, uint64_t start, uint64_t end);
+void task_unmap_pages(struct task *task, uint64_t start, uint64_t end);
 
 /** @brief Count locked virtual bytes owned by the task's shared MM.
  * @param task Borrowed user task under execution ownership.
  * @return Locked bytes, counting each VMA interval once.
  */
-uint64_t mm_locked_bytes(struct task_struct *task);
+uint64_t mm_locked_bytes(struct task *task);
 
 /** @brief Read future-lock policy for a stable CR3 ownership identity.
  * @param as Borrowed live address space. @return Linux MCL_FUTURE/ONFAULT bits.
  */
-uint32_t mm_lock_flags(struct mm_struct *as);
+uint32_t mm_lock_flags(struct address_space *as);
 
 /** @brief Ensure private state exists for one live CR3 and its generation.
  * @param as Borrowed live address space. @return Zero or negative ENOMEM.
  */
-int mm_context_ensure(struct mm_struct *as);
+int mm_context_ensure(struct address_space *as);
 
 struct mm_identity { uint64_t cr3, generation; };
 /** @brief Obtain a generation-bearing identity for a pinned live root.
  * @param as Borrowed address space. @param out Required identity output.
  * @return Zero or negative ENOMEM; identity remains valid until root destruction.
  */
-int mm_context_identity(struct mm_struct *as, struct mm_identity *out);
+int mm_context_identity(struct address_space *as, struct mm_identity *out);
 
 /* A checked mlock keeps this private record on its reserved kernel stack.
  * Only mm_context_lock_intent_begin/end may link or unlink it. */
@@ -299,7 +300,7 @@ struct mm_lock_intent {
  * @param end Exclusive address. @param intent Caller-owned live stack record.
  * @return Zero or negative ENOMEM. No public lock policy or quota is changed.
  */
-int mm_context_lock_intent_begin(struct mm_struct *as, uint64_t start,
+int mm_context_lock_intent_begin(struct address_space *as, uint64_t start,
                                  uint64_t end, struct mm_lock_intent *intent);
 /** @brief Remove an intent without allocation, even after its root is retired.
  * @param intent Previously registered caller-owned record.
@@ -311,7 +312,7 @@ void mm_context_lock_intent_end(struct mm_lock_intent *intent);
  * Future eviction providers must query this before retiring a resident leaf;
  * explicit userspace discard remains allowed and advances the MM revision.
  */
-bool mm_context_lock_intent_intersects(struct mm_struct *as, uint64_t start,
+bool mm_context_lock_intent_intersects(struct address_space *as, uint64_t start,
                                        uint64_t end);
 
 /* VMA mutation contract: under execution ownership, publish a revision change
@@ -327,17 +328,17 @@ bool mm_context_lock_intent_intersects(struct mm_struct *as, uint64_t start,
  * between the change and the mark.
  * A missing context means no active walk. Root destruction invalidates identity.
  */
-void mm_context_vma_changed(struct mm_struct *as);
+void mm_context_vma_changed(struct address_space *as);
 
 /** @brief Publish future-lock policy on an already ensured MM identity.
  * @param as Borrowed live address space. @param flags Linux future-lock bits.
  */
-void mm_context_set_lock_flags(struct mm_struct *as, uint32_t flags);
+void mm_context_set_lock_flags(struct address_space *as, uint32_t flags);
 
 /** @brief Retire identity metadata before its CR3 page can be reused.
  * @param as Address space whose root is being destroyed; NULL is ignored.
  */
-void mm_context_destroy(struct mm_struct *as);
+void mm_context_destroy(struct address_space *as);
 
 /** @brief Publish one root-scoped nonresident slot owner.
  * @param as Live execution-owned root. @param page Aligned user address.
@@ -345,81 +346,81 @@ void mm_context_destroy(struct mm_struct *as);
  * @return Zero after transferring the reference, or negative errno leaving it
  * with the caller. No PTE is changed; publication requires the same writer.
  */
-int mm_swap_record_insert(struct mm_struct *as, uint64_t page, uint64_t token);
+int mm_swap_record_insert(struct address_space *as, uint64_t page, uint64_t token);
 /** @brief Insert a reclaim record, allowing its narrowly audited reserve pool.
  * @param as Pinned root. @param page Aligned address. @param token Owned slot.
  * @return Zero on transfer, negative errno retaining caller ownership.
  * Caller holds the sole outer execution writer without other locks.
  */
-int mm_swap_record_insert_reclaim(struct mm_struct *as, uint64_t page, uint64_t token);
+int mm_swap_record_insert_reclaim(struct address_space *as, uint64_t page, uint64_t token);
 /** @brief Borrow the slot token belonging to one root and page.
  * @param as Live execution-owned root. @param page Aligned user address.
  * @return Complete opaque token or zero when absent; no new reference.
  */
-uint64_t mm_swap_record_lookup(struct mm_struct *as, uint64_t page);
+uint64_t mm_swap_record_lookup(struct address_space *as, uint64_t page);
 /** @brief Find the next swap record in an execution-owned root.
  * @param as Pinned root. @param start Inclusive aligned address.
  * @param page Receives its virtual address. @param token Receives the borrowed
  * full slot identity. @return True when found; no reference survives the writer.
  */
-bool mm_swap_record_next(struct mm_struct *as, uint64_t start,
+bool mm_swap_record_next(struct address_space *as, uint64_t start,
                          uint64_t *page, uint64_t *token);
 /** @brief Remove and release one slot owner, if present.
  * @param as Live execution-owned root. @param page Aligned user address.
  * No PTE is changed; the caller serializes both changes under the writer.
  */
-void mm_swap_record_remove(struct mm_struct *as, uint64_t page);
+void mm_swap_record_remove(struct address_space *as, uint64_t page);
 /** @brief Retain a source slot for an independent child root.
  * @param source Live execution-owned source. @param target New child root.
  * @param page Source and destination virtual page. @return Zero or negative
  * errno; failed insertion releases any newly acquired slot reference. ENOMEM
  * only denotes ordinary child context/record allocation failure, with no I/O.
  */
-int mm_swap_clone_leaf(struct mm_struct *source, struct mm_struct *target,
+int mm_swap_clone_leaf(struct address_space *source, struct address_space *target,
                        uint64_t page);
 /** @brief Retain a slot owner at a different virtual page or root.
  * @param source Live source root. @param target Live destination root.
  * @param source_page Aligned source page. @param target_page Aligned destination.
  * @return Zero after transfer or negative errno with no target record published.
  */
-int mm_swap_copy_record(struct mm_struct *source, struct mm_struct *target,
+int mm_swap_copy_record(struct address_space *source, struct address_space *target,
                         uint64_t source_page, uint64_t target_page);
 
 /** @brief Give a new shared-anonymous interval a RAM-backed sharing object.
  * @param as Pinned live root. @param start First page. @param end Exclusive end.
  * @return Zero or negative ENOMEM; requires exclusive execution ownership.
  */
-int mm_shared_create(struct mm_struct *as, uint64_t start, uint64_t end);
+int mm_shared_create(struct address_space *as, uint64_t start, uint64_t end);
 
 /** @brief Remove shared-anonymous interval owners after preflighting any split.
  * @param as Pinned live root. @param start First page. @param end Exclusive end.
  * @return Zero or negative ENOMEM without modification; execution-owned context.
  */
-int mm_shared_forget(struct mm_struct *as, uint64_t start, uint64_t end);
+int mm_shared_forget(struct address_space *as, uint64_t start, uint64_t end);
 
 /** @brief Retain source shared-anonymous intervals for a new fork root.
  * @param src Pinned source root. @param dst New destination root.
  * @return Zero or negative ENOMEM only for ordinary context/span allocation;
  * no provider callback or I/O occurs, and partial state is retired with dst.
  */
-int mm_shared_clone(struct mm_struct *src, struct mm_struct *dst);
+int mm_shared_clone(struct address_space *src, struct address_space *dst);
 
 /** @brief Populate one shared-anonymous PTE from its RAM backing object.
  * @param as Pinned root. @param page Aligned address. @param flags PTE flags.
  * @return Zero on success, -ENOENT for an unregistered interval or -ENOMEM.
  */
-int mm_shared_fault(struct mm_struct *as, uint64_t page, uint64_t flags);
+int mm_shared_fault(struct address_space *as, uint64_t page, uint64_t flags);
 
 /** @brief Test whether a shared-anonymous backing page currently exists.
  * @param as Pinned root. @param page Aligned address. @return True if resident.
  */
-bool mm_shared_resident(struct mm_struct *as, uint64_t page);
+bool mm_shared_resident(struct address_space *as, uint64_t page);
 
 /** @brief Alias shared backing spans into an already reserved destination.
  * @param as Pinned root. @param source Old first page. @param target New first page.
  * @param length Page-aligned byte count. @return Zero or negative ENOMEM.
  */
-int mm_shared_alias(struct mm_struct *as, uint64_t source, uint64_t target,
+int mm_shared_alias(struct address_space *as, uint64_t source, uint64_t target,
                     uint64_t length);
 
 /** @brief Populate one admitted page for an ordinary memory lock.
@@ -427,7 +428,7 @@ int mm_shared_alias(struct mm_struct *as, uint64_t source, uint64_t target,
  * @return Zero, negative EFAULT for inaccessible pages, or negative ENOMEM
  *         for allocation failure; private writable COW is made exclusive.
  */
-int task_populate_lock_page(struct task_struct *task, uint64_t page);
+int task_populate_lock_page(struct task *task, uint64_t page);
 
 /** @brief Populate a page using its already located, execution-owned VMA.
  * @param task Current execution-owned user MM. @param vma Live covering slot;
@@ -435,13 +436,13 @@ int task_populate_lock_page(struct task_struct *task, uint64_t page);
  * @param page Aligned page address. @return Zero or the fault/provider errno.
  * Performs no VMA-store search; no pointer is retained after return.
  */
-int task_populate_lock_vma_page(struct task_struct *task, struct task_vma *vma, uint64_t page);
+int task_populate_lock_vma_page(struct task *task, struct task_vma *vma, uint64_t page);
 
 /** @brief Populate an implicit-stack page already verified to have no VMA.
  * @param task Execution-owned user MM. @param page Aligned page address.
  * @return Zero or the fault/allocator errno. Performs no VMA-store search.
  */
-int task_populate_lock_stack_page(struct task_struct *task, uint64_t page);
+int task_populate_lock_stack_page(struct task *task, uint64_t page);
 
 /** @brief Cooperatively populate an already locked, page-aligned interval.
  * @param start First address. @param end Exclusive end. @param checked Report
@@ -456,16 +457,16 @@ int mm_populate_locked_range(uint64_t start, uint64_t end, bool checked);
  * @param old_low Previous stack low bound. @param mode MCL_FUTURE policy.
  * @return Zero or negative ENOMEM; failure rolls back new PTEs and metadata.
  */
-int mm_lock_future_stack(struct task_struct *task, uint64_t low, uint64_t old_low, uint32_t mode);
+int mm_lock_future_stack(struct task *task, uint64_t low, uint64_t old_low, uint32_t mode);
 
 /** @brief Transfer an already-admitted lock policy to a remap destination.
  * @param task Execution-owned MM. @param start First page. @param end Exclusive end.
  * @param onfault Preserve deferred population. @return Zero or negative errno.
  * The caller checks final net quota and rolls back the destination on failure.
  */
-int mm_lock_remap(struct task_struct *task, uint64_t start, uint64_t end, bool onfault);
+int mm_lock_remap(struct task *task, uint64_t start, uint64_t end, bool onfault);
 
-void syscall_mm_truncate_file(struct task_struct *task, const struct storage_node *node, uint64_t size);
+void syscall_mm_truncate_file(struct task *task, const struct storage_node *node, uint64_t size);
 
 /**
  * Task map anonymous pages.
@@ -475,15 +476,15 @@ void syscall_mm_truncate_file(struct task_struct *task, const struct storage_nod
  * @param page_flags Value supplied by the caller.
  * @return The value or status produced by the operation.
  */
-int task_map_anonymous_pages(struct task_struct *task, uint64_t start, uint64_t end,
+int task_map_anonymous_pages(struct task *task, uint64_t start, uint64_t end,
                                     uint64_t page_flags);
 
 /** @brief Distinguish a missing mapping from denied access to an existing VMA. */
-int syscall_page_fault_signal_code(struct task_struct *task, uint64_t address);
+int syscall_page_fault_signal_code(struct task *task, uint64_t address);
 
-int syscall_handle_private_anon_fault(struct task_struct *task, uint64_t fault_addr, uint64_t error);
+int syscall_handle_private_anon_fault(struct task *task, uint64_t fault_addr, uint64_t error);
 
-int syscall_handle_task_page_fault(struct task_struct *task, uint64_t fault_addr, uint64_t error);
+int syscall_handle_task_page_fault(struct task *task, uint64_t fault_addr, uint64_t error);
 
 /** @brief Resolve a user fault in the current task's address space. */
 int syscall_handle_user_page_fault(uint64_t fault_addr, uint64_t error);
@@ -584,7 +585,7 @@ int64_t syscall_mm_madvise(uint64_t addr, uint64_t len, uint64_t advice);
  * @return Address or negative errno. All PTE refs acquired here are rolled back
  * on failure; registry backing and attachment ownership stay with the caller.
  */
-int64_t syscall_mm_map_sysv_shm(struct task_struct *task, uint64_t address, uint64_t length,
+int64_t syscall_mm_map_sysv_shm(struct task *task, uint64_t address, uint64_t length,
     uint32_t prot, uint32_t max_prot, bool remap,
     struct sysv_shm_attachment *attachment, struct shmem_page *const *pages);
 

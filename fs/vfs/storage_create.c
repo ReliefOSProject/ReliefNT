@@ -23,10 +23,10 @@ static int storage_backend_create_member(void *context,const struct storage_node
     if(!volume || !parent || !name || !value || !out || parent->volume_id!=volume->volume_id)return -EINVAL;
     const struct storage_filesystem_ops *ops=volume->fs_ops;
     if(volume->mount_flags&MS_RDONLY || (ops && (ops->flags&STORAGE_FS_READONLY)))return -EROFS;
-    bool special=type==S_IFCHR || type==S_IFBLK;
+    bool special=type==LINUX_S_IFCHR || type==LINUX_S_IFBLK;
     if(!ops || (special ? !ops->create_device : !ops->create))return -EOPNOTSUPP;
     struct reliefos_permissions metadata=*value;
-    if(!ops->set_acl && type!=S_IFLNK)metadata.mode&=~umask;
+    if(!ops->set_acl && type!=LINUX_S_IFLNK)metadata.mode&=~umask;
     value=&metadata;
     struct storage_node directory=*parent;int rc=storage_inode_refresh(&directory);if(rc)return rc;
     parent=&directory;
@@ -38,7 +38,7 @@ static int storage_backend_create_member(void *context,const struct storage_node
         struct storage_inode_ref *reference=NULL;rc=storage_inode_get(out,&reference);
         if(!rc)*pin=reference;
         else {
-            int cleanup=ops->remove ? ops->remove(volume,parent,name,out,type==S_IFDIR) : -EOPNOTSUPP;
+            int cleanup=ops->remove ? ops->remove(volume,parent,name,out,type==LINUX_S_IFDIR) : -EOPNOTSUPP;
             if(cleanup)rc=cleanup;storage_cache_invalidate();
         }
     }

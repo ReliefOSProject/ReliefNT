@@ -1,5 +1,4 @@
 /* SPDX-License-Identifier: Apache-2.0 */
-#include <linux/spinlock.h>
 #include <reliefnt/storage_wait.h>
 #include <reliefnt/export.h>
 #include <reliefnt/sched.h>
@@ -8,13 +7,13 @@
 
 /* Ordering: event_lock -> waiters.lock -> scheduler lock. IRQ publishers never
  * take the filesystem execution writer, transport lock or a controller lock. */
-static DEFINE_RAW_SPINLOCK(event_lock);
-static struct kernel_wait_queue waiters={.lock=__RAW_SPIN_LOCK_UNLOCKED(lock)};
+static struct kernel_spinlock event_lock=KERNEL_SPINLOCK_INIT;
+static struct kernel_wait_queue waiters={.lock=KERNEL_SPINLOCK_INIT};
 static uint64_t generation;
 /* Per execution transaction, never accessed by an interrupt. */
 static uint64_t wait_deadline;
 
-void storage_wait_cancel(struct task_struct *task)
+void storage_wait_cancel(struct task *task)
 {
     if (task && task->waiting_queue == &waiters)
         kernel_wait_queue_remove(&waiters, task);
@@ -44,10 +43,10 @@ void storage_wait_hint(uint64_t deadline)
  */
 void storage_completion_notify(void)
 {
-    uint64_t flags;raw_spin_lock_irqsave(&event_lock, flags);
+    uint64_t flags;kernel_spin_lock_irqsave(&event_lock,&flags);
     __atomic_add_fetch(&generation,1,__ATOMIC_RELEASE);
     kernel_wait_queue_wake_all(&waiters);
-    raw_spin_unlock_irqrestore(&event_lock,flags);
+    kernel_spin_unlock_irqrestore(&event_lock,flags);
 }
 
 /** @brief Snapshot storage progress without acquiring the completion lock.
@@ -64,14 +63,14 @@ uint64_t storage_completion_generation(void)
  */
 void storage_wait_sleep(uint64_t observed)
 {
-    uint64_t flags;raw_spin_lock_irqsave(&event_lock, flags);
+    uint64_t flags;kernel_spin_lock_irqsave(&event_lock,&flags);
     if(__atomic_load_n(&generation,__ATOMIC_ACQUIRE)==observed) {
         uint64_t now=time_ticks(),deadline=wait_deadline;
         if(!deadline)deadline=now+1;
         if(deadline>now && kernel_wait_queue_sleep_current_until(&waiters,deadline))
             sched_sleep_current_until(now+1);
     }
-    raw_spin_unlock_irqrestore(&event_lock,flags);
+    kernel_spin_unlock_irqrestore(&event_lock,flags);
 }
 EXPORT_SYMBOL(storage_wait_hint);
 EXPORT_SYMBOL(storage_completion_notify);

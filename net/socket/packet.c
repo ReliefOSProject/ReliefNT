@@ -4,12 +4,11 @@
 #include <reliefnt/net_ipv6.h>
 #include <reliefnt/net_udp.h>
 #include <reliefnt/proc_stats.h>
+#include <reliefnt/e1000.h>
 #include <reliefnt/net_device.h>
 #include <reliefnt/net_interface.h>
-#include <net/net_namespace.h>
-#include <net/ip.h>
-#include <linux/random.h>
-#include <linux/user_namespace.h>
+#include <reliefnt/net_namespace.h>
+#include <reliefnt/user_namespace.h>
 #include <reliefnt/heap.h>
 #include <reliefnt/sched.h>
 #include <reliefnt/syscall.h>
@@ -17,7 +16,7 @@
 #include <reliefnt/usercopy.h>
 #include <reliefnt/socket_usercopy.h>
 #include <reliefnt/time.h>
-#include <linux/futex.h>
+#include <reliefnt/futex.h>
 #include <reliefnt/wait.h>
 #include <linux/socket.h>
 #include <linux/in.h>
@@ -61,7 +60,7 @@ struct packet_error {
     uint8_t data[];
 };
 struct packet_socket {
-    struct net *net_ns;
+    struct net_namespace *net_ns;
     int domain, type, protocol, ifindex;
     uint32_t local_ip, remote_ip;
     uint32_t uid;
@@ -168,7 +167,7 @@ static void packet_timestamp(const struct packet_socket *s, struct packet_messag
  * Broad-multicast hardware is narrowed in software. Existing IPv4/IPv6 multicast
  * reception remains available to their protocol stacks and packet taps.
  */
-static bool packet_multicast_admitted(struct net *ns, uint32_t ifindex,
+static bool packet_multicast_admitted(struct net_namespace *ns, uint32_t ifindex,
                                       const uint8_t *frame, uint16_t protocol)
 {
     static const uint8_t broadcast[6] = {255, 255, 255, 255, 255, 255};
@@ -248,21 +247,37 @@ static struct packet_socket *packet_of(const struct task_file *file)
 }
 
 /** @copydoc task_packet_namespace */
-struct net *task_packet_namespace(const struct task_file *file)
+struct net_namespace *task_packet_namespace(const struct task_file *file)
 {
     const struct packet_socket *s = packet_of(file);
     return s ? s->net_ns : NULL;
 }
 
-static bool ping_group_allowed(const struct task_struct *task)
+static uint32_t initial_ping_groups[2] = {1, 0};
+
+void net_ping_group_get(struct net_namespace *ns, uint32_t groups[2])
 {
-    kgid_t low, high;
-    inet_get_ping_group_range_net(task->nsproxy->net_ns ? task->nsproxy->net_ns : &init_net, &low, &high);
-    uint32_t range[2] = { __kgid_val(low), __kgid_val(high) };
+    static const uint32_t disabled[2] = {1, 0};
+    const uint32_t *range = ns ? (ns->ping_groups_set ? ns->ping_group_range : disabled)
+                               : initial_ping_groups;
+    __builtin_memcpy(groups, range, sizeof(initial_ping_groups));
+}
+
+void net_ping_group_set(struct net_namespace *ns, const uint32_t groups[2])
+{
+    uint32_t *range = ns ? ns->ping_group_range : initial_ping_groups;
+    if (ns) ns->ping_groups_set = true;
+    __builtin_memcpy(range, groups, sizeof(initial_ping_groups));
+}
+
+static bool ping_group_allowed(const struct task *task)
+{
+    uint32_t range[2];
+    net_ping_group_get(task->net_ns, range);
     if (task->egid >= range[0] && task->egid <= range[1]) return true;
     if (!task->groups) return false;
-    for (int i = 0; i < task->groups->ngroups; ++i)
-        if (task->groups->gid[i].val >= range[0] && task->groups->gid[i].val <= range[1])
+    for (uint32_t i = 0; i < task->groups->count; ++i)
+        if (task->groups->ids[i] >= range[0] && task->groups->ids[i] <= range[1])
             return true;
     return false;
 }
@@ -293,7 +308,7 @@ static uint16_t packet_checksum(const void *bytes, uint32_t length)
  * @param input Ethernet frame under the execution lock.
  * @param length Complete frame length.
  */
-void net_packet_input_on(struct net *ns, uint32_t ifindex, const void *input, uint32_t length)
+void net_packet_input_on(struct net_namespace *ns, uint32_t ifindex, const void *input, uint32_t length)
 {
     if (length < 14 || length > 65549) return;
     const uint8_t *frame = input;
@@ -357,7 +372,7 @@ void net_packet_input_on(struct net *ns, uint32_t ifindex, const void *input, ui
  * @param source Peer address. @param destination Local address. @param protocol Next header.
  * @param data Borrowed upper-layer bytes. @param length Byte count. @param ifindex Interface.
  * @param hops Received hop limit. */
-void net_raw6_input(struct net *ns, const struct in6_addr *source, const struct in6_addr *destination,
+void net_raw6_input(struct net_namespace *ns, const struct in6_addr *source, const struct in6_addr *destination,
                     uint8_t protocol, const void *data, uint32_t length,
                     uint32_t ifindex, uint8_t hops)
 {
@@ -560,7 +575,7 @@ static int packet_recv(struct task_file *file, void *data, uint32_t length,
     net_poll_packets();
     if (!s->head) {
         if ((file->flags & RELIEFOS_O_NONBLOCK) || (flags & MSG_DONTWAIT)) return -LINUX_EAGAIN;
-        struct task_struct *task = sched_current_task();
+        struct task *task = sched_current_task();
         uint64_t now = time_ticks();
         if (!task->socket_io_deadline) {
             task->socket_io_timed = s->timeout_immediate || s->timeout != 0;
@@ -706,7 +721,7 @@ void task_packet_release(struct task_file *file)
         kernel_free(m);
     }
     kernel_free(s->filter);
-    put_net(s->net_ns);
+    net_namespace_put(s->net_ns);
     kernel_free(s);
     file->aux = 0;
 }
@@ -719,7 +734,7 @@ void task_packet_release(struct task_file *file)
 static int packet6_option(struct packet_socket *s, bool set, uint32_t level, uint32_t option,
                           uint64_t pointer, uint64_t length_or_pointer)
 {
-    struct task_struct *task = sched_current_task();
+    struct task *task = sched_current_task();
     uint32_t length = (uint32_t)length_or_pointer;
     if (!set) { int ret = socket_user_length(task, length_or_pointer, &length); if (ret) return ret; }
     if ((int32_t)length < 0) return -LINUX_EINVAL;
@@ -823,7 +838,7 @@ int64_t syscall_packet(uint64_t number, uint64_t a0, uint64_t a1, uint64_t a2,
                        uint64_t a3, uint64_t a4, uint64_t a5)
 {
     (void)a5;
-    struct task_struct *task = sched_current_task();
+    struct task *task = sched_current_task();
     if (!task) return -LINUX_ESRCH;
     if (number == __NR_socket) {
         int type = (int)a1 & 15;
@@ -835,7 +850,7 @@ int64_t syscall_packet(uint64_t number, uint64_t a0, uint64_t a1, uint64_t a2,
         if ((a0 == AF_INET || a0 == AF_INET6) && (!a2 || a2 > 255)) return -LINUX_EPROTONOSUPPORT;
         if (ping) {
             if (!ping_group_allowed(task)) return -LINUX_EACCES;
-        } else if (!task_ns_capable(task, task->nsproxy->net_ns ? task->nsproxy->net_ns->user_ns : NULL, CAP_NET_RAW)) {
+        } else if (!task_ns_capable(task, task->net_ns ? task->net_ns->user_ns : NULL, CAP_NET_RAW)) {
             return -LINUX_EPERM;
         }
         unsigned index = 0;
@@ -846,7 +861,7 @@ int64_t syscall_packet(uint64_t number, uint64_t a0, uint64_t a1, uint64_t a2,
         struct task_file *file;
         int fd = task_allocate_fd(task, 0, &file);
         if (fd < 0) { kernel_free(s); return fd; }
-        *s = (struct packet_socket){.net_ns = get_net(task->nsproxy->net_ns),
+        *s = (struct packet_socket){.net_ns = net_namespace_get(task->net_ns),
             .domain = (int)a0, .type = type, .protocol = (int)a2,
             .uid = task->euid, .ino = (4ULL << 60) | ++packet_ino,
             .hdrincl = (int)a0 == AF_INET && (int)a2 == 255,
@@ -859,7 +874,7 @@ int64_t syscall_packet(uint64_t number, uint64_t a0, uint64_t a1, uint64_t a2,
         }
         sockets[index] = s;
         file->flags = TASK_FILE_FLAG_SOCKET | TASK_FILE_FLAG_SOCKET_INET | RELIEFOS_O_RDWR | (a1 & SOCK_NONBLOCK ? RELIEFOS_O_NONBLOCK : 0);
-        task_fd_set_descriptor_flags(task, fd, a1 & SOCK_CLOEXEC ? RELIEFOS_FD_CLOEXEC : 0);
+        file->fd_flags = a1 & SOCK_CLOEXEC ? RELIEFOS_FD_CLOEXEC : 0;
         file->kind = TASK_FILE_KIND_PACKET;
         task_socket_inode_init(file, task, s->ino);
         file->aux = (uintptr_t)s;
@@ -1120,7 +1135,7 @@ int64_t syscall_packet(uint64_t number, uint64_t a0, uint64_t a1, uint64_t a2,
 }
 
 /** @copydoc net_ipv6_socket_extended_error_on */
-void net_ipv6_socket_extended_error_on(struct net *ns, uint32_t ifindex,
+void net_ipv6_socket_extended_error_on(struct net_namespace *ns, uint32_t ifindex,
     const uint8_t *packet, uint32_t length, const struct sock_extended_err *error,
     const struct sockaddr_storage *offender)
 {
@@ -1168,7 +1183,7 @@ void net_ipv6_socket_extended_error_on(struct net *ns, uint32_t ifindex,
 }
 
 /** @copydoc net_ipv6_socket_error_on */
-void net_ipv6_socket_error_on(struct net *ns, uint32_t ifindex,
+void net_ipv6_socket_error_on(struct net_namespace *ns, uint32_t ifindex,
     const uint8_t *packet, uint32_t length, int error, uint32_t mtu)
 {
     struct sock_extended_err extended = {.ee_errno = (uint32_t)error,
@@ -1179,7 +1194,7 @@ void net_ipv6_socket_error_on(struct net *ns, uint32_t ifindex,
 /** @brief Render one network's raw IPv6 endpoints and receive queue sizes.
  * @param ns Borrowed network, NULL for the permanent initial network.
  * @param stream Caller-owned proc output. */
-static void net_raw6_proc_emit(struct net *ns, struct text_stream *stream)
+static void net_raw6_proc_emit(struct net_namespace *ns, struct text_stream *stream)
 {
     text_string(stream,"  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n");
     unsigned index = 0;
@@ -1198,7 +1213,7 @@ static void net_raw6_proc_emit(struct net *ns, struct text_stream *stream)
 }
 
 /** @copydoc net_ipv6_transport_proc_emit_on */
-void net_ipv6_transport_proc_emit_on(struct net *ns, struct text_stream *stream, const char *leaf)
+void net_ipv6_transport_proc_emit_on(struct net_namespace *ns, struct text_stream *stream, const char *leaf)
 {
     if (!__builtin_strcmp(leaf,"tcp6")) net_tcp6_proc_emit(ns, stream);
     else if (!__builtin_strcmp(leaf,"udp6")) net_udp6_proc_emit(ns, stream);

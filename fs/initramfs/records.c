@@ -23,7 +23,7 @@ int initramfs_link_add(struct unpack_context *context,const struct initramfs_ent
     struct unpack_link *link=kernel_malloc(sizeof(*link));if(!link)return -ENOMEM;
     int rc=tmpfs_hold(context->fs,node->first_cluster);if(rc){kernel_free(link);return rc;}
     *link=(struct unpack_link){context->links,entry->device_major,entry->device_minor,
-        entry->inode,entry->mode&S_IFMT,node->first_cluster};
+        entry->inode,entry->mode&LINUX_S_IFMT,node->first_cluster};
     context->links=link;return 0;
 }
 /** @brief Reset archive tuple state without retaining deleted-inode backing.

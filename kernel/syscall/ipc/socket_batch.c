@@ -1,7 +1,7 @@
 /* Linux 6.12 net/socket.c sendmmsg/recvmmsg iteration and restart state. */
 #include <reliefnt/syscall_internal.h>
 #include <reliefnt/syscall.h>
-#include <linux/futex.h>
+#include <reliefnt/futex.h>
 #include <reliefnt/usercopy.h>
 #include <reliefnt/time.h>
 #include <reliefnt/heap.h>
@@ -32,7 +32,7 @@ struct socket_batch_receipt {bool completed;int64_t result;uint64_t requested;ui
  * @return Zero or negative allocation/state error. Common scope cleanup frees
  * the record; matching retries borrow it without repeating completed work.
  */
-static int socket_batch_slot(struct task_struct *task,uint32_t kind,size_t bytes,void **output)
+static int socket_batch_slot(struct task *task,uint32_t kind,size_t bytes,void **output)
 {
     struct task_lookup_path *slot=NULL;int ret=task_lookup_scope_next(task,&slot);*output=NULL;
     if(ret || !slot)return ret;
@@ -47,7 +47,7 @@ static int socket_batch_slot(struct task_struct *task,uint32_t kind,size_t bytes
  * @param task Execution-owned task. @return True only for an owned receipt or
  * terminal count whose output has not completed. No cursor or I/O change.
  */
-bool task_socket_batch_accepted(struct task_struct *task)
+bool task_socket_batch_accepted(struct task *task)
 {
     if(!task || !task->mmsg.active || !task->lookup_scope.armed)return false;
     struct task_lookup_path *slot=task_lookup_scope_at(task,0);
@@ -62,7 +62,7 @@ bool task_socket_batch_accepted(struct task_struct *task)
  * @param task Live execution-owned owner. @return Zero or transient contention.
  * Permanent invalid mappings follow the existing late-copy EFAULT behavior.
  */
-int task_socket_batch_signal_prepare(struct task_struct *task)
+int task_socket_batch_signal_prepare(struct task *task)
 {
     if(!task || !task->mmsg.active)return 0;
     struct task_mmsg_state *state=&task->mmsg;
@@ -82,7 +82,7 @@ int task_socket_batch_signal_prepare(struct task_struct *task)
 #endif
 
 /** @brief Return completed messages, writing the timeout only for positive results. */
-static int64_t mmsg_finish(struct task_struct *task, struct task_file *file, int error,
+static int64_t mmsg_finish(struct task *task, struct task_file *file, int error,
                            struct socket_batch_meta *meta,bool prepare)
 {
     struct task_mmsg_state state = task->mmsg;
@@ -123,7 +123,7 @@ static int64_t mmsg_finish(struct task_struct *task, struct task_file *file, int
 int64_t syscall_socket_mmsg(bool receiving, int fd, uint64_t vector,
                             uint32_t length, uint32_t flags, uint64_t timeout)
 {
-    struct task_struct *task = sched_current_task();
+    struct task *task = sched_current_task();
     if (flags & MSG_CMSG_COMPAT) return -LINUX_EINVAL;
     if (!task) return -LINUX_ESRCH;
     struct task_file *file = task_file_for_io(task, fd);
@@ -244,7 +244,7 @@ int64_t syscall_socket_mmsg(bool receiving, int fd, uint64_t vector,
  * @param received Bytes already copied in the current WAITALL receive.
  * @return Batch count or error; all output goes through the target page tables.
  */
-int64_t task_socket_mmsg_interrupt(struct task_struct *task, uint64_t received)
+int64_t task_socket_mmsg_interrupt(struct task *task, uint64_t received)
 {
     struct task_mmsg_state *state = &task->mmsg;
     if (!state->active) return -LINUX_EINTR;

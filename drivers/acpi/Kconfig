@@ -1,22 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
-config ACPI
-    bool "ACPI support"
-    default y
-    help
-      Enable firmware namespace enumeration, PCI interrupt routing,
-      embedded controller events and power management.
-
-config ACPI_I2C_OPREGION
-    bool "ACPI I2C operation region support"
-    depends on ACPI && I2C
-    default y
-
-config ACPI_AC
-    bool "AC adapter"
-    depends on ACPI && POWER_SUPPLY
-    default y
-
-config ACPI_BATTERY
-    bool "Battery"
-    depends on ACPI && POWER_SUPPLY
-    default y
+config ACPI_LAPTOP_POWER
+	bool "ACPI laptop battery and AC adapter"
+	default y
+	help
+	  Execute platform AML, support ACPI embedded controllers and expose
+	  control method batteries and mains adapters in sysfs.

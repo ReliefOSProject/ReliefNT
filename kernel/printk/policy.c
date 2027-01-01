@@ -2,19 +2,16 @@
 #include <reliefnt/kmsg.h>
 #include <reliefnt/time.h>
 #include <linux/errno.h>
-#include <linux/printk.h>
-#include <linux/sysctl.h>
-#include <linux/string.h>
 
 enum devkmsg_mode { DEVKMSG_RATELIMIT, DEVKMSG_ON, DEVKMSG_OFF };
 static const char *const devkmsg_names[] = {"ratelimit", "on", "off"};
 
 enum { LEVEL_CURRENT, LEVEL_MESSAGE, LEVEL_MINIMUM, LEVEL_DEFAULT, LEVEL_COUNT };
-#define levels console_printk
+static unsigned levels[LEVEL_COUNT] = {7, PRINTK_WARNING, 1, 7};
 static int saved_loglevel = -1;
 static bool show_time = true;
 static bool ignore_loglevel;
-int dmesg_restrict = 1;
+static bool dmesg_restrict = true;
 static enum devkmsg_mode devkmsg_mode;
 static bool devkmsg_locked;
 
@@ -79,7 +76,7 @@ unsigned printk_default_message_level(void)
 /** @copydoc printk_console_allowed */
 bool printk_console_allowed(unsigned priority)
 {
-    return (priority & 7u) < (unsigned)__atomic_load_n(&levels[LEVEL_CURRENT], __ATOMIC_RELAXED) ||
+    return (priority & 7u) < __atomic_load_n(&levels[LEVEL_CURRENT], __ATOMIC_RELAXED) ||
            ignore_loglevel;
 }
 
@@ -107,7 +104,7 @@ bool printk_devkmsg_allow(uint64_t *limit)
     enum devkmsg_mode mode = __atomic_load_n(&devkmsg_mode, __ATOMIC_RELAXED);
     if (mode != DEVKMSG_RATELIMIT) return mode == DEVKMSG_ON;
     /* A canonical kmsg OFD is updated under the syscall execution transaction.
-     * Store the start of the five-second period and its count per open. */
+     * Store the start of the five-second period and its count in aux2. */
     unsigned used = (unsigned)(*limit & 15u);
     uint64_t since = *limit >> 4;
     uint64_t now = time_uptime_us();
@@ -147,21 +144,90 @@ int printk_console_control(enum syslog_action action, int level)
     return 0;
 }
 
-#ifdef CONFIG_PROC_SYSCTL
-int devkmsg_sysctl_set_loglvl(const struct ctl_table *table, int write, void *buf,
-                              size_t *len, loff_t *pos)
+/** @copydoc printk_sysctl_key */
+enum printk_sysctl printk_sysctl_key(const char *path)
 {
-    if (write && devkmsg_locked) return -EINVAL;
-    char name[sizeof("ratelimit")];
-    const char *mode = devkmsg_names[__atomic_load_n(&devkmsg_mode, __ATOMIC_RELAXED)];
-    memcpy(name, mode, strlen(mode) + 1);
-    struct ctl_table tmp = *table;
-    tmp.data = name;
-    int rc = proc_dostring(&tmp, write, buf, len, pos);
-    if (rc || !write) return rc;
-    int next = devkmsg_parse(name, strlen(name));
-    if (next < 0) return next;
-    __atomic_store_n(&devkmsg_mode, (enum devkmsg_mode)next, __ATOMIC_RELAXED);
+    if (!path) return PRINTK_SYSCTL_NONE;
+    if (!__builtin_strcmp(path, "/proc/sys/kernel/printk")) return PRINTK_SYSCTL_LEVELS;
+    if (!__builtin_strcmp(path, "/proc/sys/kernel/dmesg_restrict")) return PRINTK_SYSCTL_RESTRICT;
+    if (!__builtin_strcmp(path, "/proc/sys/kernel/printk_devkmsg")) return PRINTK_SYSCTL_DEVKMSG;
+    return PRINTK_SYSCTL_NONE;
+}
+
+/** @copydoc printk_sysctl_read */
+int printk_sysctl_read(enum printk_sysctl key, char *buffer, size_t capacity)
+{
+    char text[16];
+    size_t used = 0;
+    switch (key) {
+    case PRINTK_SYSCTL_LEVELS:
+        for (unsigned i = 0; i < LEVEL_COUNT; ++i) {
+            if (i) text[used++] = '\t';
+            text[used++] = (char)('0' + __atomic_load_n(&levels[i], __ATOMIC_RELAXED));
+        }
+        break;
+    case PRINTK_SYSCTL_RESTRICT:
+        text[used++] = printk_dmesg_restricted() ? '1' : '0';
+        break;
+    case PRINTK_SYSCTL_DEVKMSG: {
+        const char *name = devkmsg_names[__atomic_load_n(&devkmsg_mode, __ATOMIC_RELAXED)];
+        used = __builtin_strlen(name);
+        __builtin_memcpy(text, name, used);
+        break;
+    }
+    default:
+        return -ENOENT;
+    }
+    if (capacity < used + 2) return -EINVAL;
+    text[used++] = '\n';
+    text[used++] = 0;
+    __builtin_memcpy(buffer, text, used);
     return 0;
 }
-#endif
+
+/** @brief Test for the ASCII whitespace used by integer sysctl inputs. */
+static bool printk_space(char ch)
+{
+    return ch == ' ' || (ch >= '\t' && ch <= '\r');
+}
+
+/** @copydoc printk_sysctl_write */
+int printk_sysctl_write(enum printk_sysctl key, uint64_t offset,
+                       const char *buffer, size_t length)
+{
+    if (offset || !length || length > 64) return -EINVAL;
+    while (length && printk_space(*buffer)) {
+        ++buffer;
+        --length;
+    }
+    while (length && printk_space(buffer[length - 1])) --length;
+    if (!length) return -EINVAL;
+
+    if (key == PRINTK_SYSCTL_DEVKMSG) {
+        if (devkmsg_locked) return -EINVAL;
+        int mode = devkmsg_parse(buffer, length);
+        if (mode < 0) return mode;
+        __atomic_store_n(&devkmsg_mode, (enum devkmsg_mode)mode, __ATOMIC_RELAXED);
+        return 0;
+    }
+    if (key == PRINTK_SYSCTL_RESTRICT) {
+        if (length != 1 || (*buffer != '0' && *buffer != '1')) return -EINVAL;
+        __atomic_store_n(&dmesg_restrict, *buffer == '1', __ATOMIC_RELAXED);
+        return 0;
+    }
+    if (key != PRINTK_SYSCTL_LEVELS) return -ENOENT;
+
+    unsigned requested[LEVEL_COUNT];
+    unsigned count = 0;
+    for (size_t i = 0; i < length;) {
+        if (count == LEVEL_COUNT || buffer[i] < '0' || buffer[i] > '8') return -EINVAL;
+        requested[count++] = (unsigned)(buffer[i++] - '0');
+        if (i < length && !printk_space(buffer[i])) return -EINVAL;
+        while (i < length && printk_space(buffer[i])) ++i;
+    }
+    if ((count > LEVEL_MESSAGE && requested[LEVEL_MESSAGE] > PRINTK_DEBUG) ||
+        (count > LEVEL_MINIMUM && !requested[LEVEL_MINIMUM])) return -EINVAL;
+    for (unsigned i = 0; i < count; ++i)
+        __atomic_store_n(&levels[i], requested[i], __ATOMIC_RELAXED);
+    return 0;
+}

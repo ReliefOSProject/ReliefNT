@@ -1,10 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Objects are owned by this directory; child modules own their own lists.
-obj-y := base/ dma/ firmware/ block/ char/ clocksource/ console/ dma-buf/ gpu/ hid/ input/ md/ mfd/ net/ pci/ pinctrl/ power/ rtc/ storage/ tty/ usb/ video/ virtio/
-obj-$(CONFIG_COMMON_CLK) += clk/
-obj-$(CONFIG_GPIOLIB) += gpio/
-obj-$(CONFIG_I2C) += i2c/
-obj-$(CONFIG_SPI) += spi/
-obj-y += acpi/
+obj-y := console/ input/ net/ sound/ storage/ tty/ usb/ video/ virtio/
+obj-$(CONFIG_ACPI_LAPTOP_POWER) += acpi/
 
 include $(srctree)/scripts/Makefile.module

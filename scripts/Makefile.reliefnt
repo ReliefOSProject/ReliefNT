@@ -14,13 +14,13 @@ else
 RELIEFNT_OPTIMIZATION_FLAGS := -O3
 endif
 
-RELIEFNT_KERNEL_CFLAGS := $(RELIEFNT_OPTIMIZATION_FLAGS) -std=gnu11 -D__KERNEL__ \
+RELIEFNT_KERNEL_CFLAGS := $(RELIEFNT_OPTIMIZATION_FLAGS) -std=c11 \
     -ffreestanding -fno-stack-protector -fno-pic -fno-pie \
     -mno-red-zone -mgeneral-regs-only -mcmodel=kernel \
     -Wall -Wextra $(RELIEFNT_INCLUDE_FLAGS) \
     -include $(O)/include/generated/autoconf.h
 
-RELIEFNT_KERNEL_AFLAGS := $(RELIEFNT_OPTIMIZATION_FLAGS) -D__KERNEL__ -D__ASSEMBLY__ -ffreestanding \
+RELIEFNT_KERNEL_AFLAGS := $(RELIEFNT_OPTIMIZATION_FLAGS) -ffreestanding \
     -mno-red-zone -mgeneral-regs-only $(RELIEFNT_INCLUDE_FLAGS)
 
 # Paths in -I flags are deliberately absent from the portable ABI identity.

@@ -1,11 +1,8 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include <reliefnt/console.h>
-#include <linux/delay.h>
-#include <linux/irqflags.h>
-#include <linux/ktime.h>
-#include <linux/mutex.h>
-#include <linux/workqueue.h>
-#include <acpi/uacpi.h>
+#include <reliefnt/kthread.h>
+#include <reliefnt/time.h>
+#include <uacpi/acpi.h>
 #include <uacpi/event.h>
 #include <uacpi/internal/context.h>
 #include <uacpi/internal/mutex.h>
@@ -14,7 +11,7 @@
 #include <uacpi/resources.h>
 #include <uacpi/tables.h>
 #include <uacpi/utilities.h>
-#include <linux/io.h>
+#include "../../arch/x86_64/port.h"
 #include "internal.h"
 
 enum {
@@ -30,33 +27,31 @@ struct acpi_ec {
     uacpi_namespace_node *node;
     uint16_t data, control, gpe;
     bool global_lock, valid_gpe, gpe_enabled, pending;
-    struct mutex mutex;
-    struct delayed_work work;
 };
 
 static struct acpi_ec controllers[4];
 static unsigned controller_count;
 
-/* The controller serializes transactions. Firmware AML may already hold
- * the global lock for a field with the Lock rule. */
+/* A single BSP thread issues EC transactions. Honor the EC's _GLK requirement
+ * without retaking the global lock on AML fields whose Lock rule already holds it. */
 static uacpi_status ec_wait(const struct acpi_ec *ec, uint8_t mask, uint8_t wanted,
                              uint64_t deadline)
 {
-    for (unsigned attempt = 0; attempt < 20000 && ktime_get_ns() < deadline; ++attempt) {
-        uint8_t status = inb(ec->control);
+    for (unsigned attempt = 0; time_uptime_us() < deadline; ++attempt) {
+        uint8_t status = x86_64_inb(ec->control);
         if (status == UINT8_MAX)
             return UACPI_STATUS_NOT_FOUND;
         if ((status & mask) == wanted)
             return UACPI_STATUS_OK;
-        if (attempt < 40 || irqs_disabled())
-            udelay(25);
-        else
-            msleep(1);
+        if (attempt < 40)
+            acpi_delay_us(25);
+        else if (kthread_sleep_until(time_ticks() + 1))
+            break;
     }
     return UACPI_STATUS_HARDWARE_TIMEOUT;
 }
 
-static uacpi_status ec_command(struct acpi_ec *ec, uint8_t command,
+static uacpi_status ec_command(const struct acpi_ec *ec, uint8_t command,
                                 uint8_t address, uint8_t *data)
 {
     const bool take_lock = ec->global_lock &&
@@ -67,34 +62,32 @@ static uacpi_status ec_command(struct acpi_ec *ec, uint8_t command,
         if (error != UACPI_STATUS_OK)
             return error;
     }
-    mutex_lock(&ec->mutex);
-    uint64_t deadline = ktime_get_ns() + 500 * NSEC_PER_MSEC;
+    uint64_t deadline = time_uptime_us() + 500000;
     uacpi_status rc = ec_wait(ec, EC_INPUT_FULL, 0, deadline);
     if (rc != UACPI_STATUS_OK)
         goto out;
     /* Discard a response left by an incomplete previous transaction. */
-    if (inb(ec->control) & EC_OUTPUT_FULL)
-        (void)inb(ec->data);
-    outb(command, ec->control);
+    if (x86_64_inb(ec->control) & EC_OUTPUT_FULL)
+        (void)x86_64_inb(ec->data);
+    x86_64_outb(command, ec->control);
     if (command != EC_QUERY) {
         rc = ec_wait(ec, EC_INPUT_FULL, 0, deadline);
         if (rc != UACPI_STATUS_OK)
             goto out;
-        outb(address, ec->data);
+        x86_64_outb(address, ec->data);
     }
     if (command == EC_WRITE) {
         rc = ec_wait(ec, EC_INPUT_FULL, 0, deadline);
         if (rc != UACPI_STATUS_OK)
             goto out;
-        outb(*data, ec->data);
+        x86_64_outb(*data, ec->data);
         rc = ec_wait(ec, EC_INPUT_FULL, 0, deadline);
     } else {
         rc = ec_wait(ec, EC_OUTPUT_FULL, EC_OUTPUT_FULL, deadline);
         if (rc == UACPI_STATUS_OK)
-            *data = inb(ec->data);
+            *data = x86_64_inb(ec->data);
     }
 out:
-    mutex_unlock(&ec->mutex);
     if (take_lock)
         uacpi_release_global_lock(sequence);
     return rc;
@@ -139,11 +132,9 @@ static uacpi_interrupt_ret ec_gpe(uacpi_handle context, uacpi_namespace_node *de
     (void)gpe;
     struct acpi_ec *ec = context;
     __atomic_store_n(&ec->pending, true, __ATOMIC_RELAXED);
-    mod_delayed_work(system_unbound_wq, &ec->work, 0);
+    acpi_power_wake();
     return UACPI_INTERRUPT_HANDLED;
 }
-
-static void acpi_ec_event_handler(struct work_struct *work);
 
 static void install_ec(struct acpi_ec ec)
 {
@@ -169,8 +160,6 @@ static void install_ec(struct acpi_ec ec)
 
     struct acpi_ec *controller = &controllers[controller_count];
     *controller = ec;
-    mutex_init(&controller->mutex);
-    INIT_DELAYED_WORK(&controller->work, acpi_ec_event_handler);
     uacpi_status rc = uacpi_install_address_space_handler(
         scope, UACPI_ADDRESS_SPACE_EMBEDDED_CONTROLLER, ec_region, controller);
     if (rc == UACPI_STATUS_OK)
@@ -279,7 +268,6 @@ void acpi_ec_install(void)
 
     for (unsigned i = 0; i < controller_count; ++i) {
         struct acpi_ec *controller = &controllers[i];
-        queue_delayed_work(system_unbound_wq, &controller->work, msecs_to_jiffies(200));
         if (!controller->valid_gpe ||
             uacpi_install_gpe_handler(NULL, controller->gpe, UACPI_GPE_TRIGGERING_EDGE,
                                       ec_gpe, controller) != UACPI_STATUS_OK)
@@ -293,21 +281,29 @@ void acpi_ec_install(void)
         console_info("[acpi] embedded controllers=%u\n", controller_count);
 }
 
-static void acpi_ec_event_handler(struct work_struct *work)
+bool acpi_ec_present(void)
+{
+    return controller_count != 0;
+}
+
+void acpi_ec_service(void)
 {
     static const char hex[] = "0123456789ABCDEF";
-    struct acpi_ec *ec = container_of(to_delayed_work(work), struct acpi_ec, work);
-    bool pending = __atomic_exchange_n(&ec->pending, false, __ATOMIC_ACQUIRE);
-    unsigned int events;
-    for (events = 0; events < 8; ++events) {
-        u8 status = inb(ec->control);
-        if (status == UINT8_MAX || !(status & EC_SCI_PENDING)) break;
-        u8 value;
-        if (ec_command(ec, EC_QUERY, 0, &value) != UACPI_STATUS_OK || !value) break;
-        char method[] = { '_', 'Q', hex[value >> 4], hex[value & 15], 0 };
-        if (ec->node) uacpi_execute_simple(ec->node, method);
+    for (unsigned i = 0; i < controller_count; ++i) {
+        struct acpi_ec *ec = &controllers[i];
+        bool pending = __atomic_exchange_n(&ec->pending, false, __ATOMIC_RELAXED);
+        for (unsigned events = 0; events < 8; ++events) {
+            uint8_t status = x86_64_inb(ec->control);
+            if (status == UINT8_MAX || !(status & EC_SCI_PENDING))
+                break;
+            uint8_t value;
+            if (ec_command(ec, EC_QUERY, 0, &value) != UACPI_STATUS_OK || !value)
+                break;
+            char method[] = {'_', 'Q', hex[value >> 4], hex[value & 15], 0};
+            if (ec->node)
+                uacpi_execute_simple(ec->node, method);
+        }
+        if (pending && ec->gpe_enabled)
+            uacpi_finish_handling_gpe(NULL, ec->gpe);
     }
-    if (pending && ec->gpe_enabled) uacpi_finish_handling_gpe(NULL, ec->gpe);
-    if (events == 8 || !ec->gpe_enabled)
-        queue_delayed_work(system_unbound_wq, &ec->work, events == 8 ? 0 : msecs_to_jiffies(200));
 }

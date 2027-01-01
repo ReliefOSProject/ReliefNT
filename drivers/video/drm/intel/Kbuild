@@ -1,0 +1,2 @@
+# SPDX-License-Identifier: Apache-2.0
+drm-intel-hd520-y := device.o display.o ggtt.o blitter.o kms.o

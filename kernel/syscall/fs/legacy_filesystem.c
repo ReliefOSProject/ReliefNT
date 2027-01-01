@@ -33,7 +33,7 @@ int64_t syscall_legacy_filesystem(uint64_t number, uint64_t a0, uint64_t a1, uin
     }
 
     if (number == LINUX_SYS_FADVISE64) {
-        struct task_struct *task = sched_current_task();
+        struct task *task = sched_current_task();
         if ((int64_t)a1 < 0 || (int64_t)a2 < 0) return -RELIEFOS_EINVAL;
         struct task_file *file = task_file_for_fd(task, (int)a0);
         if (!file) return -RELIEFOS_EBADF;
@@ -68,7 +68,7 @@ int64_t syscall_legacy_filesystem(uint64_t number, uint64_t a0, uint64_t a1, uin
     }
 
     if (number == LINUX_SYS_GETGROUPS || number == LINUX_SYS_SETGROUPS) {
-        struct task_struct *task = sched_current_task();
+        struct task *task = sched_current_task();
         int32_t size = (int32_t)a0;
         if (!task) return -RELIEFOS_EPERM;
         if (number == LINUX_SYS_SETGROUPS) {
@@ -84,7 +84,7 @@ int64_t syscall_legacy_filesystem(uint64_t number, uint64_t a0, uint64_t a1, uin
             return task_groups_set_mapped(task, task->user_ns,
                 (const uint32_t *)(uintptr_t)a1, (uint32_t)size);
         }
-        uint32_t count = task->groups ? task->groups->ngroups : 0;
+        uint32_t count = task->groups ? task->groups->count : 0;
         if (size < 0) return -RELIEFOS_EINVAL;
         if (!size) return count;
         if ((uint32_t)size < count) return -RELIEFOS_EINVAL;
@@ -96,7 +96,7 @@ int64_t syscall_legacy_filesystem(uint64_t number, uint64_t a0, uint64_t a1, uin
         }
         for (uint32_t i = 0; i < count; ++i) {
             uint32_t id = user_namespace_id_from_kernel_munged(task->user_ns, true,
-                task->groups->gid[i].val);
+                task->groups->ids[i]);
             __builtin_memcpy((char *)(uintptr_t)a1 + (size_t)i * sizeof(id), &id, sizeof(id));
         }
         return count;
@@ -110,7 +110,7 @@ int64_t syscall_legacy_filesystem(uint64_t number, uint64_t a0, uint64_t a1, uin
 
 
     if (number == LINUX_SYS_UMASK) {
-        struct task_struct *task = sched_current_task();
+        struct task *task = sched_current_task();
         uint32_t old;
         if (!task) return -RELIEFOS_EPERM;
         old = (*sched_task_umask(task)) & 0777u;
@@ -119,9 +119,8 @@ int64_t syscall_legacy_filesystem(uint64_t number, uint64_t a0, uint64_t a1, uin
     }
 
     if(number==LINUX_SYS_MOUNT || number==LINUX_SYS_UMOUNT2 ||
-       number==__NR_open_tree || number==__NR_fspick || number==__NR_mount_setattr ||
        number==__NR_fsopen || number==__NR_fsconfig || number==__NR_fsmount || number==__NR_move_mount) {
-        struct task_struct *task=sched_current_task();
+        struct task *task=sched_current_task();
         return syscall_mount_control(task_lookup_namespace(task),task,number,a0,a1,a2,a3,a4);
     }
 

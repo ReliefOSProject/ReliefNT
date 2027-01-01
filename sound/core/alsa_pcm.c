@@ -2,11 +2,42 @@
 #include <stddef.h>
 
 #include <linux/errno.h>
-#include "audio.h"
-#include <sound/pcm.h>
+#include <reliefnt/audio.h>
+#include <sound/asound.h>
 
-#include "pcm_internal.h"
-#include "pcm_formats.h"
+struct audio_alsa_format {
+    uint64_t capability;
+    unsigned int number;
+    unsigned int sample_bits;
+};
+
+struct audio_alsa_rate {
+    uint64_t capability;
+    unsigned int rate;
+};
+
+static const struct audio_alsa_format audio_alsa_formats[] = {
+    {AUDIO_FORMAT_S8, SNDRV_PCM_FORMAT_S8, 8},
+    {AUDIO_FORMAT_S16_LE, SNDRV_PCM_FORMAT_S16_LE, 16},
+    {AUDIO_FORMAT_S20_LE, SNDRV_PCM_FORMAT_S20_LE, 32},
+    {AUDIO_FORMAT_S24_LE, SNDRV_PCM_FORMAT_S24_LE, 32},
+    {AUDIO_FORMAT_S32_LE, SNDRV_PCM_FORMAT_S32_LE, 32},
+    {AUDIO_FORMAT_U8, SNDRV_PCM_FORMAT_U8, 8},
+};
+
+static const struct audio_alsa_rate audio_alsa_rates[] = {
+    {AUDIO_RATE_8000, 8000},
+    {AUDIO_RATE_11025, 11025},
+    {AUDIO_RATE_16000, 16000},
+    {AUDIO_RATE_22050, 22050},
+    {AUDIO_RATE_32000, 32000},
+    {AUDIO_RATE_44100, 44100},
+    {AUDIO_RATE_48000, 48000},
+    {AUDIO_RATE_88200, 88200},
+    {AUDIO_RATE_96000, 96000},
+    {AUDIO_RATE_176400, 176400},
+    {AUDIO_RATE_192000, 192000},
+};
 
 /** @brief Return an ALSA interval by its public parameter number. */
 static struct snd_interval *audio_alsa_interval(struct snd_pcm_hw_params *params,
@@ -319,8 +350,6 @@ int audio_alsa_refine(struct audio_pcm *pcm, struct snd_pcm_hw_params *params)
     }
     for (unsigned int pass=0;; ++pass) {
         struct snd_pcm_hw_params previous = *params;
-        int err = snd_pcm_hw_apply_rules(&pcm->runtime, params);
-        if (err < 0) return err;
         if (audio_alsa_subformats(params, &extended)) {
             return -EINVAL;
         }
@@ -354,7 +383,8 @@ int audio_alsa_refine(struct audio_pcm *pcm, struct snd_pcm_hw_params *params)
             return -EINVAL;
         }
     }
-    params->info = pcm->runtime.hw.info;
+    params->info = SNDRV_PCM_INFO_MMAP | SNDRV_PCM_INFO_MMAP_VALID |
+                   SNDRV_PCM_INFO_INTERLEAVED;
     params->cmask = 0;
     for (unsigned int i = 0;
          i <= SNDRV_PCM_HW_PARAM_LAST_MASK - SNDRV_PCM_HW_PARAM_FIRST_MASK; ++i)
@@ -453,10 +483,7 @@ static int audio_alsa_hw_params(struct audio_pcm *pcm,
         }
     if (core_subformat == AUDIO_SUBFORMAT_MSBITS_20) ext.significant_bits = 20;
     if (core_subformat == AUDIO_SUBFORMAT_MSBITS_24) ext.significant_bits = 24;
-    snd_pcm_access_t access = audio_alsa_mask_has(&refined.masks[SNDRV_PCM_HW_PARAM_ACCESS],
-                                                   SNDRV_PCM_ACCESS_MMAP_INTERLEAVED)
-        ? SNDRV_PCM_ACCESS_MMAP_INTERLEAVED : SNDRV_PCM_ACCESS_RW_INTERLEAVED;
-    ret = audio_pcm_hw_params_access(pcm, &ext, access);
+    ret = audio_pcm_hw_params_format(pcm, &ext);
     if (ret) return ret;
     *params = refined;
     params->rate_num = rate;
@@ -471,7 +498,7 @@ static int audio_alsa_hw_params(struct audio_pcm *pcm,
  * @return Zero or the core device error. Task context, no ownership transfer.
  * Delay is meaningful only while running; a playback deficit stays signed.
  */
-static int audio_alsa_status(struct audio_pcm *pcm, struct snd_pcm_status64 *status)
+static int audio_alsa_status(struct audio_pcm *pcm, struct snd_pcm_status *status)
 {
     struct audio_pcm_status snapshot;
     int ret = audio_pcm_status(pcm, &snapshot);
@@ -480,10 +507,10 @@ static int audio_alsa_status(struct audio_pcm *pcm, struct snd_pcm_status64 *sta
     status->state = (snd_pcm_state_t)snapshot.state;
     status->appl_ptr = snapshot.appl_ptr;
     status->hw_ptr = snapshot.hw_ptr;
-    status->tstamp_sec = snapshot.tstamp.tv_sec;
-    status->tstamp_nsec = snapshot.tstamp.tv_nsec;
-    status->trigger_tstamp_sec = snapshot.trigger_tstamp.tv_sec;
-    status->trigger_tstamp_nsec = snapshot.trigger_tstamp.tv_nsec;
+    status->tstamp.tv_sec = snapshot.tstamp.tv_sec;
+    status->tstamp.tv_nsec = snapshot.tstamp.tv_nsec;
+    status->trigger_tstamp.tv_sec = snapshot.trigger_tstamp.tv_sec;
+    status->trigger_tstamp.tv_nsec = snapshot.trigger_tstamp.tv_nsec;
     uint64_t boundary = snapshot.boundary;
     if (!boundary) return 0;
     uint64_t available = (snapshot.hw_ptr + boundary - snapshot.appl_ptr) % boundary;
@@ -501,7 +528,7 @@ static int audio_alsa_status(struct audio_pcm *pcm, struct snd_pcm_status64 *sta
 
 /** @brief Fill the Linux mmap status portion from a PCM snapshot. */
 static void audio_alsa_sync_status(const struct audio_pcm_status *snapshot,
-                                   struct snd_pcm_mmap_status *status)
+                                   struct __snd_pcm_mmap_status *status)
 {
     __builtin_memset(status, 0, sizeof(*status));
     status->state = (snd_pcm_state_t)snapshot->state;
@@ -557,14 +584,14 @@ int audio_alsa_ioctl(struct audio_pcm *pcm, uint64_t request, void *argument)
         return audio_pcm_reset(pcm);
     case SNDRV_PCM_IOCTL_XRUN:
         return audio_pcm_xrun(pcm);
-    case SNDRV_PCM_IOCTL_STATUS64:
-    case SNDRV_PCM_IOCTL_STATUS_EXT64:
+    case SNDRV_PCM_IOCTL_STATUS:
+    case SNDRV_PCM_IOCTL_STATUS_EXT:
         return argument ? audio_alsa_status(pcm, argument) : -EFAULT;
     case SNDRV_PCM_IOCTL_DELAY: {
         if (!argument) return -EFAULT;
         int ret = audio_pcm_hwsync(pcm);
         if (ret) return ret;
-        struct snd_pcm_status64 status;
+        struct snd_pcm_status status;
         ret = audio_alsa_status(pcm, &status);
         if (!ret) *(snd_pcm_sframes_t *)argument = status.delay;
         return ret;

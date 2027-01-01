@@ -1,4 +1,3 @@
-#include <reliefnt/lock.h>
 #include <reliefnt/export.h>
 #include <reliefnt/console.h>
 #include <reliefnt/storage_context.h>
@@ -37,9 +36,9 @@ int storage_flush_volume(const struct storage_volume *volume)
 int storage_ext4_device_flush(const struct storage_volume *volume)
 {
     /* Mount-time recovery runs before volume->ready is published. */
-    mutex_lock(&storage_transport_lock);
+    kernel_spin_lock(&storage_transport_lock);
     int ret = storage_flush_volume_device(volume);
-    mutex_unlock(&storage_transport_lock);
+    kernel_spin_unlock(&storage_transport_lock);
     return ret;
 }
 
@@ -81,9 +80,9 @@ static int sync_native_volume(void *context)
     int transport_ret;
     if (volume->tmpfs && !volume->device_ref.device) transport_ret = storage_flush_volume(volume);
     else {
-        mutex_lock(&storage_transport_lock);
+        kernel_spin_lock(&storage_transport_lock);
         transport_ret = storage_flush_volume(volume);
-        mutex_unlock(&storage_transport_lock);
+        kernel_spin_unlock(&storage_transport_lock);
     }
     if (ret == 0) ret = transport_ret;
     return ret;

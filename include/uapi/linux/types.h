@@ -7,7 +7,7 @@
 #include <stdint.h>
 
 /*
- * This is the ReliefOS export equivalent of the Linux v6.12 UAPI scalar
+ * This is the ReliefOS export equivalent of the Linux v6.14 UAPI scalar
  * definitions used by the audio ABI.  Keep it libc-independent so a header
  * consumer sees the same widths during headers_install and host tests.
  */

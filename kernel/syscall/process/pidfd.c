@@ -2,7 +2,7 @@
 #include "../internal.h"
 #include <reliefnt/pidfd.h>
 #include <reliefnt/swap.h>
-#include <linux/pid_namespace.h>
+#include <reliefnt/pid_namespace.h>
 #include <linux/errno.h>
 #include <linux/pidfd.h>
 #include <linux/resource.h>
@@ -12,13 +12,13 @@
  * @param file Nullable description borrowed under execution ownership.
  * @return Borrowed PID object for a pidfd, otherwise NULL.
  */
-static struct pid *pidfd_identity(const struct task_file *file)
+static struct task_identity *pidfd_identity(const struct task_file *file)
 {
     return file && file->kind == TASK_FILE_KIND_PIDFD ? (void *)(uintptr_t)file->aux : NULL;
 }
 
 /** @copydoc task_pidfd_install */
-int task_pidfd_install(struct task_struct *caller, struct pid *identity,
+int task_pidfd_install(struct task *caller, struct task_identity *identity,
                        uint32_t flags)
 {
     struct task_file *file;
@@ -32,7 +32,7 @@ int task_pidfd_install(struct task_struct *caller, struct pid *identity,
     }
     file->kind = TASK_FILE_KIND_PIDFD;
     file->flags = LINUX_O_RDWR | flags;
-    task_fd_set_descriptor_flags(caller, fd, LINUX_FD_CLOEXEC);
+    file->fd_flags = LINUX_FD_CLOEXEC;
     __builtin_memcpy(file->path, "anon_inode:[pidfd]", sizeof("anon_inode:[pidfd]"));
     file->aux = (uint64_t)(uintptr_t)identity;
     file->aux2 = ino;
@@ -43,11 +43,11 @@ int task_pidfd_install(struct task_struct *caller, struct pid *identity,
  * @param caller Calling task under execution ownership. @param pid Positive PID or TID.
  * @param flags Linux pidfd_open flags. @return New descriptor or negative Linux errno.
  */
-int64_t syscall_pidfd_open(struct task_struct *caller, int32_t pid, uint32_t flags)
+int64_t syscall_pidfd_open(struct task *caller, int32_t pid, uint32_t flags)
 {
     if (pid <= 0 || (flags & ~(PIDFD_NONBLOCK | PIDFD_THREAD))) return -LINUX_EINVAL;
     if (!caller) return -LINUX_ESRCH;
-    struct task_struct *target = pid_namespace_find_task(caller->pid_ns, (uint32_t)pid,
+    struct task *target = pid_namespace_find_task(caller->pid_ns, (uint32_t)pid,
         (flags & PIDFD_THREAD) != 0);
     if (!target || target->kind != TASK_KIND_USER) return -LINUX_ESRCH;
     bool thread = (flags & PIDFD_THREAD) != 0;
@@ -61,13 +61,13 @@ int64_t syscall_pidfd_open(struct task_struct *caller, int32_t pid, uint32_t fla
 }
 
 /** @copydoc syscall_pidfd_send_signal */
-int64_t syscall_pidfd_send_signal(struct task_struct *caller, int fd, int sig,
+int64_t syscall_pidfd_send_signal(struct task *caller, int fd, int sig,
                                  uint64_t pointer, uint32_t flags)
 {
     if (flags && flags != PIDFD_SIGNAL_THREAD && flags != PIDFD_SIGNAL_THREAD_GROUP)
         return -LINUX_EINVAL;
     const struct task_file *file = task_file_for_io(caller, fd);
-    struct pid *identity = pidfd_identity(file);
+    struct task_identity *identity = pidfd_identity(file);
     if (!identity) return -LINUX_EBADF;
     if (sig < 0 || sig >= LINUX_NSIG) return -LINUX_EINVAL;
     const bool thread = flags == PIDFD_SIGNAL_THREAD || (!flags && (file->flags & PIDFD_THREAD));
@@ -82,7 +82,7 @@ int64_t syscall_pidfd_send_signal(struct task_struct *caller, int fd, int sig,
             (info.code >= 0 || info.code == LINUX_SI_TKILL)) return -LINUX_EPERM;
     }
 
-    struct task_struct *target = sched_task_identity_task(identity);
+    struct task *target = sched_task_identity_task(identity);
     if (!target || sched_task_pidfd_state(identity, thread) == SCHED_PIDFD_REAPED)
         return -LINUX_ESRCH;
     if (!kernel_signal_may_send(caller, target, sig)) return -LINUX_EPERM;
@@ -100,7 +100,7 @@ int64_t syscall_pidfd_send_signal(struct task_struct *caller, int fd, int sig,
  */
 short task_pidfd_poll(const struct task_file *file)
 {
-    const struct pid *identity = pidfd_identity(file);
+    const struct task_identity *identity = pidfd_identity(file);
     switch (sched_task_pidfd_state(identity, (file->flags & PIDFD_THREAD) != 0)) {
     case SCHED_PIDFD_EXITED: return POLLIN | POLLRDNORM;
     case SCHED_PIDFD_REAPED: return POLLIN | POLLRDNORM | POLLHUP;
@@ -113,7 +113,7 @@ short task_pidfd_poll(const struct task_file *file)
  * @param address User result destination, zero when omitted. @param size Result bytes.
  * @return True when waiting for swap I/O; ordinary copy errors are reported after wait.
  */
-static bool pidfd_wait_output_pending(struct task_struct *caller, uint64_t address, uint64_t size)
+static bool pidfd_wait_output_pending(struct task *caller, uint64_t address, uint64_t size)
 {
     return address && swap_prepare_user_range(caller, address, size, true) == SWAP_STORAGE_CONTENDED;
 }
@@ -126,7 +126,7 @@ static bool pidfd_wait_output_pending(struct task_struct *caller, uint64_t addre
  * Snapshot UIDs remain global until an actual event is copied to userspace,
  * when they are mapped to the caller's namespace with overflow 65534.
  */
-int64_t syscall_pidfd_waitid(struct task_struct *caller, int fd, uint64_t infop, uint64_t usage_ptr,
+int64_t syscall_pidfd_waitid(struct task *caller, int fd, uint64_t infop, uint64_t usage_ptr,
                              uint32_t options)
 {
     const uint32_t events = LINUX_WSTOPPED | LINUX_WEXITED | LINUX_WCONTINUED;
@@ -134,7 +134,7 @@ int64_t syscall_pidfd_waitid(struct task_struct *caller, int fd, uint64_t infop,
         (options & ~(events | LINUX_WNOHANG | LINUX_WNOWAIT |
                      LINUX_WNOTHREAD | LINUX_WALL | LINUX_WCLONE))) return -LINUX_EINVAL;
     const struct task_file *file = task_file_for_io(caller, fd);
-    const struct pid *identity = pidfd_identity(file);
+    const struct task_identity *identity = pidfd_identity(file);
     if (!caller || !identity) return -LINUX_EBADF;
 
     /* An output that needs storage I/O must leave the event available across

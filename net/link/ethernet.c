@@ -8,7 +8,7 @@
  * @param dst_mac Value supplied by the caller.
  * @param type Value supplied by the caller.
  */
-void net_write_eth_on(struct net *ns, uint32_t ifindex, uint8_t *frame, const uint8_t *dst_mac,
+void net_write_eth_on(struct net_namespace *ns, uint32_t ifindex, uint8_t *frame, const uint8_t *dst_mac,
                           uint16_t type)
 {
     const uint8_t *src_mac = net_interface_mac(ns, ifindex);
@@ -23,7 +23,7 @@ void net_write_eth_on(struct net *ns, uint32_t ifindex, uint8_t *frame, const ui
  * @param frame Borrowed Ethernet header of at least 14 bytes.
  * @return Nonzero for a locally receivable destination.
  */
-int net_frame_for_us_on(struct net *ns, uint32_t ifindex, const uint8_t *frame)
+int net_frame_for_us_on(struct net_namespace *ns, uint32_t ifindex, const uint8_t *frame)
 {
     return net_memeq(frame, net_interface_mac(ns, ifindex), 6) ||
            net_memeq(frame, net_broadcast_mac, 6) ||

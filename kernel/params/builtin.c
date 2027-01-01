@@ -2,8 +2,8 @@
 #include "internal.h"
 #include <linux/errno.h>
 
-extern const struct kernel_param __start___param[] __attribute__((weak));
-extern const struct kernel_param __stop___param[] __attribute__((weak));
+extern const struct module_parameter __start___param[] __attribute__((weak));
+extern const struct module_parameter __stop___param[] __attribute__((weak));
 static struct parameter_values builtin_values;
 
 /** @brief Borrow the permanent linker-selected parameter table.
@@ -33,7 +33,7 @@ static bool builtin_prefix(const char *record,const char *name)
  * @param name Borrowed terminated module name.
  * @return Permanent descriptor or NULL; no locks or allocation.
  */
-const struct kernel_param *parameter_builtin_first(const char *name)
+const struct module_parameter *parameter_builtin_first(const char *name)
 {
     if(!name)return NULL;
     struct parameter_values *values=parameter_builtin_values();
@@ -57,14 +57,14 @@ int module_parameter_builtin_at(size_t index,char out[MODULE_NAME_LEN])
     if(!out)return -EINVAL;
     struct parameter_values *values=parameter_builtin_values();
     for(size_t i=0;i<values->count;++i) {
-        const struct kernel_param *record=&values->records[i];
-        if(!record->perm)continue;
+        const struct module_parameter *record=&values->records[i];
+        if(!record->permissions)continue;
         size_t length=0;while(record->name[length] && record->name[length]!='.')++length;
         if(!length || !record->name[length] || length>=MODULE_NAME_LEN)continue;
         __builtin_memcpy(out,record->name,length);out[length]=0;
         bool prior=false;
         for(size_t j=0;j<i;++j)
-            if(values->records[j].perm && builtin_prefix(values->records[j].name,out)){prior=true;break;}
+            if(values->records[j].permissions && builtin_prefix(values->records[j].name,out)){prior=true;break;}
         if(!prior && !index--)return 0;
     }
     return -ENOENT;

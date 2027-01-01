@@ -1,4 +1,3 @@
-#include <linux/spinlock.h>
 #include <reliefnt/export.h>
 /*
  * ReliefOS wait queue implementation.
@@ -11,7 +10,7 @@
  * closes the check-to-sleep race for publishers that cannot share the syscall
  * execution transaction (notably input IRQ publication). */
 static struct kernel_wait_queue poll_waiters = {
-    .lock = __RAW_SPIN_LOCK_UNLOCKED(lock),
+    .lock = KERNEL_SPINLOCK_INIT,
 };
 static uint64_t poll_readiness_generation;
 
@@ -26,7 +25,7 @@ static uint64_t poll_readiness_generation;
  *         or count overflow.
  */
 static int kernel_wait_queue_add_minimum(struct kernel_wait_queue *queue,
-                                         struct task_struct *task, uint32_t minimum,
+                                         struct task *task, uint32_t minimum,
                                          bool block_current, uint64_t wake_tick);
 
 /**
@@ -50,7 +49,7 @@ static void kernel_wait_queue_publish_fast_state(struct kernel_wait_queue *queue
     uint64_t state = 0;
     if (queue->count) {
         uint32_t minimum = UINT32_MAX;
-        for (struct task_struct *task = queue->head; task; task = task->wait_next) {
+        for (struct task *task = queue->head; task; task = task->wait_next) {
             if (task->wait_minimum < minimum) minimum = task->wait_minimum;
             if (!minimum) break;
         }
@@ -78,7 +77,7 @@ static void kernel_wait_queue_publish_busy_fast_state(struct kernel_wait_queue *
  * @param minimum Minimum resource amount that permits a satisfied wake.
  */
 static void kernel_wait_queue_link_locked(struct kernel_wait_queue *queue,
-                                          struct task_struct *task, uint32_t minimum)
+                                          struct task *task, uint32_t minimum)
 {
     task->wait_prev = queue->tail;
     task->wait_next = NULL;
@@ -97,7 +96,7 @@ static void kernel_wait_queue_link_locked(struct kernel_wait_queue *queue,
  * @return True when the task was linked to queue and removed.
  */
 static bool kernel_wait_queue_unlink_locked(struct kernel_wait_queue *queue,
-                                            struct task_struct *task)
+                                            struct task *task)
 {
     if (task->waiting_queue != queue) return false;
     if (task->wait_prev) task->wait_prev->wait_next = task->wait_next;
@@ -120,7 +119,7 @@ static bool kernel_wait_queue_unlink_locked(struct kernel_wait_queue *queue,
 void kernel_wait_queue_init(struct kernel_wait_queue *queue)
 {
     if (!queue) return;
-    raw_spin_lock_init(&queue->lock);
+    kernel_spin_init(&queue->lock);
     queue->head = NULL;
     queue->tail = NULL;
     queue->count = 0;
@@ -133,7 +132,7 @@ void kernel_wait_queue_init(struct kernel_wait_queue *queue)
  * task alive through unlink/wake; execution ownership serializes cross-queue
  * moves. Short IRQ-safe queue locks, no scheduling, allocation or code pin transfer.
  */
-int kernel_wait_queue_add(struct kernel_wait_queue *queue, struct task_struct *task)
+int kernel_wait_queue_add(struct kernel_wait_queue *queue, struct task *task)
 {
     return kernel_wait_queue_add_minimum(queue, task, 0, false, 0);
 }
@@ -149,7 +148,7 @@ int kernel_wait_queue_add(struct kernel_wait_queue *queue, struct task_struct *t
  *         or count overflow.
  */
 static int kernel_wait_queue_add_minimum(struct kernel_wait_queue *queue,
-                                         struct task_struct *task, uint32_t minimum,
+                                         struct task *task, uint32_t minimum,
                                          bool block_current, uint64_t wake_tick)
 {
     uint64_t flags;
@@ -157,17 +156,17 @@ static int kernel_wait_queue_add_minimum(struct kernel_wait_queue *queue,
     if (task->waiting_queue && task->waiting_queue != queue)
         kernel_wait_queue_remove(task->waiting_queue, task);
 
-    raw_spin_lock_irqsave(&queue->lock, flags);
+    kernel_spin_lock_irqsave(&queue->lock, &flags);
     if (task->waiting_queue == queue) {
         kernel_wait_queue_publish_busy_fast_state(queue);
         task->wait_minimum = minimum;
         kernel_wait_queue_publish_fast_state(queue);
         if (block_current) sched_sleep_current_until(wake_tick);
-        raw_spin_unlock_irqrestore(&queue->lock, flags);
+        kernel_spin_unlock_irqrestore(&queue->lock, flags);
         return 0;
     }
     if (task->waiting_queue || queue->count == UINT32_MAX) {
-        raw_spin_unlock_irqrestore(&queue->lock, flags);
+        kernel_spin_unlock_irqrestore(&queue->lock, flags);
         return -1;
     }
     kernel_wait_queue_publish_busy_fast_state(queue);
@@ -177,7 +176,7 @@ static int kernel_wait_queue_add_minimum(struct kernel_wait_queue *queue,
      * Publishing TASK_BLOCKED here prevents wake-before-sleep from detaching
      * a still-running task and then leaving it blocked without a queue link. */
     if (block_current) sched_sleep_current_until(wake_tick);
-    raw_spin_unlock_irqrestore(&queue->lock, flags);
+    kernel_spin_unlock_irqrestore(&queue->lock, flags);
     return 0;
 }
 
@@ -186,14 +185,14 @@ static int kernel_wait_queue_add_minimum(struct kernel_wait_queue *queue,
  * Execution-owned task/IRQ-safe caller context; queue/task storage stays alive
  * through return. Short queue lock, no callback, allocation or ownership transfer.
  */
-void kernel_wait_queue_remove(struct kernel_wait_queue *queue, struct task_struct *task)
+void kernel_wait_queue_remove(struct kernel_wait_queue *queue, struct task *task)
 {
     uint64_t flags;
     if (!queue || !task || !kernel_wait_queue_fast_state(queue)) return;
-    raw_spin_lock_irqsave(&queue->lock, flags);
+    kernel_spin_lock_irqsave(&queue->lock, &flags);
     (void)kernel_wait_queue_unlink_locked(queue, task);
     kernel_wait_queue_publish_fast_state(queue);
-    raw_spin_unlock_irqrestore(&queue->lock, flags);
+    kernel_spin_unlock_irqrestore(&queue->lock, flags);
 }
 
 /**
@@ -206,14 +205,14 @@ static uint32_t kernel_wait_queue_wake_one_raw(struct kernel_wait_queue *queue,
                                                uint32_t available)
 {
     uint64_t flags;
-    struct task_struct *task;
+    struct task *task;
     uint64_t state;
     if (!queue) return 0;
     state = kernel_wait_queue_fast_state(queue);
     if (!state || (available != UINT32_MAX && (uint32_t)state > available))
         return 0;
 
-    raw_spin_lock_irqsave(&queue->lock, flags);
+    kernel_spin_lock_irqsave(&queue->lock, &flags);
     for (task = queue->head; task; task = task->wait_next) {
         if (task->wait_minimum > available) continue;
         /* Keep the task linked while the scheduler uses it. Exit cleanup takes
@@ -223,7 +222,7 @@ static uint32_t kernel_wait_queue_wake_one_raw(struct kernel_wait_queue *queue,
         break;
     }
     kernel_wait_queue_publish_fast_state(queue);
-    raw_spin_unlock_irqrestore(&queue->lock, flags);
+    kernel_spin_unlock_irqrestore(&queue->lock, flags);
     return task ? 1u : 0u;
 }
 
@@ -254,11 +253,11 @@ uint32_t kernel_wait_queue_wake_one_interruptible(struct kernel_wait_queue *queu
     uint64_t flags;
     uint32_t woken = 0;
     if (!queue || !kernel_wait_queue_fast_state(queue)) return 0;
-    raw_spin_lock_irqsave(&queue->lock, flags);
-    struct task_struct *task = queue->head;
+    kernel_spin_lock_irqsave(&queue->lock, &flags);
+    struct task *task = queue->head;
     uint32_t remaining = queue->count;
     while (task && remaining--) {
-        struct task_struct *next = task->wait_next;
+        struct task *next = task->wait_next;
         if (sched_try_wake_interruptible(task)) {
             (void)kernel_wait_queue_unlink_locked(queue, task);
             woken = 1;
@@ -270,7 +269,7 @@ uint32_t kernel_wait_queue_wake_one_interruptible(struct kernel_wait_queue *queu
         task = next;
     }
     kernel_wait_queue_publish_fast_state(queue);
-    raw_spin_unlock_irqrestore(&queue->lock, flags);
+    kernel_spin_unlock_irqrestore(&queue->lock, flags);
     return woken;
 }
 
@@ -317,16 +316,16 @@ void kernel_poll_readiness_notify_mask(uint32_t mask)
 {
     uint64_t flags;
     __atomic_add_fetch(&poll_readiness_generation, 1, __ATOMIC_SEQ_CST);
-    raw_spin_lock_irqsave(&poll_waiters.lock, flags);
-    struct task_struct *next;
-    for (struct task_struct *task = poll_waiters.head; task; task = next) {
+    kernel_spin_lock_irqsave(&poll_waiters.lock, &flags);
+    struct task *next;
+    for (struct task *task = poll_waiters.head; task; task = next) {
         next = task->wait_next;
         if (!(task->poll_source_mask & mask)) continue;
         sched_wake_interruptible(task);
         (void)kernel_wait_queue_unlink_locked(&poll_waiters, task);
     }
     kernel_wait_queue_publish_fast_state(&poll_waiters);
-    raw_spin_unlock_irqrestore(&poll_waiters.lock, flags);
+    kernel_spin_unlock_irqrestore(&poll_waiters.lock, flags);
 }
 
 /** @brief Broadcast a readiness change without a provider identity. */
@@ -345,22 +344,22 @@ void kernel_poll_readiness_notify(void)
  */
 int kernel_poll_wait_current_masked(uint64_t generation, uint64_t wake_tick, uint32_t mask)
 {
-    struct task_struct *task = sched_current_task();
+    struct task *task = sched_current_task();
     uint64_t flags;
     if (!task || !task->pid || task->state == TASK_EXITED) return -1;
 
-    raw_spin_lock_irqsave(&poll_waiters.lock, flags);
+    kernel_spin_lock_irqsave(&poll_waiters.lock, &flags);
     if (__atomic_load_n(&poll_readiness_generation, __ATOMIC_ACQUIRE) != generation) {
-        raw_spin_unlock_irqrestore(&poll_waiters.lock, flags);
+        kernel_spin_unlock_irqrestore(&poll_waiters.lock, flags);
         return 0;
     }
     if (task->waiting_queue && task->waiting_queue != &poll_waiters) {
-        raw_spin_unlock_irqrestore(&poll_waiters.lock, flags);
+        kernel_spin_unlock_irqrestore(&poll_waiters.lock, flags);
         return -1;
     }
     if (!task->waiting_queue) {
         if (poll_waiters.count == UINT32_MAX) {
-            raw_spin_unlock_irqrestore(&poll_waiters.lock, flags);
+            kernel_spin_unlock_irqrestore(&poll_waiters.lock, flags);
             return -1;
         }
         kernel_wait_queue_publish_busy_fast_state(&poll_waiters);
@@ -370,7 +369,7 @@ int kernel_poll_wait_current_masked(uint64_t generation, uint64_t wake_tick, uin
     kernel_wait_queue_publish_fast_state(&poll_waiters);
     /* Keep registration and the visible blocked state atomic to publishers. */
     sched_sleep_current_until(wake_tick);
-    raw_spin_unlock_irqrestore(&poll_waiters.lock, flags);
+    kernel_spin_unlock_irqrestore(&poll_waiters.lock, flags);
     return 1;
 }
 
@@ -384,14 +383,14 @@ int kernel_poll_wait_current(uint64_t generation, uint64_t wake_tick)
  * @brief Remove a task from the global poll queue if it remains linked.
  * @param task Task whose poll registration should be detached; null is ignored.
  */
-void kernel_poll_wait_remove(struct task_struct *task)
+void kernel_poll_wait_remove(struct task *task)
 {
     uint64_t flags;
     if (!task || !kernel_wait_queue_fast_state(&poll_waiters)) return;
-    raw_spin_lock_irqsave(&poll_waiters.lock, flags);
+    kernel_spin_lock_irqsave(&poll_waiters.lock, &flags);
     if (kernel_wait_queue_unlink_locked(&poll_waiters, task))
         kernel_wait_queue_publish_fast_state(&poll_waiters);
-    raw_spin_unlock_irqrestore(&poll_waiters.lock, flags);
+    kernel_spin_unlock_irqrestore(&poll_waiters.lock, flags);
 }
 
 /**
@@ -399,14 +398,14 @@ void kernel_poll_wait_remove(struct task_struct *task)
  * @param task Task to inspect; null is unregistered.
  * @return True when task->waiting_queue names the poll queue.
  */
-bool kernel_poll_wait_registered(const struct task_struct *task)
+bool kernel_poll_wait_registered(const struct task *task)
 {
     uint64_t flags;
     bool found;
     if (!task) return false;
-    raw_spin_lock_irqsave(&poll_waiters.lock, flags);
+    kernel_spin_lock_irqsave(&poll_waiters.lock, &flags);
     found = task->waiting_queue == &poll_waiters;
-    raw_spin_unlock_irqrestore(&poll_waiters.lock, flags);
+    kernel_spin_unlock_irqrestore(&poll_waiters.lock, flags);
     return found;
 }
 
@@ -427,7 +426,7 @@ void kernel_wait_queue_block_current(struct kernel_wait_queue *queue)
 void kernel_wait_queue_block_current_minimum(struct kernel_wait_queue *queue,
                                              uint32_t minimum)
 {
-    struct task_struct *task;
+    struct task *task;
     if (!queue) return;
     task = sched_current_task();
     if (!task || task->pid == 0 || task->state == TASK_EXITED) return;
@@ -442,7 +441,7 @@ void kernel_wait_queue_block_current_minimum(struct kernel_wait_queue *queue,
  */
 int kernel_wait_queue_sleep_current_until(struct kernel_wait_queue *queue, uint64_t wake_tick)
 {
-    struct task_struct *task = sched_current_task();
+    struct task *task = sched_current_task();
     if (!queue || !task || !task->pid || task->state == TASK_EXITED ||
         (task->waiting_queue && task->waiting_queue != queue)) return -1;
     return kernel_wait_queue_add_minimum(queue, task, 0, true, wake_tick);

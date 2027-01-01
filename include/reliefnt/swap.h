@@ -6,8 +6,8 @@
 
 /* Values count usable pages; reserved header and bad pages are excluded. */
 struct swap_stats { uint64_t total, free, used; };
-struct mm_struct;
-struct task_struct;
+struct address_space;
+struct task;
 /* Prerequisite contention only: no slot transfer was submitted or queued. */
 #define SWAP_STORAGE_CONTENDED (-4100)
 #define SWAP_USER_RANGE_MAX 32768u
@@ -18,21 +18,21 @@ struct task_struct;
  * terminal errno. Caller must hold no unrelated spin/reader/loader/usercopy lock;
  * the audited backend completes one transfer synchronously under this gate.
  */
-int swap_try_evict(struct mm_struct *as, uint64_t va);
+int swap_try_evict(struct address_space *as, uint64_t va);
 /** @brief Resolve one slot-backed fault at an audited outer-writer boundary.
  * @param task Live user task. @param address Faulting user address.
  * @param error x86 fault flags. @return One if resolved, zero if not swap,
  * SWAP_STORAGE_CONTENDED when another task owns the transport before submission,
  * otherwise a terminal negative errno. No unrelated spin/reader/loader lock.
  */
-int swap_resolve_fault(struct task_struct *task, uint64_t address, uint64_t error);
+int swap_resolve_fault(struct task *task, uint64_t address, uint64_t error);
 /** @brief Restore one slot for swapoff without changing leaf access rights.
  * @param task Unreleased user MM owner under the outer execution writer.
  * @param address User address. @return One after restoring a leaf, zero when
  * it is not swapped, contention before submission, or a terminal negative errno.
  * The caller holds no unrelated spin, reader, loader or storage-owner lock.
  */
-int swap_restore_leaf(struct task_struct *task, uint64_t address);
+int swap_restore_leaf(struct task *task, uint64_t address);
 /** @brief Bring swapped leaves of one bounded syscall slice into memory.
  * @param task Live execution-owned user task. @param address First user byte.
  * @param length At most 32768 bytes; zero is a no-op. @param write_access True
@@ -41,7 +41,7 @@ int swap_restore_leaf(struct task_struct *task, uint64_t address);
  * no unrelated provider/usercopy/spin lock;
  * no pointer or operation survives a gate release, and no lazy page is filled.
  */
-int swap_prepare_user_range(struct task_struct *task, uint64_t address, uint64_t length,
+int swap_prepare_user_range(struct task *task, uint64_t address, uint64_t length,
                             bool write_access);
 /** @brief Prepare one deferred-exit operand using actual scheduler ownership.
  * @param task Unreleased MM-owning target. @param address User address.
@@ -49,7 +49,7 @@ int swap_prepare_user_range(struct task_struct *task, uint64_t address, uint64_t
  * @return As swap_prepare_user_range; any existing provider is a prerequisite
  * contention. Scope and token end before returning, including for PID zero.
  */
-int swap_prepare_user_cleanup(struct task_struct *task, uint64_t address, uint64_t length,
+int swap_prepare_user_cleanup(struct task *task, uint64_t address, uint64_t length,
                               bool write_access);
 /** @brief Reserve one opaque slot on the highest-priority available area.
  * @return Nonzero token with one reference, or zero if no slot is available.
@@ -84,7 +84,7 @@ int swap_slot_submit_write(uint64_t token,uint64_t physical);
  * terminal negative errno. Task context only; acquires the execution lock and
  * may synchronously poll. Destination contents are undefined after failure.
  */
-uint64_t swap_slot_alloc_resident(uint64_t token, struct task_struct *task, bool force)
+uint64_t swap_slot_alloc_resident(uint64_t token, struct task *task, bool force)
     __attribute__((weak));
 int swap_slot_submit_read(uint64_t token,uint64_t physical);
 /** @brief Advance at most budget owned deferred I/O requests.
@@ -99,28 +99,28 @@ void swap_get_stats(struct swap_stats *out);
 #else
 /** @brief Disabled swap has no eviction candidates. @param as Ignored root.
  * @param va Ignored user address. @return Always zero. */
-static inline int swap_try_evict(struct mm_struct *as, uint64_t va)
+static inline int swap_try_evict(struct address_space *as, uint64_t va)
 { (void)as; (void)va; return 0; }
 /** @brief Disabled swap has no nonresident slots. @param task Ignored task.
  * @param address Ignored address. @param error Ignored fault flags. @return Zero. */
-static inline int swap_resolve_fault(struct task_struct *task, uint64_t address, uint64_t error)
+static inline int swap_resolve_fault(struct task *task, uint64_t address, uint64_t error)
 { (void)task; (void)address; (void)error; return 0; }
 /** @brief Disabled swap has no leaf to restore. @param task Ignored owner.
  * @param address Ignored address. @return Always zero. */
-static inline int swap_restore_leaf(struct task_struct *task, uint64_t address)
+static inline int swap_restore_leaf(struct task *task, uint64_t address)
 { (void)task; (void)address; return 0; }
 /** @brief Disabled swap leaves bounded preparation to ordinary usercopy.
  * @param task Ignored task. @param address Ignored start. @param length Ignored
  * length. @param write_access Ignored direction. @return Always zero.
  */
-static inline int swap_prepare_user_range(struct task_struct *task, uint64_t address,
+static inline int swap_prepare_user_range(struct task *task, uint64_t address,
                                           uint64_t length, bool write_access)
 { (void)task; (void)address; (void)length; (void)write_access; return 0; }
 /** @brief Disabled swap needs no cleanup page-in. @param task Ignored owner.
  * @param address Ignored start. @param length Ignored count. @param write_access
  * Ignored direction. @return Always zero.
  */
-static inline int swap_prepare_user_cleanup(struct task_struct *task, uint64_t address,
+static inline int swap_prepare_user_cleanup(struct task *task, uint64_t address,
                                             uint64_t length, bool write_access)
 { return swap_prepare_user_range(task, address, length, write_access); }
 /** @brief Disabled swap cannot reserve a slot. @return Always zero. */

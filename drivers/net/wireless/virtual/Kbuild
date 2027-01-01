@@ -1,4 +1,0 @@
-# SPDX-License-Identifier: Apache-2.0
-obj-$(CONFIG_QEMU_WLAN) += qemu_wlan/
-
-include $(srctree)/scripts/Makefile.module

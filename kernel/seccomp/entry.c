@@ -1,7 +1,4 @@
 /* SPDX-License-Identifier: Apache-2.0 */
-#include <linux/init.h>
-#include <linux/sysctl.h>
-#include <reliefnt/seccomp.h>
 #include "internal.h"
 #include <reliefnt/console.h>
 #include <reliefnt/sched.h>
@@ -18,7 +15,7 @@
  * @param action Selected return action. This global budget is protected by the
  * same writer that admits filtered syscalls; there is no per-task allocation.
  */
-static void seccomp_log(const struct task_struct *task, int32_t nr, uint32_t action)
+static void seccomp_log(const struct task *task, int32_t nr, uint32_t action)
 {
     static uint64_t since;
     static unsigned logged;
@@ -37,7 +34,7 @@ static void seccomp_log(const struct task_struct *task, int32_t nr, uint32_t act
  * @param task Current user task under exclusive execution ownership.
  * @param whole_group True for a process-wide action, false for this thread.
  */
-static void seccomp_terminate(struct task_struct *task, bool whole_group)
+static void seccomp_terminate(struct task *task, bool whole_group)
 {
     const uint64_t code = 128 + LINUX_SIGSYS;
     uint32_t tgid = sched_task_tgid(task);
@@ -45,7 +42,7 @@ static void seccomp_terminate(struct task_struct *task, bool whole_group)
         /* The final member's fatal SIGSYS is visible to the parent even
          * when the waitable leader previously exited normally. */
         whole_group = true;
-        struct task_struct *other;
+        struct task *other;
         for (uint32_t i = 0; (other = sched_task_at(i)); ++i) {
             if (other != task && other->pid && other->state != TASK_EXITED &&
                 sched_task_tgid(other) == tgid) {
@@ -56,7 +53,7 @@ static void seccomp_terminate(struct task_struct *task, bool whole_group)
     }
     task->exit_signal = LINUX_SIGSYS;
     if (whole_group) {
-        struct task_struct *leader = sched_find(tgid);
+        struct task *leader = sched_find(tgid);
         if (leader) leader->exit_signal = LINUX_SIGSYS;
         sched_exit_group(tgid, code);
     } else {
@@ -71,7 +68,7 @@ static void seccomp_terminate(struct task_struct *task, bool whole_group)
  * @return True to execute the call; false means no backend may run.
  * Preserves original RAX and post-instruction RIP for a caught x86-64 TRAP.
  */
-bool seccomp_admit_syscall(struct task_struct *task, struct trap_frame *frame)
+bool seccomp_admit_syscall(struct task *task, struct trap_frame *frame)
 {
     const struct seccomp_data data = {
         .nr = (int32_t)frame->rax,
@@ -132,17 +129,3 @@ bool seccomp_admit_syscall(struct task_struct *task, struct trap_frame *frame)
         return false;
     }
 }
-
-#ifdef CONFIG_PROC_SYSCTL
-static struct ctl_table seccomp_sysctls[] = {
-    { .procname = "actions_avail", .mode = 0444, .data = RELIEFNT_SECCOMP_ACTIONS,
-      .maxlen = sizeof(RELIEFNT_SECCOMP_ACTIONS), .proc_handler = proc_dostring },
-};
-
-static int __init seccomp_sysctl_init(void)
-{
-    register_sysctl_init("kernel/seccomp", seccomp_sysctls);
-    return 0;
-}
-subsys_initcall(seccomp_sysctl_init);
-#endif

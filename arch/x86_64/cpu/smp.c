@@ -6,12 +6,7 @@
  * at a time, which keeps the SIPI entry position-independent and avoids
  * reserving a permanent low-memory allocator range.
  */
-#include <linux/irqflags.h>
-#include <asm/apic.h>
-#include <asm/processor.h>
-#include <asm/reboot.h>
-#include <asm/irq_vectors.h>
-#include <linux/delay.h>
+#include <reliefnt/apic.h>
 #include <reliefnt/arch.h>
 #include <reliefnt/console.h>
 #include <reliefnt/mm.h>
@@ -19,9 +14,8 @@
 #include <reliefnt/pat.h>
 #include <reliefnt/sched.h>
 #include <reliefnt/smp.h>
-#include <linux/cpumask.h>
-#include <linux/irq.h>
 #include <reliefnt/inventory.h>
+#include <reliefnt/lock.h>
 #include <reliefnt/userland.h>
 
 #include "../idt.h"
@@ -105,13 +99,9 @@ void smp_init(void)
         if (i < cpu_count) cpus[i].apic_id = apic_cpu_id_at(i);
     }
     if (!cpu_count) cpu_count = 1;
-    cpumask_setall(&__cpu_possible_mask);
-    cpumask_setall(&__cpu_present_mask);
-    cpumask_clear(&__cpu_online_mask);
     for (uint32_t i = 0; i < cpu_count; ++i) {
         if (cpus[i].apic_id == apic_bsp_id()) {
             cpu_inventory_capture(i);
-            cpumask_set_cpu(i, &__cpu_online_mask);
             cpus[i].online = 1;
             cpus[i].started = 1;
             break;
@@ -234,49 +224,13 @@ const struct smp_cpu_info *smp_cpu_info(uint32_t cpu_index)
  */
 void smp_send_reschedule(uint32_t cpu_index)
 {
-    unsigned long flags;
-    local_irq_save(flags);
+    uint64_t flags = kernel_irq_save();
     if (__atomic_load_n(&smp_scheduler_started, __ATOMIC_ACQUIRE) &&
         cpu_index < cpu_count && cpu_index < SMP_MAX_CPUS &&
         __atomic_load_n(&cpus[cpu_index].online, __ATOMIC_ACQUIRE) &&
         cpu_index != smp_current_cpu())
         apic_send_ipi(cpus[cpu_index].apic_id, SMP_RESCHEDULE_VECTOR);
-    local_irq_restore(flags);
-}
-
-void stop_this_cpu(void *unused)
-{
-    (void)unused;
-    local_irq_disable();
-    unsigned int cpu = smp_current_cpu();
-    if (cpu < SMP_MAX_CPUS)
-        __atomic_store_n(&cpus[cpu].online, 0, __ATOMIC_RELEASE);
-    x86_64_halt();
-}
-
-/** @brief Request final CPU stop using the dedicated x86 reboot vector. */
-void smp_send_stop(void)
-{
-    unsigned int this_cpu = smp_current_cpu();
-    unsigned long flags;
-    local_irq_save(flags);
-    for (unsigned int cpu = 0; cpu < cpu_count; ++cpu)
-        if (cpu != this_cpu && smp_cpu_online(cpu))
-            apic_send_ipi(cpus[cpu].apic_id, REBOOT_VECTOR);
-    local_irq_restore(flags);
-    for (unsigned int count = 0; count < 10000 && num_online_cpus() > 1; ++count)
-        udelay(100);
-}
-
-void arch_irq_work_raise_on(uint32_t cpu)
-{
-    unsigned long flags;
-    local_irq_save(flags);
-    if (__atomic_load_n(&smp_scheduler_started, __ATOMIC_ACQUIRE) &&
-        cpu < cpu_count && cpu < SMP_MAX_CPUS &&
-        __atomic_load_n(&cpus[cpu].online, __ATOMIC_ACQUIRE))
-        apic_send_ipi(cpus[cpu].apic_id, IRQ_WORK_VECTOR);
-    local_irq_restore(flags);
+    kernel_irq_restore(flags);
 }
 
 /** @brief Start application processors with allocator-backed direct-map stacks.
@@ -308,7 +262,6 @@ void smp_start_aps(void)
          * protects against malformed MADT tables that duplicate the BSP ID
          * after topology discovery. */
         if (id == apic_id()) {
-            cpumask_set_cpu(i, &__cpu_online_mask);
             cpus[i].online = 1;
             cpus[i].started = 1;
             console_info("[reliefnt] SMP CPU%u is current BSP APIC=%u\n",
@@ -377,9 +330,7 @@ void smp_ap_entry(uint32_t cpu_index)
     apic_enable();
     if (cpu_index < cpu_count) {
         cpu_inventory_capture(cpu_index);
-        cpumask_set_cpu(cpu_index, &__cpu_online_mask);
         cpus[cpu_index].online = 1;
-        irq_affinity_online_cpu(cpu_index);
     }
     /* The BSP creates and prepares the initial user tasks immediately after
      * smp_start_aps(). Do not let an AP race that first transition or invoke
@@ -392,7 +343,7 @@ void smp_ap_entry(uint32_t cpu_index)
      * preemption and sends vector 0x40 through the shared, immutable IDT. */
     apic_timer_init(0x40u, APIC_SCHED_TICK_HZ, APIC_SCHED_FALLBACK_COUNT);
     for (;;) {
-        struct task_struct *next;
+        struct task *next;
         struct trap_frame *frame;
         uint64_t cr3;
 

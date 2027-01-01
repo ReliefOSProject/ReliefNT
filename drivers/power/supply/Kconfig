@@ -1,7 +1,0 @@
-# SPDX-License-Identifier: Apache-2.0
-config POWER_SUPPLY
-    bool "Power supply class support"
-    default y
-    help
-      Register batteries, chargers and external power sources with the
-      device model, sysfs and kobject change notifications.

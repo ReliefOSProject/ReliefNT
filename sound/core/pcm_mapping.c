@@ -1,4 +1,3 @@
-#include <linux/spinlock.h>
 #include "pcm_internal.h"
 #include <reliefnt/mm.h>
 
@@ -10,21 +9,19 @@
  */
 void audio_pcm_publish_locked(struct audio_pcm *pcm)
 {
-    struct snd_pcm_mmap_status *st = (void *)pcm->status_page;
-    __atomic_store_n(&st->hw_ptr,pcm->status.hw_ptr,__ATOMIC_RELEASE);
-    if (pcm->runtime.tstamp_mode) {
+    struct __snd_pcm_mmap_status *st = (void *)pcm->status_page;
+    __atomic_store_n(&st->hw_ptr,pcm->hw_ptr,__ATOMIC_RELEASE);
+    if (pcm->tstamp_mode) {
         struct linux_timespec now;
-        int clock = pcm->runtime.tstamp_type == SNDRV_PCM_TSTAMP_TYPE_MONOTONIC_RAW
-            ? LINUX_CLOCK_MONOTONIC_RAW : pcm->runtime.tstamp_type == SNDRV_PCM_TSTAMP_TYPE_MONOTONIC
+        int clock = pcm->tstamp_type == SNDRV_PCM_TSTAMP_TYPE_MONOTONIC_RAW
+            ? LINUX_CLOCK_MONOTONIC_RAW : pcm->tstamp_type == SNDRV_PCM_TSTAMP_TYPE_MONOTONIC
             ? LINUX_CLOCK_MONOTONIC : LINUX_CLOCK_REALTIME;
         if (!time_clock_get(clock, &now)) {
             st->tstamp.tv_sec = now.tv_sec;
             st->tstamp.tv_nsec = now.tv_nsec;
         }
     }
-    pcm->status.state = pcm->runtime.state;
-    pcm->status.tstamp = st->tstamp;
-    __atomic_store_n(&st->state, pcm->runtime.state, __ATOMIC_RELEASE);
+    __atomic_store_n(&st->state,(snd_pcm_state_t)pcm->state,__ATOMIC_RELEASE);
 }
 
 /** @brief Publish committed control values after a task-context pointer change.
@@ -33,9 +30,9 @@ void audio_pcm_publish_locked(struct audio_pcm *pcm)
  */
 void audio_pcm_publish_control_locked(struct audio_pcm *pcm)
 {
-    struct snd_pcm_mmap_control *ct = (void *)pcm->control_page;
-    __atomic_store_n(&ct->appl_ptr,pcm->control.appl_ptr,__ATOMIC_RELEASE);
-    __atomic_store_n(&ct->avail_min,pcm->control.avail_min,__ATOMIC_RELEASE);
+    struct __snd_pcm_mmap_control *ct = (void *)pcm->control_page;
+    __atomic_store_n(&ct->appl_ptr,pcm->appl_ptr,__ATOMIC_RELEASE);
+    __atomic_store_n(&ct->avail_min,pcm->avail_min,__ATOMIC_RELEASE);
 }
 
 /** @brief Validate the ALSA boundary before importing shared control values.
@@ -46,14 +43,14 @@ void audio_pcm_publish_control_locked(struct audio_pcm *pcm)
 int audio_pcm_import_control_locked(struct audio_pcm *pcm)
 {
     if (!pcm->control_refs || !pcm->params.buffer_frames) return 0;
-    struct snd_pcm_mmap_control *ct = (void *)pcm->control_page;
+    struct __snd_pcm_mmap_control *ct = (void *)pcm->control_page;
     uint64_t appl = __atomic_load_n(&ct->appl_ptr,__ATOMIC_ACQUIRE);
     uint64_t minimum = __atomic_load_n(&ct->avail_min,__ATOMIC_ACQUIRE);
-    if (appl >= pcm->runtime.boundary) return -EINVAL;
+    if (appl >= pcm->boundary) return -EINVAL;
     /* Continuous dmix/dsnoop slaves keep appl_ptr behind a running hw_ptr.
      * Ring availability and XRUN detection are separate from pointer validity. */
-    pcm->control.appl_ptr = appl;
-    pcm->control.avail_min = minimum;
+    pcm->appl_ptr = appl;
+    pcm->avail_min = minimum;
     return 0;
 }
 
@@ -91,15 +88,15 @@ int audio_pcm_mmap_acquire(struct audio_pcm *pcm, uint64_t offset,
     }
     if ((length & (AUDIO_PCM_MMAP_PAGE_BYTES - 1u)) != 0) return -EINVAL;
     uint64_t flags;
-    raw_spin_lock_irqsave(&pcm->lock, flags);
+    kernel_spin_lock_irqsave(&pcm->lock, &flags);
     if (!pcm->live) {
         audio_pcm_publish_locked(pcm);
-        raw_spin_unlock_irqrestore(&pcm->lock, flags);
+        kernel_spin_unlock_irqrestore(&pcm->lock, flags);
         return -ENODEV;
     }
     if (region == AUDIO_PCM_MMAP_DATA && !pcm->dma.bytes) {
         audio_pcm_publish_locked(pcm);
-        raw_spin_unlock_irqrestore(&pcm->lock, flags);
+        kernel_spin_unlock_irqrestore(&pcm->lock, flags);
         return -EBADFD;
     }
     int ret = 0;
@@ -143,7 +140,7 @@ int audio_pcm_mmap_acquire(struct audio_pcm *pcm, uint64_t offset,
         };
     }
     audio_pcm_publish_locked(pcm);
-    raw_spin_unlock_irqrestore(&pcm->lock, flags);
+    kernel_spin_unlock_irqrestore(&pcm->lock, flags);
     return ret;
 }
 
@@ -157,15 +154,15 @@ int audio_pcm_mmap_retain(struct audio_pcm *pcm, enum audio_pcm_mmap_region regi
 {
     if (!pcm || region > AUDIO_PCM_MMAP_CONTROL) return -EINVAL;
     uint64_t flags;
-    raw_spin_lock_irqsave(&pcm->lock, flags);
+    kernel_spin_lock_irqsave(&pcm->lock, &flags);
     if (!pcm->live || !pcm->mapping_refs) {
-        raw_spin_unlock_irqrestore(&pcm->lock, flags);
+        kernel_spin_unlock_irqrestore(&pcm->lock, flags);
         return -EINVAL;
     }
     ++pcm->mapping_refs;
         if (region == AUDIO_PCM_MMAP_DATA) ++pcm->data_refs;
     if (region == AUDIO_PCM_MMAP_CONTROL) ++pcm->control_refs;
-    raw_spin_unlock_irqrestore(&pcm->lock, flags);
+    kernel_spin_unlock_irqrestore(&pcm->lock, flags);
     return 0;
 }
 
@@ -175,7 +172,7 @@ void audio_pcm_mmap_release(struct audio_pcm *pcm, enum audio_pcm_mmap_region re
     if (!pcm) return;
     bool retire = false;
     uint64_t flags;
-    raw_spin_lock_irqsave(&pcm->lock, flags);
+    kernel_spin_lock_irqsave(&pcm->lock, &flags);
     if (pcm->mapping_refs) --pcm->mapping_refs;
     if (region == AUDIO_PCM_MMAP_DATA && pcm->data_refs) --pcm->data_refs;
     if (region == AUDIO_PCM_MMAP_CONTROL && pcm->control_refs) --pcm->control_refs;
@@ -184,6 +181,6 @@ void audio_pcm_mmap_release(struct audio_pcm *pcm, enum audio_pcm_mmap_region re
         retire = true;
     }
     audio_pcm_publish_locked(pcm);
-    raw_spin_unlock_irqrestore(&pcm->lock, flags);
+    kernel_spin_unlock_irqrestore(&pcm->lock, flags);
     if (retire) audio_pcm_free_buffer(pcm);
 }

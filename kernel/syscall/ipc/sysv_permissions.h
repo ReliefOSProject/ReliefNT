@@ -2,7 +2,7 @@
 #ifndef RELIEFNT_SYSV_PERMISSIONS_H
 #define RELIEFNT_SYSV_PERMISSIONS_H
 
-#include <linux/user_namespace.h>
+#include <reliefnt/user_namespace.h>
 #include <linux/ipc.h>
 #include <linux/errno.h>
 
@@ -12,7 +12,7 @@
  * Unmapped owner and creator IDs become 65534. Registry state is untouched.
  * No allocation, references, locks or user access occur.
  */
-static inline void sysv_permissions_to_user(const struct task_struct *task,
+static inline void sysv_permissions_to_user(const struct task *task,
                                             struct ipc64_perm *permissions)
 {
     permissions->uid = user_namespace_id_from_kernel_munged(task->user_ns, false, permissions->uid);
@@ -29,7 +29,7 @@ static inline void sysv_permissions_to_user(const struct task_struct *task,
  * Caller checks object ownership and resource limits first. Creator IDs and
  * mode bits outside 0777 are retained. No allocation, locks or user access.
  */
-static inline int sysv_permissions_update(const struct task_struct *task,
+static inline int sysv_permissions_update(const struct task *task,
                                            const struct ipc64_perm *input,
                                            struct ipc64_perm *permissions)
 {

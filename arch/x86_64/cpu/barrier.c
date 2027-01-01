@@ -1,10 +1,10 @@
 /* SPDX-License-Identifier: Apache-2.0 */
-#include <linux/spinlock.h>
-#include <asm/apic.h>
+#include <reliefnt/apic.h>
+#include <reliefnt/lock.h>
 #include <reliefnt/paging.h>
 #include <reliefnt/smp.h>
 
-static DEFINE_RAW_SPINLOCK(membarrier_lock);
+static struct kernel_spinlock membarrier_lock = KERNEL_SPINLOCK_INIT;
 static uint64_t membarrier_sequence;
 static uint64_t membarrier_request[SMP_MAX_CPUS];
 static uint64_t membarrier_ack[SMP_MAX_CPUS];
@@ -43,15 +43,14 @@ static void cpu_memory_barrier(bool sync_core)
 void smp_membarrier_poll(void)
 {
     if (!__atomic_load_n(&membarrier_active, __ATOMIC_ACQUIRE)) return;
-    unsigned long flags;
-    local_irq_save(flags);
+    uint64_t flags = kernel_irq_save();
     uint32_t cpu = smp_current_cpu();
     uint64_t request = __atomic_load_n(&membarrier_request[cpu], __ATOMIC_ACQUIRE);
     if (request != __atomic_load_n(&membarrier_ack[cpu], __ATOMIC_RELAXED)) {
         cpu_memory_barrier(membarrier_sync_core);
         __atomic_store_n(&membarrier_ack[cpu], request, __ATOMIC_RELEASE);
     }
-    local_irq_restore(flags);
+    kernel_irq_restore(flags);
 }
 
 /** @brief Serialize a request to selected CPUs while preserving peer progress.
@@ -67,7 +66,7 @@ void smp_membarrier_poll(void)
 static void smp_cpu_barrier(bool sync_core, bool flush_tlb, uint64_t mask)
 {
     uint64_t irq_flags;
-    raw_spin_lock_irqsave(&membarrier_lock, irq_flags);
+    kernel_spin_lock_irqsave(&membarrier_lock, &irq_flags);
     uint32_t current = smp_current_cpu();
     uint64_t targets = 0, sequence = ++membarrier_sequence;
     if (!sequence) sequence = ++membarrier_sequence;
@@ -92,7 +91,7 @@ static void smp_cpu_barrier(bool sync_core, bool flush_tlb, uint64_t mask)
     }
     if (local) cpu_memory_barrier(sync_core);
     __atomic_store_n(&membarrier_active, false, __ATOMIC_RELEASE);
-    raw_spin_unlock_irqrestore(&membarrier_lock, irq_flags);
+    kernel_spin_unlock_irqrestore(&membarrier_lock, irq_flags);
 }
 
 /** @brief Order online CPUs, optionally serializing instruction fetch.
@@ -119,8 +118,7 @@ void smp_flush_tlb_for_root(uint64_t root)
         smp_flush_user_tlb();
         return;
     }
-    unsigned long flags;
-    local_irq_save(flags);
+    uint64_t flags = kernel_irq_save();
     uint32_t current = smp_current_cpu();
     uint64_t mask = 0, self = 1ULL << current;
     /* Order PTE stores before reading CR3 declarations. A CPU missed because
@@ -133,5 +131,5 @@ void smp_flush_tlb_for_root(uint64_t root)
             mask |= 1ULL << cpu;
     if (mask & ~self) smp_cpu_barrier(false, true, mask);
     else if (mask & self) x86_64_flush_user_tlb();
-    local_irq_restore(flags);
+    kernel_irq_restore(flags);
 }

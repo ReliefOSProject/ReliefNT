@@ -8,7 +8,7 @@
 #include <linux/errno.h>
 #include <linux/mount.h>
 
-static struct mount *devtmpfs_backing;
+static struct vfs_mount *devtmpfs_backing;
 static struct devtmpfs_node *devtmpfs_managed;
 static uint64_t devtmpfs_generation=1,devtmpfs_processed;
 static bool devtmpfs_ready;
@@ -61,7 +61,7 @@ int devtmpfs_refresh(void)
  * and quota/policy changes. The private reference survives all public unmounts.
  */
 int devtmpfs_create_vfs_mount(const char *source,uint64_t flags,const char *options,
-                              struct mount **out)
+                              struct vfs_mount **out)
 {
     if(!out)return -EINVAL;
     *out=NULL;

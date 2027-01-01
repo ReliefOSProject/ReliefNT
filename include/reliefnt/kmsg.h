@@ -19,6 +19,10 @@ enum printk_level {
     PRINTK_WARNING, PRINTK_NOTICE, PRINTK_INFO, PRINTK_DEBUG,
 };
 
+enum printk_sysctl {
+    PRINTK_SYSCTL_NONE, PRINTK_SYSCTL_LEVELS, PRINTK_SYSCTL_RESTRICT, PRINTK_SYSCTL_DEVKMSG,
+};
+
 enum syslog_action {
     SYSLOG_ACTION_CLOSE, SYSLOG_ACTION_OPEN, SYSLOG_ACTION_READ,
     SYSLOG_ACTION_READ_ALL, SYSLOG_ACTION_READ_CLEAR, SYSLOG_ACTION_CLEAR,
@@ -37,7 +41,6 @@ struct printk_record {
 };
 
 /** @brief Append one record and its optional device identifiers without allocating. */
-void kmsg_append(unsigned priority, uint64_t timestamp, const char *text, size_t length);
 void printk_store(const struct printk_record *record);
 /** @brief Publish an emergency record only if the ring lock is immediately available. */
 bool printk_store_emergency(const struct printk_record *record);
@@ -76,6 +79,13 @@ bool printk_console_allowed(unsigned priority);
 bool printk_time_enabled(void);
 /** @brief Report whether unprivileged legacy snapshots are disallowed. */
 bool printk_dmesg_restricted(void);
+/** @brief Map a supported procfs key to its printk setting. */
+enum printk_sysctl printk_sysctl_key(const char *path);
+/** @brief Format a setting into a NUL-terminated procfs buffer. */
+int printk_sysctl_read(enum printk_sysctl key, char *buffer, size_t capacity);
+/** @brief Apply one authorized, complete sysctl write. */
+int printk_sysctl_write(enum printk_sysctl key, uint64_t offset,
+                       const char *buffer, size_t length);
 /** @brief Apply a privileged Linux syslog console-control operation. */
 int printk_console_control(enum syslog_action action, int level);
 /** @brief Read or advance the legacy syslog stream or its clear cursor. */
@@ -88,21 +98,21 @@ void printk_panic_record(const char *text, size_t length);
  * Allocation-free and nonblocking. The caller owns fatal diagnostic output.
  */
 size_t printk_panic_snapshot(char *buffer, size_t capacity);
-struct task_struct;
+struct task;
 /** @brief Prepare and read a legacy snapshot or an already-ready stream.
  * @param task Execution-owned caller. @param action Legacy read selector.
  * @param address User destination. @param length Available destination bytes.
  * @return Bytes copied, an errno, or a swap-contention retry marker.
  * Validate the output in bounded swap slices before advancing any log cursor.
  */
-int printk_syslog_read_user(struct task_struct *task, enum syslog_action action,
+int printk_syslog_read_user(struct task *task, enum syslog_action action,
                             uint64_t address, size_t length);
 /** @brief Read the shared legacy stream, sleeping interruptibly at its tail.
  * @param task Execution-owned caller. @param address User destination.
  * @param length Available destination bytes. @param nonblock Return EAGAIN at the tail.
  * @return Bytes copied, an errno, or a syscall retry marker.
  */
-int printk_stream_read_user(struct task_struct *task, uint64_t address, size_t length, bool nonblock);
+int printk_stream_read_user(struct task *task, uint64_t address, size_t length, bool nonblock);
 /** @brief Give poll the readiness and producer generation of the legacy stream. */
 short printk_stream_poll(uint64_t *generation);
 

@@ -1,3 +1,0 @@
-# SPDX-License-Identifier: Apache-2.0
-obj-y := dma-buf.o dma-fence.o dma-fence-chain.o dma-fence-array.o dma-fence-unwrap.o dma-resv.o sync_file.o
-include $(srctree)/scripts/Makefile.module

@@ -1,3 +1,0 @@
-# SPDX-License-Identifier: Apache-2.0
-obj-y := fbmem.o fbcon.o fb_info.o fb_chrdev.o fb_io_fops.o fbcmap.o fbsysfs.o
-include $(srctree)/scripts/Makefile.module

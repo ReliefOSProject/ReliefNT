@@ -6,9 +6,6 @@
 /* Supervisor-only device mappings share the inherited high-half PDPT, outside
  * both physical direct mapping and the module window. No physical RAM ownership
  * is acquired: BAR owners stop the device and retire users before unmapping. */
-struct paging_cache_claim;
-bool paging_cache_claim_bar(struct paging_cache_claim *claim, uint64_t physical,
-                            uint64_t bytes, uint64_t flags);
 #define RELIEFNT_IOREMAP_BASE 0xffffffb000000000ull
 #define RELIEFNT_IOREMAP_END  0xffffffc000000000ull
 

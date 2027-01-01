@@ -1,7 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include "../internal.h"
 #include <reliefnt/swap.h>
-#include <linux/sockios.h>
 #include <reliefnt/export.h>
 #ifdef CONFIG_SWAP
 #include <reliefnt/memory_pressure.h>
@@ -12,7 +11,7 @@
  * The native reclaim producer supplies the hook, while standalone lookup
  * fixtures may omit it. MinCore and open-path continuations check it on cancellation.
  */
-extern void memory_wait_cancel(struct task_struct *) __attribute__((weak));
+extern void memory_wait_cancel(struct task *) __attribute__((weak));
 #endif
 
 struct task_lookup_extra {struct task_lookup_extra *next;struct task_lookup_path path;};
@@ -58,7 +57,6 @@ static bool lookup_path_call(uint64_t number)
     case __NR_access: case __NR_faccessat: case __NR_faccessat2:
     case __NR_utime: case __NR_utimes: case __NR_futimesat: case __NR_utimensat:
     case __NR_mknod: case __NR_mknodat: case __NR_mount: case __NR_umount2:
-    case __NR_open_tree: case __NR_fspick: case __NR_mount_setattr:
     case __NR_fsopen: case __NR_fsconfig: case __NR_fsmount: case __NR_move_mount:
     case __NR_statfs: case __NR_fstatfs: case __NR_execve: case __NR_execveat:
     case __NR_bind: case __NR_connect: case __NR_sendto: case __NR_sendmsg: case __NR_sendmmsg:
@@ -98,7 +96,7 @@ static void lookup_path_release(struct task_lookup_path *path)
 #ifdef CONFIG_SWAP
     if(path->name && path->flags==TASK_LOOKUP_PROCESS_VM_KIND)task_process_vm_scope_release(path->name);
     if(path->name && path->flags==TASK_LOOKUP_PRLIMIT_IDENTITY_KIND) {
-        sched_task_identity_put((struct pid *)path->name);path->name=NULL;
+        sched_task_identity_put((struct task_identity *)path->name);path->name=NULL;
     }
 #endif
     kernel_free(path->name);path->name=NULL;
@@ -115,7 +113,7 @@ static void lookup_path_release(struct task_lookup_path *path)
  * a canceled ppoll deadline. Backend puts may perform I/O; no scheduler, graph
  * or module-table spinlock spans this call.
  */
-void task_lookup_scope_cancel(struct task_struct *task)
+void task_lookup_scope_cancel(struct task *task)
 {
     if(!task || !task->lookup_scope.armed)return;
     struct task_lookup_scope old=task->lookup_scope;
@@ -131,7 +129,7 @@ void task_lookup_scope_cancel(struct task_struct *task)
         ((old.number==__NR_open || old.number==__NR_openat) &&
          (old.paths[0].flags==TASK_LOOKUP_PATH_IMPORT_KIND ||
           (old.paths[0].flags&TASK_LOOKUP_OPEN_WALK_RECLAIM_FLAG)) &&
-         old.paths[0].root.mnt && old.paths[0].start.mnt)))
+         old.paths[0].root.mount && old.paths[0].start.mount)))
         memory_wait_cancel(task);
 #endif
     if(task->waiting_queue)kernel_wait_queue_remove(task->waiting_queue,task);
@@ -144,7 +142,7 @@ void task_lookup_scope_cancel(struct task_struct *task)
         struct task_lookup_extra *entry=old.extra;old.extra=entry->next;
         lookup_path_release(&entry->path);kernel_free(entry);
     }
-    put_mnt_ns(old.ns);
+    vfs_namespace_put(old.ns);
 }
 
 /** @brief Match a retry's original registers or start a fresh lookup scope.
@@ -154,12 +152,12 @@ void task_lookup_scope_cancel(struct task_struct *task)
  * operand cursor. Other calls retire prior state first. No new allocation or
  * lookup I/O; final retired puts may perform I/O without scheduler/graph locks.
  */
-void task_lookup_scope_begin(struct task_struct *task,const struct trap_frame *frame)
+void task_lookup_scope_begin(struct task *task,const struct trap_frame *frame)
 {
     if(!task || !frame || frame->rax==LINUX_SYS_RT_SIGRETURN)return;
     bool scoped=lookup_path_call(frame->rax);
     if(frame->rax==LINUX_SYS_IOCTL && task->syscall_file &&
-       task->syscall_file->character_file)scoped=true;
+       task->syscall_file->character_file && task->syscall_file->drm_file)scoped=true;
 #ifdef CONFIG_SWAP
     /* Special-device vectors retain the admitted metadata across a
      * prerequisite page-in wait, just as ordinary files and sockets do. */
@@ -170,7 +168,20 @@ void task_lookup_scope_begin(struct task_struct *task,const struct trap_frame *f
     if((frame->rax==LINUX_SYS_WRITE || frame->rax==LINUX_SYS_READ ||
         frame->rax==LINUX_SYS_WRITEV || frame->rax==LINUX_SYS_READV) && task->syscall_file &&
        (task->syscall_file->flags & TASK_FILE_FLAG_SOCKET_UNIX))scoped=true;
-    if(frame->rax==LINUX_SYS_IOCTL && (uint32_t)frame->rsi==SIOCETHTOOL)scoped=true;
+    if ((frame->rax==LINUX_SYS_READV || frame->rax==LINUX_SYS_PREADV ||
+         frame->rax==LINUX_SYS_PREADV2) && task->syscall_file &&
+        task->syscall_file->character_file && task->syscall_file->drm_file) scoped=true;
+    if(frame->rax==LINUX_SYS_IOCTL && ((uint32_t)frame->rsi==FBIOGETCMAP || (uint32_t)frame->rsi==FBIOPUTCMAP ||
+       (uint32_t)frame->rsi==BLKGETSIZE || (uint32_t)frame->rsi==BLKGETSIZE64))scoped=true;
+    if(frame->rax==LINUX_SYS_IOCTL && task->syscall_file &&
+       task->syscall_file->character_file &&
+       (task->syscall_file->drm_prime_file ||
+        task->syscall_file->kind==TASK_FILE_KIND_DRM_SYNC))scoped=true;
+    if(frame->rax==LINUX_SYS_IOCTL && task->syscall_file &&
+       task->syscall_file->character_file &&
+       (task->syscall_file->audio_file || task->syscall_file->audio_control_file ||
+        task->syscall_file->audio_mixer_file || task->syscall_file->audio_timer_file ||
+        task->syscall_file->audio_oss_file))scoped=true;
     if(frame->rax==LINUX_SYS_IOCTL && task->syscall_file &&
        (task->syscall_file->flags & TASK_FILE_FLAG_SOCKET_INET))scoped=true;
 #endif
@@ -192,7 +203,7 @@ void task_lookup_scope_begin(struct task_struct *task,const struct trap_frame *f
  * Unscoped callers receive NULL. No inode I/O or reference transfer occurs;
  * the task owns every returned slot until cancellation. Execution-owned.
  */
-int task_lookup_scope_next(struct task_struct *task,struct task_lookup_path **out)
+int task_lookup_scope_next(struct task *task,struct task_lookup_path **out)
 {
     if(!out)return -RELIEFOS_EINVAL;*out=NULL;
     if(!task || !task->lookup_scope.armed)return 0;
@@ -218,7 +229,7 @@ int task_lookup_scope_next(struct task_struct *task,struct task_lookup_path **ou
  * @return Borrowed slot, or NULL if it was not allocated or no scope exists.
  * No allocation, user access, reference transfer or I/O occurs.
  */
-struct task_lookup_path *task_lookup_scope_at(struct task_struct *task,uint64_t index)
+struct task_lookup_path *task_lookup_scope_at(struct task *task,uint64_t index)
 {
     if(!task || !task->lookup_scope.armed)return NULL;
     if(index<2)return &task->lookup_scope.paths[index];
@@ -237,7 +248,7 @@ struct task_lookup_path *task_lookup_scope_at(struct task_struct *task,uint64_t 
  * writes and put their returned inode before releasing their borrowed path.
  * Execution-owned context, without graph/module locks across inode work.
  */
-int task_lookup_exec_guard(struct task_struct *task,const struct path *path,
+int task_lookup_exec_guard(struct task *task,const struct vfs_path *path,
                              struct storage_inode_ref **temporary)
 {
     if(!temporary)return -RELIEFOS_EINVAL;*temporary=NULL;
@@ -249,7 +260,7 @@ int task_lookup_exec_guard(struct task_struct *task,const struct path *path,
     const uint32_t guard_kind=TASK_LOOKUP_EXEC_GUARD_KIND;
     if(saved && saved->read_inode)return saved->flags==guard_kind &&
         vfs_path_same_inode(path,&saved->result.path) ? 0 : -RELIEFOS_EINVAL;
-    if(saved && (saved->name || saved->walk || saved->result.path.mnt))return -RELIEFOS_EINVAL;
+    if(saved && (saved->name || saved->walk || saved->result.path.mount))return -RELIEFOS_EINVAL;
     struct storage_inode_ref *inode=NULL;rc=storage_inode_get(node,&inode);if(rc)return rc;
     if(!inode)return -RELIEFOS_EOPNOTSUPP;
     rc=storage_inode_deny_write(inode);
@@ -268,7 +279,7 @@ int task_lookup_exec_guard(struct task_struct *task,const struct path *path,
  * lookup, provider callback or side effect. The graph and paths are scope-owned
  * across waits and released by common lookup cancellation.
  */
-static bool open_import_pin_paths(struct task_struct *task,struct task_lookup_path *saved,
+static bool open_import_pin_paths(struct task *task,struct task_lookup_path *saved,
                                   uint64_t user_ptr,uint32_t kind)
 {
     if(!task || task!=sched_current_task() || !saved ||
@@ -282,15 +293,14 @@ static bool open_import_pin_paths(struct task_struct *task,struct task_lookup_pa
     } else if(scope->number==__NR_openat) {
         if((int32_t)scope->args[0]!=LINUX_AT_FDCWD || scope->args[1]!=user_ptr)return false;
     } else return false;
-    if(saved->root.mnt || saved->start.mnt)
-        return saved->flags==kind && saved->root.mnt && saved->start.mnt;
+    if(saved->root.mount || saved->start.mount)
+        return saved->flags==kind && saved->root.mount && saved->start.mount;
     struct task_fs_paths *paths=sched_task_paths(task);
     if(!paths->ns || !vfs_path_node(&paths->root) || !vfs_path_node(&paths->cwd))return false;
-    get_mnt_ns(paths->ns);
-    scope->ns = paths->ns;
+    scope->ns=vfs_namespace_get(paths->ns);
     vfs_path_get(&paths->root,&saved->root);vfs_path_get(&paths->cwd,&saved->start);
     saved->flags=kind;saved->dirfd=LINUX_AT_FDCWD;
-    return saved->root.mnt && saved->start.mnt;
+    return saved->root.mount && saved->start.mount;
 }
 #endif
 
@@ -301,7 +311,7 @@ static bool open_import_pin_paths(struct task_struct *task,struct task_lookup_pa
  * walk the current native lookup has not submitted I/O. Completed earlier
  * components, text and root/cwd remain scoped and are never replayed.
  */
-int64_t syscall_open_path_reclaim(struct task_struct *task,const struct trap_frame *frame)
+int64_t syscall_open_path_reclaim(struct task *task,const struct trap_frame *frame)
 {
     if(!task || task!=sched_current_task() || !frame || frame->rip<2 ||
        (frame->rax!=LINUX_SYS_OPEN && frame->rax!=LINUX_SYS_OPENAT) ||
@@ -311,7 +321,7 @@ int64_t syscall_open_path_reclaim(struct task_struct *task,const struct trap_fra
     const uint64_t args[]={frame->rdi,frame->rsi,frame->rdx,frame->r10,frame->r8,frame->r9};
     struct task_lookup_path *slot=task_lookup_scope_at(task,0);
     if(__builtin_memcmp(task->lookup_scope.args,args,sizeof(args)) || !slot ||
-       !slot->root.mnt || !slot->start.mnt)
+       !slot->root.mount || !slot->start.mount)
         {return -RELIEFOS_ENOMEM;}
     bool importing=slot->flags==TASK_LOOKUP_PATH_IMPORT_KIND && !slot->name && !slot->walk;
     bool walking=(slot->flags&TASK_LOOKUP_OPEN_WALK_RECLAIM_FLAG) && slot->name &&
@@ -346,7 +356,7 @@ int64_t syscall_open_path_reclaim(struct task_struct *task,const struct trap_fra
  * reread user memory. May populate lazy file pages through retained providers;
  * no namespace lookup, reference transfer or spinlock spans that I/O.
  */
-int task_lookup_text_resume(struct task_struct *task,struct task_lookup_path *saved,
+int task_lookup_text_resume(struct task *task,struct task_lookup_path *saved,
                             uint64_t user_ptr,uint32_t maximum,bool allow_null,
                             uint32_t kind,struct task_user_text *out)
 {
@@ -419,7 +429,7 @@ int task_lookup_text_resume(struct task_struct *task,struct task_lookup_path *sa
  * @param out Borrowed scoped text or owned unscoped allocation.
  * @return Zero, terminal errno or prerequisite contention.
  */
-int task_lookup_user_text(struct task_struct *task,uint64_t user_ptr,uint32_t maximum,
+int task_lookup_user_text(struct task *task,uint64_t user_ptr,uint32_t maximum,
                             bool allow_null,struct task_user_text *out)
 {
     struct task_lookup_path *saved=NULL;int rc=task_lookup_scope_next(task,&saved);
@@ -440,7 +450,7 @@ int task_lookup_user_text(struct task_struct *task,uint64_t user_ptr,uint32_t ma
  * storage. May populate lazy file pages through retained providers; no
  * namespace lookup or spinlock spans that I/O.
  */
-int task_lookup_user_bytes(struct task_struct *task,uint64_t user_ptr,uint32_t length,struct task_user_text *out)
+int task_lookup_user_bytes(struct task *task,uint64_t user_ptr,uint32_t length,struct task_user_text *out)
 {
     if(!out)return -RELIEFOS_EINVAL;*out=(struct task_user_text){0};
     if(!length || length>INT32_MAX)return -RELIEFOS_EINVAL;

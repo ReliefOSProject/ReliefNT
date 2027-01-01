@@ -9,8 +9,8 @@
 #include <reliefnt/types.h>
 
 struct mm_topology;
-struct mm_struct;
-struct task_struct;
+struct address_space;
+struct task;
 
 /** @brief Check one otherwise-unmapped page against implicit stack fault limits.
  * @param task Execution-owned user task. @param page Aligned candidate page.
@@ -18,46 +18,46 @@ struct task_struct;
  * @return True if a read fault is eligible; no allocation or I/O is performed.
  * The caller separately rejects overlapping VMAs and nonempty denied PTEs.
  */
-bool mm_user_stack_readable_extent(struct task_struct *task,uint64_t page,uint64_t *end);
+bool mm_user_stack_readable_extent(struct task *task,uint64_t page,uint64_t *end);
 
 /** @brief Observe a pinned root's existing private generation without allocation.
  * @param as Address space retained by its actual owner.
  * @return Its generation, or zero when private metadata does not yet exist.
  * The caller owns the root independently; this is an identity, not an MM pin.
  */
-uint64_t mm_context_generation_existing(const struct mm_struct *as);
+uint64_t mm_context_generation_existing(const struct address_space *as);
 /** @brief Read the DEVICE-leaf revision for a pinned address-space root.
  * @param as Execution-owned root, nullable. @return Revision, or zero before
  * private metadata exists. No allocation or root reference is acquired.
  */
-uint64_t mm_context_device_revision(const struct mm_struct *as);
+uint64_t mm_context_device_revision(const struct address_space *as);
 /** @brief Invalidate bounded DEVICE-leaf walkers after a device PTE changes.
  * @param as Live root pinned by the caller. No allocation, I/O or ownership
  * transfer occurs; a missing context has no active generation-bound walker.
  */
-void mm_context_device_changed(const struct mm_struct *as);
+void mm_context_device_changed(const struct address_space *as);
 /** @brief Count existing nonresident leaves in one execution-pinned root.
  * @param as Borrowed root, nullable. @return Indexed slot-owning leaf count,
  * or zero without a context. This snapshot acquires no root or slot reference.
  */
-uint64_t mm_swap_count_existing(const struct mm_struct *as);
+uint64_t mm_swap_count_existing(const struct address_space *as);
 /** @brief Bound child swap-record and shared-span metadata pages for fork.
  * @param as Execution-pinned source root. @param records Source swap leaves.
  * @return Fresh-page upper bound or UINT64_MAX, with no retained references.
  */
-uint64_t mm_fork_metadata_page_bound(struct mm_struct *as, uint64_t records);
+uint64_t mm_fork_metadata_page_bound(struct address_space *as, uint64_t records);
 /** @brief Ensure a live, independently owned root has a nonzero incarnation.
  * @param as Root pinned by the caller's current execution transaction.
  * @param generation Required nonzero identity output on success.
  * @return Zero or negative ENOMEM; the result does not pin the MM lifetime.
  */
-int mm_context_ensure_generation(struct mm_struct *as,uint64_t *generation);
+int mm_context_ensure_generation(struct address_space *as,uint64_t *generation);
 /** @brief Ensure root identity at an audited reclaim boundary using reserve if needed.
  * @param as Execution-owned root. @param generation Required identity output.
  * @return Zero or negative errno. Caller holds the sole outer writer and no
  * other locks; the exceptional reserve page is returned when the root retires.
  */
-int mm_context_ensure_reclaim_generation(struct mm_struct *as, uint64_t *generation);
+int mm_context_ensure_reclaim_generation(struct address_space *as, uint64_t *generation);
 
 /**
  * @brief Initialize the physical-memory allocator from the boot map.
@@ -177,7 +177,6 @@ uint64_t mm_alloc_pages(uint32_t page_count);
  * @return Physical address, or 0; IRQ-safe scan/claim, no sleeping; caller frees.
  */
 uint64_t mm_alloc_pages_below(uint32_t page_count, uint64_t mask);
-uint64_t mm_alloc_aligned_pages_below(uint32_t count, uint64_t mask);
 /**
  * @brief Release one owned physical page reference.
  * @param phys Nonzero aligned physical page; absent, free and reserved pages are ignored.

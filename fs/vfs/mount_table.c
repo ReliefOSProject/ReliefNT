@@ -4,21 +4,6 @@
 #include <linux/mount.h>
 
 
-int vfs_mount_root_name(const struct mnt_namespace *ns, const struct path *root,
-                        char *buffer, size_t capacity)
-{
-    const struct storage_node *node = vfs_path_node(root);
-    if ((node->flags & STORAGE_NODE_FLAG_CGROUP) && cgroup2_mount_path)
-        return cgroup2_mount_path(node->first_cluster, buffer, capacity);
-    int err = vfs_path_backend_name(root, buffer, capacity);
-    if (err != -ENOENT || !real_mount(root->mnt)->bind_source.mnt) return err;
-    struct path native = *root;
-    while (real_mount(native.mnt)->bind_source.mnt)
-        native.mnt = real_mount(native.mnt)->bind_source.mnt;
-    struct path origin = { native.mnt, native.mnt->mnt_root };
-    return vfs_path_format_link(ns, &origin, &native, buffer, capacity);
-}
-
 struct mount_text {uint64_t position,offset;uint32_t count,capacity;char *bytes;};
 
 /** @brief Describe a live backend attachment without replaying a target label.
@@ -31,15 +16,15 @@ struct mount_text {uint64_t position,offset;uint32_t count,capacity;char *bytes;
  * are absent. Pure graph traversal, no allocation/I/O or ownership transfer;
  * the output must never select an inode or authorize a filesystem operation.
  */
-int vfs_namespace_context_mountpoint(const struct mnt_namespace *ns,const void *context,char *buffer,size_t capacity)
+int vfs_namespace_context_mountpoint(const struct vfs_namespace *ns,const void *context,char *buffer,size_t capacity)
 {
     if(!buffer || !capacity)return -EINVAL;buffer[0]=0;
     if(!ns || !ns->root || !context)return -EINVAL;
-    const struct mount *selected=NULL;
-    for(const struct mount *mount=ns->mount_list;mount;mount=mount->next)
-        if(mount->context==context && (!selected || mount->mnt_id<selected->mnt_id))selected=mount;
+    const struct vfs_mount *selected=NULL;
+    for(const struct vfs_mount *mount=ns->mounts;mount;mount=mount->next)
+        if(mount->context==context && (!selected || mount->id<selected->id))selected=mount;
     if(!selected)return -ENOENT;
-    struct path root={&ns->root->mnt,ns->root->mnt.mnt_root},path={&((struct mount *)selected)->mnt,selected->mnt.mnt_root};
+    struct vfs_path root={ns->root,ns->root->root},path={(struct vfs_mount *)selected,selected->root};
     return vfs_path_format(ns,&root,&path,buffer,capacity);
 }
 
@@ -70,7 +55,6 @@ static void mount_options(struct mount_text *text,uint64_t flags,bool mountinfo,
     mount_emit(text,flags&MS_RDONLY ? "ro" : "rw");
     static const struct {uint64_t flag;const char *text;bool superblock;} options[]={
         {MS_NOSUID,",nosuid",false},{MS_NODEV,",nodev",false},{MS_NOEXEC,",noexec",false},
-        {MS_NOSYMFOLLOW,",nosymfollow",false},
         {MS_NOATIME,",noatime",false},{MS_NODIRATIME,",nodiratime",false},{MS_RELATIME,",relatime",false},
         {MS_SYNCHRONOUS,",sync",true},{MS_DIRSYNC,",dirsync",true},{MS_LAZYTIME,",lazytime",true}
     };
@@ -86,35 +70,44 @@ static void mount_options(struct mount_text *text,uint64_t flags,bool mountinfo,
  * allocation/I/O/ownership change; access flags and optional propagation
  * tags are read from their actual owners and scoped to the viewing root.
  */
-static int mount_line(const struct mnt_namespace *ns,const struct path *root,
-                         const struct mount *mount,bool info,struct mount_text *text,char *workspace)
+static int mount_line(const struct vfs_namespace *ns,const struct vfs_path *root,
+                         const struct vfs_mount *mount,bool info,struct mount_text *text,char *workspace)
 {
     char *point=workspace,*backing=workspace+VFS_PATH_MAX;int rc;
-    struct path mounted_root={&((struct mount *)mount)->mnt,mount->mnt.mnt_root};
+    struct vfs_path mounted_root={(struct vfs_mount *)mount,mount->root};
     rc=vfs_path_format(ns,root,&mounted_root,point,VFS_PATH_MAX);
     if(rc==-ENOENT)return 0;
     if(rc)return rc;
     const struct storage_node *node = vfs_path_node(&mounted_root);
-    rc = vfs_mount_root_name(ns, &mounted_root, backing, VFS_PATH_MAX);
+    if (info && (node->flags & STORAGE_NODE_FLAG_CGROUP) && cgroup2_mount_path)
+        rc = cgroup2_mount_path(node->first_cluster, backing, VFS_PATH_MAX);
+    else
+        rc=vfs_path_backend_name(&mounted_root,backing,VFS_PATH_MAX);
+    if(rc==-ENOENT && mount->bind_source.mount) {
+        struct vfs_path native=mounted_root;
+        while(native.mount->bind_source.mount)native.mount=native.mount->bind_source.mount;
+        struct vfs_path native_root={native.mount,native.mount->root};
+        rc=vfs_path_format_link(ns,&native_root,&native,backing,VFS_PATH_MAX);
+    }
     if(rc)return rc;
-    struct path path={&((struct mount *)mount)->mnt,mount->mnt.mnt_root};
+    struct vfs_path path={(struct vfs_mount *)mount,mount->root};
     uint64_t flags=vfs_path_mount_flags(&path);
     const char *source=mount->source ? mount->source : "none";
     const char *filesystem=mount->filesystem ? mount->filesystem : "none";
     bool delegate = (node->flags & STORAGE_NODE_FLAG_CGROUP) &&
         cgroup2_namespace_delegation_enabled && cgroup2_namespace_delegation_enabled();
     if(info) {
-        mount_number(text,mount->mnt_id);mount_emit(text," ");
-        mount_number(text,real_mount(mount->point.mnt) ? real_mount(mount->point.mnt)->mnt_id : mount->mnt_id);mount_emit(text," ");
+        mount_number(text,mount->id);mount_emit(text," ");
+        mount_number(text,mount->point.mount ? mount->point.mount->id : mount->id);mount_emit(text," ");
         mount_number(text,(mount->device>>8)&0xfff);mount_emit(text,":");
         mount_number(text,(mount->device&255)|((mount->device>>12)&~255ULL));mount_emit(text," ");
         mount_field(text,backing);mount_emit(text," ");mount_field(text,point);mount_emit(text," ");
-        mount_options(text,mount_flags_to_ms(mount),true,false);
-        if(mount->mnt_group_id) {
-            mount_emit(text," shared:");mount_number(text,mount->mnt_group_id);
-        } else if(IS_MNT_UNBINDABLE(mount))mount_emit(text," unbindable");
-        if(mount->mnt_master) {
-            uint64_t master=mount->mnt_master->mnt_group_id,dominant=vfs_mount_dominating_group(mount,root);
+        mount_options(text,mount->policy,true,false);
+        if(mount->peer_group) {
+            mount_emit(text," shared:");mount_number(text,mount->peer_group);
+        } else if(mount->unbindable)mount_emit(text," unbindable");
+        if(mount->master) {
+            uint64_t master=mount->master->peer_group,dominant=vfs_mount_dominating_group(mount,root);
             mount_emit(text," master:");mount_number(text,master);
             if(dominant && dominant!=master) {
                 mount_emit(text," propagate_from:");mount_number(text,dominant);
@@ -142,19 +135,19 @@ static int mount_line(const struct mnt_namespace *ns,const struct path *root,
  * give an older mount a newer parent. No allocation, recursion, callbacks,
  * reference changes or graph lock; scratch space is independent of depth.
  */
-static const struct mount *mount_successor(const struct mnt_namespace *ns,
-                         const struct mount *boundary,const struct mount *mount)
+static const struct vfs_mount *mount_successor(const struct vfs_namespace *ns,
+                         const struct vfs_mount *boundary,const struct vfs_mount *mount)
 {
-    const struct mount *next=NULL;
-    for(const struct mount *candidate=ns->mount_list;candidate;candidate=candidate->next)
-        if(real_mount(candidate->point.mnt)==mount && (!next || candidate->mnt_id<next->mnt_id))next=candidate;
+    const struct vfs_mount *next=NULL;
+    for(const struct vfs_mount *candidate=ns->mounts;candidate;candidate=candidate->next)
+        if(candidate->point.mount==mount && (!next || candidate->id<next->id))next=candidate;
     if(next)return next;
-    for(const struct mount *node=mount;node!=boundary;node=real_mount(node->point.mnt)) {
-        const struct mount *parent=real_mount(node->point.mnt);
+    for(const struct vfs_mount *node=mount;node!=boundary;node=node->point.mount) {
+        const struct vfs_mount *parent=node->point.mount;
         if(!parent)return NULL;
-        for(const struct mount *candidate=ns->mount_list;candidate;candidate=candidate->next)
-            if(real_mount(candidate->point.mnt)==parent && candidate->mnt_id>node->mnt_id &&
-               (!next || candidate->mnt_id<next->mnt_id))next=candidate;
+        for(const struct vfs_mount *candidate=ns->mounts;candidate;candidate=candidate->next)
+            if(candidate->point.mount==parent && candidate->id>node->id &&
+               (!next || candidate->id<next->id))next=candidate;
         if(next)return next;
     }
     return NULL;
@@ -173,27 +166,27 @@ static const struct mount *mount_successor(const struct mnt_namespace *ns,
  * pinned, no graph lock or new inode I/O spans the read. Mount IDs and parent
  * relationships remain unchanged, including after MS_MOVE or under chroot.
  */
-int vfs_read_mount_table(const struct mnt_namespace *ns,const struct path *root,bool mountinfo,
+int vfs_read_mount_table(const struct vfs_namespace *ns,const struct vfs_path *root,bool mountinfo,
                             uint64_t offset,void *buffer,uint32_t capacity,uint32_t *read)
 {
     if(read)*read=0;
     if(!ns || !ns->root || !vfs_path_valid(root) || (!buffer && capacity))return -EINVAL;
     /* A held viewing root can be lazily detached. None of this graph's
      * mounts are reachable below that root, so the listing is empty. */
-    if(real_mount(root->mnt)->mnt_ns!=ns)return real_mount(root->mnt)->lazy_detached ? 0 : -EXDEV;
+    if(root->mount->ns!=ns)return root->mount->lazy_detached ? 0 : -EXDEV;
     if(!capacity)return 0;
     char *workspace=kernel_malloc(2*VFS_PATH_MAX);if(!workspace)return -ENOMEM;
     struct mount_text text={.offset=offset,.bytes=buffer,.capacity=capacity};
     int rc=0;
-    for(const struct mount *mount=real_mount(root->mnt);!rc && mount;
-        mount=mount_successor(ns,real_mount(root->mnt),mount))
+    for(const struct vfs_mount *mount=root->mount;!rc && mount;
+        mount=mount_successor(ns,root->mount,mount))
         rc=mount_line(ns,root,mount,mountinfo,&text,workspace);
     kernel_free(workspace);if(!rc && read)*read=text.count;return rc;
 }
 
 /** @brief Return the retained attachment identity, not its display name.
  * @param path Borrowed path or NULL. @return ID or zero; execution-owned metadata only. */
-uint64_t vfs_path_mount_id(const struct path *path)
+uint64_t vfs_path_mount_id(const struct vfs_path *path)
 {
-    return path && real_mount(path->mnt) ? real_mount(path->mnt)->mnt_id : 0;
+    return path && path->mount ? path->mount->id : 0;
 }

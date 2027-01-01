@@ -1,9 +1,8 @@
 /* SPDX-License-Identifier: Apache-2.0 */
-#include <linux/proc_ns.h>
-#include <linux/ipc_namespace.h>
+#include <reliefnt/ipc_namespace.h>
 #include <reliefnt/sched.h>
 #include <reliefnt/syscall_internal.h>
-#include <linux/user_namespace.h>
+#include <reliefnt/user_namespace.h>
 #include "sysv_ids.h"
 
 struct ipc_namespace_storage {
@@ -21,14 +20,12 @@ int ipc_namespace_create(struct user_namespace *owner, struct ipc_namespace **ou
     if (!storage) return -LINUX_ENOMEM;
     __builtin_memset(storage, 0, sizeof(*storage));
     storage->ns = (struct ipc_namespace){
-        .ns = { .count = REFCOUNT_INIT(1), .ops = &ipcns_operations },
-        .user_ns = get_user_ns(owner),
+        .references = 1,
+        .owner = user_namespace_get(owner),
         .messages = &storage->messages,
         .semaphores = &storage->semaphores,
         .shared_memory = &storage->shared_memory,
     };
-    int rc = ns_alloc_inum(&storage->ns.ns);
-    if (rc) { ipc_namespace_destroy(&storage->ns); return rc; }
     *out = &storage->ns;
     return 0;
 }
@@ -39,7 +36,16 @@ void ipc_namespace_destroy(struct ipc_namespace *ns)
     sysv_msg_namespace_clear(ns->messages);
     sysv_sem_namespace_clear(ns->semaphores);
     sysv_shm_namespace_clear(ns->shared_memory);
-    ns_free_inum(&ns->ns);
-    put_user_ns(ns->user_ns);
+    user_namespace_put(ns->owner);
     kernel_free((struct ipc_namespace_storage *)ns);
+}
+
+/** @copydoc ipc_namespace_install */
+void ipc_namespace_install(struct task *task, struct ipc_namespace *ns)
+{
+    task_sysv_sem_exit(task);
+    task_sysv_msg_cancel(task);
+    struct ipc_namespace *old = task->ipc_ns;
+    task->ipc_ns = ns;
+    ipc_namespace_put(old);
 }

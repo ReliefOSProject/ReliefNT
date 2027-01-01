@@ -1,9 +1,8 @@
-#include <linux/vt_kern.h>
 #include "internal.h"
-#include <linux/input.h>
 #include "vga_console.h"
 #include "vga_terminal.h"
 #include <reliefnt/vga_text.h>
+#include <reliefnt/pty.h>
 
 static struct vga_terminal vga_screens[CONSOLE_VT_COUNT];
 static struct vga_terminal vga_panic_screen;
@@ -55,7 +54,7 @@ void vga_console_write(uint32_t number, const char *s, size_t len)
     for (size_t i=0;i<len;++i) {
         vga_terminal_feed(t,(uint8_t)s[i]);
         if (t->reply_length) {
-            respond_string(number,t->reply,t->reply_length);
+            pty_vt_reply(number,t->reply,t->reply_length);
             t->reply_length=0;
         }
     }
@@ -102,18 +101,18 @@ void vga_console_panic_write(const char *s, size_t len, uint8_t color)
 }
 
 /** @brief Encode xterm navigation and function keys for either console backend.
- * @param vt One-based VT, 1..6. @param key Linux input key code.
+ * @param vt One-based VT, 1..6. @param key Normalized Set-1 keycode.
  * @param mod xterm modifier value, 1..8. @param out Writable buffer of 8 bytes.
  * @return Encoded byte count, or zero for an invalid/ordinary key.
  */
-unsigned vga_console_key(uint32_t vt, uint16_t key, unsigned mod, char *out)
+unsigned vga_console_key(uint32_t vt, uint8_t key, unsigned mod, char *out)
 {
     if (vt<1 || vt>6 || !out || mod<1 || mod>8) return 0;
     if (key == 15 && mod == 2) {
         out[0] = 27; out[1] = '['; out[2] = 'Z'; return 3;
     }
-    char final=key==KEY_UP?'A':key==KEY_DOWN?'B':key==KEY_RIGHT?'C':key==KEY_LEFT?'D':key==KEY_HOME?'H':key==KEY_END?'F':0;
-    unsigned code=key==KEY_INSERT?2:key==KEY_DELETE?3:key==KEY_PAGEUP?5:key==KEY_PAGEDOWN?6:0;
+    char final=key==72?'A':key==80?'B':key==77?'C':key==75?'D':key==71?'H':key==79?'F':0;
+    unsigned code=key==82?2:key==83?3:key==73?5:key==81?6:0;
     if (key>=59 && key<=62) final=(char)('P'+key-59);
     if (key>=63 && key<=68) {
         static const unsigned function_codes[]={15,17,18,19,20,21};

@@ -1,5 +1,3 @@
-#include <linux/spinlock.h>
-#include <linux/fs.h>
 #include <limits.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -7,7 +5,8 @@
 #include <linux/errno.h>
 #include <linux/poll.h>
 #include <linux/time.h>
-#include "audio.h"
+#include <reliefnt/audio.h>
+#include <reliefnt/lock.h>
 #include <reliefnt/sched.h>
 #include <reliefnt/storage.h>
 #include <reliefnt/time.h>
@@ -25,20 +24,21 @@ struct audio_timer_event {
     uint32_t value;
 };
 
-struct snd_timer_status64 {
-    s64 tstamp_sec, tstamp_nsec;
-    unsigned int resolution, lost, overrun, queue;
-    u8 reserved[64];
+struct audio_timer_status_abi {
+    struct linux_timespec tstamp;
+    uint32_t resolution;
+    uint32_t lost;
+    uint32_t overrun;
+    uint32_t queue;
+    uint8_t reserved[64];
 };
 
-#define SNDRV_TIMER_IOCTL_STATUS64 _IOR('T', 0x14, struct snd_timer_status64)
-
-struct snd_timer_tread64 {
-    int event;
-    u8 pad1[4];
-    s64 tstamp_sec, tstamp_nsec;
-    unsigned int val;
-    u8 pad2[4];
+struct audio_timer_tread_abi {
+    int32_t event;
+    int32_t pad1;
+    struct linux_timespec tstamp;
+    uint32_t value;
+    uint32_t pad2;
 };
 
 struct audio_timer_file {
@@ -58,7 +58,7 @@ struct audio_timer_file {
     uint32_t lost;
     uint32_t overrun;
     struct audio_timer_event queue[AUDIO_TIMER_QUEUE_MAX];
-    raw_spinlock_t lock;
+    struct kernel_spinlock lock;
 };
 
 static struct audio_timer_file audio_timers[AUDIO_TIMER_MAX];
@@ -83,9 +83,10 @@ static struct audio_timer_file *audio_timer_slot(void)
 }
 
 /** @brief Return the timer state owned by an open-file description. */
-static struct audio_timer_file *audio_timer_state(const struct file *file)
+static struct audio_timer_file *audio_timer_state(const struct task_file *file)
 {
-    return file ? file->private_data : NULL;
+    return file && (file->node.flags & STORAGE_NODE_FLAG_AUDIO_TIMER)
+        ? file->audio_timer_file : NULL;
 }
 
 /** @brief Queue one timestamped event, dropping the oldest item on overflow. */
@@ -121,7 +122,7 @@ void audio_timer_period_elapsed(uint32_t card, uint32_t device,
         struct audio_timer_file *timer = &audio_timers[i];
         if (!__atomic_load_n(&timer->used, __ATOMIC_ACQUIRE)) continue;
         uint64_t flags;
-        raw_spin_lock_irqsave(&timer->lock, flags);
+        kernel_spin_lock_irqsave(&timer->lock, &flags);
         if (timer->used && timer->selected && timer->card == card &&
             timer->device == device && timer->direction == direction) {
             if (error) {
@@ -134,56 +135,57 @@ void audio_timer_period_elapsed(uint32_t card, uint32_t device,
                                          timer->ticks ? timer->ticks : 1u);
             }
         }
-        raw_spin_unlock_irqrestore(&timer->lock, flags);
+        kernel_spin_unlock_irqrestore(&timer->lock, flags);
     }
 }
 
 /** @brief Open the synthetic ALSA timer node; selection happens by ioctl. */
-int audio_timer_open(struct task_struct *task, struct file *file)
+int audio_timer_open(struct task *task, struct task_file *file)
 {
     (void)task;
-    if (!file || file->private_data) return -LINUX_EBADF;
+    if (!file || !(file->node.flags & STORAGE_NODE_FLAG_AUDIO_TIMER) ||
+        file->audio_timer_file) return -LINUX_EBADF;
     struct audio_timer_file *timer = audio_timer_slot();
     if (!timer) return -LINUX_ENFILE;
     *timer = (struct audio_timer_file){
         .used = 1,
         .ticks = 1,
         .resolution = AUDIO_TIMER_DEFAULT_RESOLUTION,
-        .lock = __RAW_SPIN_LOCK_UNLOCKED(lock),
+        .lock = KERNEL_SPINLOCK_INIT,
     };
-    file->private_data = timer;
+    file->audio_timer_file = timer;
     return 0;
 }
 
 /** @brief Close the final timer OFD and discard queued events. */
-int audio_timer_close(struct file *file)
+int audio_timer_close(struct task_file *file)
 {
     struct audio_timer_file *timer = audio_timer_state(file);
     if (!timer) return -LINUX_EBADF;
     uint64_t flags;
-    raw_spin_lock_irqsave(&timer->lock, flags);
+    kernel_spin_lock_irqsave(&timer->lock, &flags);
     timer->used = 0;
     timer->selected = 0;
     timer->running = 0;
     timer->count = 0;
-    raw_spin_unlock_irqrestore(&timer->lock, flags);
-    file->private_data = NULL;
+    kernel_spin_unlock_irqrestore(&timer->lock, flags);
+    file->audio_timer_file = NULL;
     return 0;
 }
 
 /** @brief Read one or more queued timer events in the selected ABI format. */
-int audio_timer_read(struct task_struct *task, struct file *file,
+int audio_timer_read(struct task *task, struct task_file *file,
                      void *buffer, uint32_t count)
 {
     struct audio_timer_file *timer = audio_timer_state(file);
     if (!timer || !buffer) return -LINUX_EBADF;
-    uint32_t item_size = timer->tread ? (uint32_t)sizeof(struct snd_timer_tread64)
+    uint32_t item_size = timer->tread ? (uint32_t)sizeof(struct audio_timer_tread_abi)
                                      : (uint32_t)sizeof(struct snd_timer_read);
     if (!count || count % item_size) return -LINUX_EINVAL;
     uint64_t flags;
-    raw_spin_lock_irqsave(&timer->lock, flags);
+    kernel_spin_lock_irqsave(&timer->lock, &flags);
     if (!timer->count) {
-        raw_spin_unlock_irqrestore(&timer->lock, flags);
+        kernel_spin_unlock_irqrestore(&timer->lock, flags);
         return -LINUX_EAGAIN;
     }
     uint32_t items = count / item_size;
@@ -192,11 +194,11 @@ int audio_timer_read(struct task_struct *task, struct file *file,
     if (task && task->kind == TASK_KIND_USER) {
         /* IRQs may append events while pages are prepared; never carry the
          * spinlock into a page-in, and consume at most the observed count. */
-        raw_spin_unlock_irqrestore(&timer->lock, flags);
+        kernel_spin_unlock_irqrestore(&timer->lock, flags);
         int prep = audio_user_prepare(task, (uintptr_t)buffer,
                                       (uint64_t)items * item_size, true);
         if (prep) return prep;
-        raw_spin_lock_irqsave(&timer->lock, flags);
+        kernel_spin_lock_irqsave(&timer->lock, &flags);
         if (items > timer->count) items = timer->count;
     }
 #else
@@ -207,11 +209,10 @@ int audio_timer_read(struct task_struct *task, struct file *file,
         timer->head = (timer->head + 1u) % AUDIO_TIMER_QUEUE_MAX;
         --timer->count;
         if (timer->tread) {
-            struct snd_timer_tread64 *out =
-                (struct snd_timer_tread64 *)((uint8_t *)buffer + i * item_size);
-            *out = (struct snd_timer_tread64){
-                .event = item.event, .tstamp_sec = item.timestamp.tv_sec,
-                .tstamp_nsec = item.timestamp.tv_nsec, .val = item.value};
+            struct audio_timer_tread_abi *out =
+                (struct audio_timer_tread_abi *)((uint8_t *)buffer + i * item_size);
+            *out = (struct audio_timer_tread_abi){
+                .event = item.event, .tstamp = item.timestamp, .value = item.value};
         } else {
             struct snd_timer_read *out =
                 (struct snd_timer_read *)((uint8_t *)buffer + i * item_size);
@@ -219,7 +220,7 @@ int audio_timer_read(struct task_struct *task, struct file *file,
                                            .ticks = item.value};
         }
     }
-    raw_spin_unlock_irqrestore(&timer->lock, flags);
+    kernel_spin_unlock_irqrestore(&timer->lock, flags);
     return (int)(items * item_size);
 }
 
@@ -283,19 +284,16 @@ static int audio_timer_ioctl_file(struct audio_timer_file *timer,
         timer->head = timer->count = timer->lost = timer->overrun = 0;
         return 0;
     }
-    if (request == SNDRV_TIMER_IOCTL_STATUS64) {
+    if (request == SNDRV_TIMER_IOCTL_STATUS) {
         if (!argument) return -LINUX_EFAULT;
-        struct snd_timer_status64 *status = argument;
-        *status = (struct snd_timer_status64){
+        struct audio_timer_status_abi *status = argument;
+        *status = (struct audio_timer_status_abi){
             .resolution = timer->resolution,
             .lost = timer->lost,
             .overrun = timer->overrun,
             .queue = timer->count,
         };
-        struct linux_timespec now = {};
-        (void)time_clock_get(LINUX_CLOCK_MONOTONIC, &now);
-        status->tstamp_sec = now.tv_sec;
-        status->tstamp_nsec = now.tv_nsec;
+        (void)time_clock_get(LINUX_CLOCK_MONOTONIC, &status->tstamp);
         return 0;
     }
     if (request == SNDRV_TIMER_IOCTL_START ||
@@ -325,7 +323,7 @@ static int audio_timer_ioctl_file(struct audio_timer_file *timer,
 }
 
 /** @brief Copy and dispatch an ALSA timer ioctl through the syscall boundary. */
-int audio_timer_ioctl(struct task_struct *task, struct file *file,
+int audio_timer_ioctl(struct task *task, struct task_file *file,
                       uint64_t request, uint64_t address)
 {
     (void)task;
@@ -361,20 +359,20 @@ int audio_timer_ioctl(struct task_struct *task, struct file *file,
 }
 
 /** @brief Return timer readiness and disconnect errors for poll/epoll. */
-short audio_timer_poll(const struct file *file, short events)
+short audio_timer_poll(const struct task_file *file, short events)
 {
     struct audio_timer_file *timer = audio_timer_state(file);
     if (!timer) return POLLNVAL;
     uint64_t flags;
-    raw_spin_lock_irqsave(&timer->lock, flags);
+    kernel_spin_lock_irqsave(&timer->lock, &flags);
     short ready = timer->count ? (POLLIN | POLLRDNORM) : 0;
     if (!timer->used || !timer->selected) ready |= POLLERR | POLLHUP;
-    raw_spin_unlock_irqrestore(&timer->lock, flags);
+    kernel_spin_unlock_irqrestore(&timer->lock, flags);
     return ready & (events | POLLERR | POLLHUP);
 }
 
 /** @brief Reject seek because timer descriptors are event streams. */
-int audio_timer_seek(struct file *file, int64_t offset, int whence,
+int audio_timer_seek(struct task_file *file, int64_t offset, int whence,
                      uint64_t *result)
 {
     (void)file; (void)offset; (void)whence; (void)result;

@@ -1,4 +1,0 @@
-# SPDX-License-Identifier: Apache-2.0
-source "drivers/net/ethernet/intel/e1000/Kconfig"
-source "drivers/net/ethernet/intel/e1000e/Kconfig"
-source "drivers/net/ethernet/intel/igc/Kconfig"

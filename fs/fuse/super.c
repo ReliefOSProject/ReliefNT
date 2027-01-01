@@ -1,5 +1,4 @@
 /* SPDX-License-Identifier: Apache-2.0 */
-#include <linux/fdtable.h>
 #include "internal.h"
 #include <linux/errno.h>
 #include <linux/fcntl.h>
@@ -17,14 +16,14 @@ static uint32_t fuse_next_minor=0x80000u;
 static uint32_t fuse_next_cache_id=0x80000000u;
 
 /** @copydoc fuse_mount_disconnected */
-bool fuse_mount_disconnected(const struct path *path)
+bool fuse_mount_disconnected(const struct vfs_path *path)
 {
     const struct fuse_connection *connection=vfs_path_backend_context(path,&fuse_backend);
     return connection && connection->disconnected;
 }
 
 /** @copydoc fuse_unmount_hold */
-struct fuse_connection *fuse_unmount_hold(const struct path *path)
+struct fuse_connection *fuse_unmount_hold(const struct vfs_path *path)
 {
     struct fuse_connection *connection=vfs_path_backend_context(path,&fuse_backend);
     if (connection) fuse_connection_get(connection);
@@ -32,7 +31,7 @@ struct fuse_connection *fuse_unmount_hold(const struct path *path)
 }
 
 /** @copydoc fuse_unmount_finish */
-int fuse_unmount_finish(struct task_struct *task,struct fuse_connection *connection,int status)
+int fuse_unmount_finish(struct task *task,struct fuse_connection *connection,int status)
 {
     if (connection) {
         if (status || !connection->retired) {
@@ -55,6 +54,14 @@ static bool fuse_claim_conflicts(const struct fuse_connection *connection,uint32
         (partition<0 || connection->partition<0 || connection->partition==partition);
 }
 
+/** @copydoc fuse_mount_type */
+int fuse_mount_type(const char *type)
+{
+    if (!__builtin_strncmp(type,"fuseblk",7) && (!type[7] || (type[7]=='.' && type[8]))) return 2;
+    if (!__builtin_strncmp(type,"fuse",4) && (!type[4] || (type[4]=='.' && type[5]))) return 1;
+    return 0;
+}
+
 /** @copydoc fuse_disk_busy */
 bool fuse_disk_busy(uint32_t disk,int32_t partition)
 {
@@ -69,11 +76,14 @@ bool fuse_disk_write_allowed(uint32_t disk,int32_t partition)
     for (const struct fuse_connection *at=fuse_block_mounts; at; at=at->block_next) {
         if (!fuse_claim_conflicts(at,disk,partition)) continue;
         if (at->partition!=partition || (at->flags&MS_RDONLY)) return false;
-        struct task_struct *task=sched_current_task();
+        struct task *task=sched_current_task();
         if (!task) return false;
-        uint32_t count = task->files ? files_fdtable(task->files)->max_fds : 0;
-        for (uint32_t i = 0; i < count; ++i) {
-            struct task_file *file = task_file_for_fd(task, i);
+        uint32_t count=sched_task_file_capacity(task);
+        for (uint32_t i=0; i<count+SCHED_TASK_STDIO_MAX; ++i) {
+            struct task_file *descriptor=i<SCHED_TASK_STDIO_MAX
+                ? &sched_task_fds(task)->stdio_files[i]
+                : sched_task_file_at(task,i-SCHED_TASK_STDIO_MAX);
+            struct task_file *file=task_file_description(descriptor);
             if (file && file->fuse_connection==at) return true;
         }
         return false;
@@ -111,7 +121,7 @@ static bool fuse_option(const char *text,const char *end,const char *key)
  * @param text Borrowed NUL-terminated mount options. @param block Block-backed mount.
  * @param parsed Writable candidate; published by the caller only after validation.
  * @return Zero or negative EINVAL for an unknown or invalid option. */
-static int fuse_options_parse(const char *text,bool block,struct fuse_options *parsed,bool complete)
+static int fuse_options_parse(const char *text,bool block,struct fuse_options *parsed)
 {
     *parsed=(struct fuse_options){.fd=-1,.uid=UINT32_MAX,.gid=UINT32_MAX,
         .read_size=FUSE_IO_LIMIT,.block_size=512};
@@ -142,13 +152,12 @@ static int fuse_options_parse(const char *text,bool block,struct fuse_options *p
         }
         text=*end ? end+1 : end;
     }
-    if (!complete) return 0;
-    return parsed->fd<0 || (parsed->rootmode&S_IFMT)!=S_IFDIR ||
+    return parsed->fd<0 || (parsed->rootmode&LINUX_S_IFMT)!=LINUX_S_IFDIR ||
         parsed->uid==UINT32_MAX || parsed->gid==UINT32_MAX ? -EINVAL : 0;
 }
 
 /** @copydoc fuse_allowed */
-bool fuse_allowed(const struct fuse_connection *connection,const struct task_struct *task)
+bool fuse_allowed(const struct fuse_connection *connection,const struct task *task)
 {
     return task && (connection->allow_other ||
         (task->uid==connection->uid && task->euid==connection->uid && task->suid==connection->uid &&
@@ -214,20 +223,13 @@ static int fuse_claim_block(struct fuse_connection *connection,const struct stor
     return 0;
 }
 
-/** @copydoc fuse_validate_mount_option */
-int fuse_validate_mount_option(const char *text, bool block)
-{
-    struct fuse_options parsed;
-    return fuse_options_parse(text, block, &parsed, false);
-}
-
 /** @copydoc fuse_mount */
-int fuse_mount(struct task_struct *task,const char *source,const char *type,const char *options,
-               uint64_t flags,const struct storage_node *block,struct mount **out)
+int fuse_mount(struct task *task,const char *source,const char *type,const char *options,
+               uint64_t flags,const struct storage_node *block,struct vfs_mount **out)
 {
     *out=NULL;
     struct fuse_options parsed;
-    int rc=fuse_options_parse(options,block!=NULL,&parsed,true);
+    int rc=fuse_options_parse(options,block!=NULL,&parsed);
     if (rc) return rc;
     struct task_file *file=task_file_for_fd(task,parsed.fd);
     if (!file || !file->fuse_connection || (file->flags&LINUX_O_ACCMODE)!=LINUX_O_RDWR) return -EINVAL;

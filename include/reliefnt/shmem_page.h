@@ -5,9 +5,9 @@
 #include <reliefnt/mm.h>
 #include <linux/errno.h>
 
-struct mm_struct;
+struct address_space;
 struct cgroup;
-struct task_struct;
+struct task;
 struct task_vma;
 struct shmem_page;
 struct swap_area;
@@ -16,7 +16,7 @@ struct tmpfs_super;
 
 struct shmem_page_ops {
     /* Return the first alias at or after start in this VMA, or zero. */
-    uint64_t (*alias)(const struct shmem_page *page, struct task_struct *task,
+    uint64_t (*alias)(const struct shmem_page *page, struct task *task,
                       const struct task_vma *vma, uint64_t start);
     bool (*locked)(const struct shmem_page *page);
     void (*residency)(struct shmem_page *page, bool resident);
@@ -38,16 +38,16 @@ void swap_shmem_track(struct shmem_page *page) __attribute__((weak));
 void swap_shmem_release(struct shmem_page *page) __attribute__((weak));
 int swap_shmem_read(struct shmem_page *page) __attribute__((weak));
 uint64_t swap_shmem_resident_count(void) __attribute__((weak));
-int swap_shmem_reclaim(bool (*exclude)(const struct mm_struct *, uint64_t),
-                       const struct mm_struct *exclude_mm, const struct cgroup *group) __attribute__((weak));
+int swap_shmem_reclaim(bool (*exclude)(const struct address_space *, uint64_t),
+                       const struct address_space *exclude_mm, const struct cgroup *group) __attribute__((weak));
 int swap_shmem_drain(struct swap_area *area) __attribute__((weak));
-int swap_shmem_fault(struct task_struct *task, uint64_t page, uint64_t error, bool prefault)
+int swap_shmem_fault(struct task *task, uint64_t page, uint64_t error, bool prefault)
     __attribute__((weak));
 struct shmem_page *tmpfs_shmem_page(struct tmpfs_super *fs, uint32_t ino, uint64_t offset);
 struct shmem_page *storage_tmpfs_shmem_page(const struct storage_node *node, uint64_t offset)
     __attribute__((weak));
 #endif
-struct shmem_page *mm_shared_backing_page(struct mm_struct *as, uint64_t page);
+struct shmem_page *mm_shared_backing_page(struct address_space *as, uint64_t page);
 
 /* The backing owns one PMM reference or one swap-slot reference. The
  * execution writer serializes changes to the page, aliases and swap lists. */

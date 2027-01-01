@@ -2,8 +2,8 @@
 #ifndef RELIEFNT_EXEC_ARGUMENTS_H
 #define RELIEFNT_EXEC_ARGUMENTS_H
 #include <reliefnt/types.h>
-struct task_struct;
-struct path;
+struct task;
+struct vfs_path;
 /* Owned staging, shared by ordinary exec and deferred kernel launches. Every
  * vector element points into data, never into a caller's user address space. */
 struct exec_params_kernel {
@@ -28,6 +28,6 @@ void free_exec_params(struct exec_params_kernel *params);
  * diagnostic names never regain execution authority. Staging/path mutations
  * remain caller-owned even on error and must be retired by failed launch.
  */
-int exec_resolve_scripts(struct task_struct *task,struct path *image,const char *execfn,
+int exec_resolve_scripts(struct task *task,struct vfs_path *image,const char *execfn,
                             bool inaccessible,struct exec_params_kernel *params);
 #endif

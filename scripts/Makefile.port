@@ -12,6 +12,12 @@ override c_flags = -Wp,-MMD,$(depfile) $(NOSTDINC_FLAGS) \
 # Fail product/custom actions at the first failing command.
 .SHELLFLAGS := -ec
 
+# The unchanged target-ABI offset probe needs scalar/UUID data layouts only.
+# Its original GNU-C source is compiled independently from runtime modules.
+ifeq ($(obj),scripts/mod)
+CFLAGS_devicetable-offsets.o += -std=gnu11 -include $(srctree)/scripts/module-include/offset-types.h
+endif
+
 # Do not create missing object directories when inspecting an output tree.
 ifneq ($(or $(findstring n,$(firstword -$(MAKEFLAGS))),$(findstring q,$(firstword -$(MAKEFLAGS)))),)
 override obj-dirs :=

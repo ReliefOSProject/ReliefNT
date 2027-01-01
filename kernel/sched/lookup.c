@@ -31,7 +31,7 @@ static int str_eq(const char *a, const char *b)
 /**
  * @brief Copy name into the task's fixed buffer (bounded, NUL-terminated) and point task->name at it.
  */
-void task_copy_name(struct task_struct *task, const char *name)
+void task_copy_name(struct task *task, const char *name)
 {
     size_t i = 0;
     if (!task) {
@@ -50,7 +50,7 @@ void task_copy_name(struct task_struct *task, const char *name)
 /**
  * @brief Copy cwd into the task's fixed buffer, defaulting an empty or NULL value to "/".
  */
-void task_copy_cwd(struct task_struct *task, const char *cwd)
+void task_copy_cwd(struct task *task, const char *cwd)
 {
     size_t i = 0;
     if (!task) {
@@ -69,7 +69,7 @@ void task_copy_cwd(struct task_struct *task, const char *cwd)
 /**
  * @brief Copy path into the task's fixed buffer, NUL-terminating even for a NULL source.
  */
-void task_copy_path(struct task_struct *task, const char *path)
+void task_copy_path(struct task *task, const char *path)
 {
     size_t i = 0;
     if (!task) {
@@ -104,7 +104,7 @@ static const char *task_path_basename(const char *path)
  * @return Borrowed task or NULL under the caller's task-table protection.
  * Hints are indices only. Recheck both bounds and identity on every hit.
  */
-struct task_struct *sched_find(uint32_t pid)
+struct task *sched_find(uint32_t pid)
 {
     static uint32_t slots[4096];
     uint32_t *hint = &slots[pid % (sizeof(slots) / sizeof(slots[0]))];
@@ -125,7 +125,7 @@ struct task_struct *sched_find(uint32_t pid)
  * @return Stable task pointer until the caller releases ownership, or NULL
  * after the last slot. Does not acquire a second scheduler lock.
  */
-struct task_struct *sched_task_at(uint32_t index)
+struct task *sched_task_at(uint32_t index)
 {
     return index < task_count ? tasks[index] : NULL;
 }
@@ -133,7 +133,7 @@ struct task_struct *sched_task_at(uint32_t index)
 /**
  * @brief Return the first task whose name matches, or NULL when none does.
  */
-struct task_struct *sched_find_by_name(const char *name)
+struct task *sched_find_by_name(const char *name)
 {
     for (uint32_t i = 0; i < task_count; ++i) {
         if (str_eq(tasks[i]->name, name)) {
@@ -146,7 +146,7 @@ struct task_struct *sched_find_by_name(const char *name)
 /**
  * @brief Return the live user task whose path matches exactly, or NULL.
  */
-struct task_struct *sched_find_by_path(const char *path)
+struct task *sched_find_by_path(const char *path)
 {
     for (uint32_t i = 0; i < task_count; ++i) {
         if (tasks[i]->pid && tasks[i]->kind == TASK_KIND_USER &&
@@ -160,7 +160,7 @@ struct task_struct *sched_find_by_path(const char *path)
 /**
  * @brief Return the live user task whose path's basename matches, or NULL.
  */
-struct task_struct *sched_find_by_path_basename(const char *basename)
+struct task *sched_find_by_path_basename(const char *basename)
 {
     for (uint32_t i = 0; i < task_count; ++i) {
         if (tasks[i]->pid && tasks[i]->kind == TASK_KIND_USER &&
