@@ -22,7 +22,6 @@ FIXTURES = [
     ("tests/host/svga_mksstat.c", "svga-mksstat"),
     ("tests/host/svga_screen.c", "svga-screen"),
     ("tests/host/intel_hd520.c", "intel-hd520"),
-    ("tools/tests/drm_core_test.c", "drm-core"),
     ("tools/tests/drm_vma_clear_test.c", "drm-vma-clear"),
     ("tools/tests/drm_runtime_sysfs_test.c", "drm-runtime-sysfs"),
     ("tools/tests/framebuffer_drm_test.c", "framebuffer-drm"),
@@ -81,18 +80,24 @@ def main() -> int:
                 command[1:1] = ["-D__KERNEL__", "-mllvm", "-asan-globals=0", "drivers/gpu/drm/drm_modes.c", *(
                     f"drivers/gpu/drm/i915/{part}.c"
                     for part in ("device", "display", "ggtt", "blitter"))]
-            if name == "drm-core":
-                command[1:1] = ['-DKBUILD_MODNAME="drm"', "kernel/params/value.c", "kernel/params/arguments.c",
-                                "kernel/device/service.c", "kernel/device/graphics_service.c",
-                                "drivers/video/drm/services.c", "drivers/video/drm/memory.c",
-                                "drivers/video/drm/sync.c"]
-            if name in ("drm-core", "drm-vma-clear"):
-                command[1:1] = ["kernel/device/mapping.c"]
             if name == "drm-vma-clear":
-                command[1:1] = ["drivers/gpu/drm/mapping.c"]
+                command[1:1] = ["-D__KERNEL__", "-Itools/tests/host-include",
+                                "tools/tests/host_spinlock_fixture.c",
+                                "lib/idr.c", "lib/rbtree.c", "drivers/gpu/drm/drm_mm.c",
+                                "drivers/gpu/drm/drm_vma_manager.c", "drivers/gpu/drm/drm_gem.c",
+                                "drivers/gpu/drm/drm_auth.c", "drivers/gpu/drm/drm_framebuffer.c",
+                                "drivers/gpu/drm/mapping.c"]
+            if name in ("virtgpu-console", "virtgpu-dirty"):
+                command[1:1] = ["drivers/gpu/drm/virtio/damage.c"]
+            if name == "virtgpu-console":
+                command[1:1] = ["drivers/gpu/drm/drm_fbdev_shmem.c"]
+            if name == "virtgpu-dirty":
+                command[1:1] = ["drivers/gpu/drm/drm_framebuffer.c"]
             if name in ("framebuffer-drm", "console-replay"):
-                command[1:1] = [f"-I{generated_include}",
-                                "-Idrivers/video/framebuffer"]
+                command[1:1] = ["-D_GNU_SOURCE", "-mllvm", "-asan-globals=0",
+                                f"-I{generated_include}", "-Itools/tests/host-include",
+                                "-Idrivers/video/framebuffer",
+                                "tools/tests/host_spinlock_fixture.c"]
             print("$ " + " ".join(command))
             subprocess.run(command, cwd=ROOT, check=True)
             if name == "console-replay":

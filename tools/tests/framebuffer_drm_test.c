@@ -2,10 +2,6 @@
 #include <stdio.h>
 #include "modules/framebuffer.h"
 
-void kernel_spin_lock_irqsave(struct kernel_spinlock *lock, uint64_t *flags)
-{ assert(!lock->state); lock->state = 1; *flags = 0; }
-void kernel_spin_unlock_irqrestore(struct kernel_spinlock *lock, uint64_t flags)
-{ assert(lock->state == 1 && !flags); lock->state = 0; }
 static void test_boot_scanout_takes_only_pending_cpu_damage(void)
 {
     fb = (struct framebuffer){.width = 16, .height = 16, .available = true};

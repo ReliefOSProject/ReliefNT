@@ -4,9 +4,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include <reliefnt/lock.h>
-#include <reliefnt/port.h>
-
 #include "modules/framebuffer.h"
 #include "modules/console.h"
 
@@ -25,16 +22,6 @@ static uint32_t allocation_calls;
 static uint32_t allocation_failures;
 static bool fail_replay_allocations;
 
-void kernel_spin_lock_irqsave(struct kernel_spinlock *lock, uint64_t *flags)
-{ assert(!lock->state); lock->state = 1; *flags = 0; }
-void kernel_spin_unlock_irqrestore(struct kernel_spinlock *lock, uint64_t flags)
-{ assert(lock->state == 1 && !flags); lock->state = 0; }
-
-void x86_64_outl(uint32_t value, uint16_t port) { (void)value; (void)port; }
-uint32_t x86_64_inl(uint16_t port) { (void)port; return 0; }
-void x86_64_outw(uint16_t value, uint16_t port) { (void)value; (void)port; }
-uint16_t x86_64_inw(uint16_t port) { (void)port; return 0; }
-
 void *kernel_malloc(size_t size)
 {
     ++allocation_calls;
@@ -50,24 +37,7 @@ void kernel_free(void *ptr) { free(ptr); }
 void serial_write(const char *text) { (void)text; }
 void vga_putc(char ch) { (void)ch; }
 uint64_t time_uptime_us(void) { return 123456789ULL; }
-uint64_t kernel_irq_save(void) { return 0; }
-void kernel_irq_restore(uint64_t flags) { (void)flags; }
-uint32_t smp_current_cpu(void) { return 0; }
 uint32_t smp_cpu_count(void) { return 1; }
-void smp_membarrier_poll(void) {}
-
-/** @brief Reject a panic-only provider call during ordinary console replay.
- * @param x Unused left pixel. @param y Unused top pixel.
- * @param width Unused width. @param height Unused height.
- * This fixture has no GPU provider; normal replay must never enter this path.
- */
-void graphics_service_panic_damage(uint32_t x, uint32_t y,
-                                   uint32_t width, uint32_t height)
-{
-    (void)x; (void)y; (void)width; (void)height;
-    assert(!"normal console replay entered the fatal display path");
-}
-
 static void set_default_rgb_format(struct framebuffer *target)
 {
     target->type = MULTIBOOT2_FRAMEBUFFER_TYPE_RGB;
@@ -132,7 +102,6 @@ static void configure_display(struct framebuffer *target, uint8_t *storage,
     target->pitch = pitch;
     target->bpp = bpp;
     target->bytes_per_pixel = bytes_per_pixel;
-    target->backend = FRAMEBUFFER_BACKEND_BOOT;
     target->available = true;
     set_default_rgb_format(target);
 }

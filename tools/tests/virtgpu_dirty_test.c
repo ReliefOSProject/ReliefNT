@@ -3,38 +3,63 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include "../../drivers/video/drm/virtio/kms_fb.c"
+#include <linux/uaccess.h>
+#include "../../drivers/gpu/drm/virtio/kms.h"
 
 static struct vg_resource resource;
-static struct vg_kms_fb screen = {.id = 1, .width = 1280, .height = 800};
-static struct drm_file owner = {.virtio_fbs = &screen};
+static struct drm_gem_object object;
+static const struct drm_framebuffer_funcs fb_ops = {.dirty = vg_dirty_fb};
+static struct drm_framebuffer screen = {.width = 1280, .height = 800, .obj = {&object},
+                                        .funcs = &fb_ops, .base = {.id = 1}};
+static const struct drm_driver driver = {.driver_features = DRIVER_MODESET};
+static struct drm_device dev = {.driver = &driver, .driver_features = DRIVER_MODESET};
+static struct drm_file owner;
 static struct virtio_gpu_rect submitted[8];
-static unsigned submits, fail_at, allocations;
+static unsigned submits, fail_at, refs, imports;
 
-void *kernel_malloc(size_t bytes) { ++allocations; return malloc(bytes); }
-void kernel_free(void *value) { free(value); }
-int user_copy_from_task(struct task *task, void *to, uint64_t from, uint64_t bytes)
+void *kernel_malloc(size_t size) { return calloc(1, size); }
+void kernel_free(void *ptr) { free(ptr); }
+
+unsigned long copy_from_user(void *dst, const void *src, unsigned long bytes)
 {
-    assert(!task);
-    if (from == 1) return -EFAULT;
-    memcpy(to, (const void *)(uintptr_t)from, bytes);
+    ++imports;
+    if (src == (void *)1) return bytes;
+    memcpy(dst, src, bytes);
     return 0;
 }
-struct vg_resource *drm_bo_virtio(const struct drm_bo *bo)
-{ assert(bo == screen.bo); return &resource; }
-int vg_resource_flush(struct drm_bo *bo, struct virtio_gpu_rect rect)
+
+struct drm_mode_object *drm_mode_object_find(struct drm_device *device, struct drm_file *file,
+                                             uint32_t id, uint32_t type)
 {
-    assert(bo == screen.bo && submits < sizeof(submitted) / sizeof(submitted[0]));
+    assert(device == &dev && file == &owner && type == DRM_MODE_OBJECT_FB);
+    if (id != screen.base.id) return NULL;
+    ++refs;
+    return &screen.base;
+}
+
+void drm_mode_object_put(struct drm_mode_object *obj)
+{
+    assert(obj == &screen.base && refs == 1);
+    --refs;
+}
+
+struct vg_resource *virtio_gpu_resource(const struct drm_gem_object *bo)
+{ assert(bo == &object); return &resource; }
+int vg_resource_flush(struct drm_gem_object *bo, struct virtio_gpu_rect rect)
+{
+    assert(bo == &object && refs == 1 && submits < sizeof(submitted) / sizeof(submitted[0]));
     submitted[submits++] = rect;
     return submits == fail_at ? -EIO : 0;
 }
 
 static int submit(struct drm_clip_rect *clips, unsigned count)
 {
-    struct drm_mode_fb_dirty_cmd req = {.fb_id = screen.id,
-        .num_clips = count, .clips_ptr = (uintptr_t)clips};
-    submits = 0;
-    return dirty(NULL, &owner, &req);
+    struct drm_mode_fb_dirty_cmd request = {.fb_id = screen.base.id, .num_clips = count,
+                                            .clips_ptr = (uintptr_t)clips};
+    submits = imports = 0;
+    int result = drm_mode_dirtyfb_ioctl(&dev, &request, &owner);
+    assert(!refs);
+    return result;
 }
 
 static void expect(unsigned index, uint32_t x, uint32_t y, uint32_t w, uint32_t h)
@@ -49,7 +74,7 @@ int main(void)
     struct drm_clip_rect sparse[] = {{32,40,64,64}, {1216,736,1248,760}};
     assert(!submit(sparse, 2));
     if (submits != 2) fprintf(stderr, "sparse update submitted %u rectangle(s), expected 2\n", submits);
-    assert(submits == 2 && !allocations);
+    assert(submits == 2 && imports == 1);
     expect(0, 32, 40, 32, 24);
     expect(1, 1216, 736, 32, 24);
 
@@ -62,11 +87,12 @@ int main(void)
 
     struct drm_clip_rect many[] = {{32,40,64,64}, {1216,736,1248,760},
                                   {200,200,201,201}, {400,400,401,401}, {600,600,601,601}};
-    assert(!submit(many, 5) && submits == 1 && allocations == 1);
+    assert(!submit(many, 5) && submits == 1);
     expect(0, 32, 40, 1216, 720);
     many[4].x2 = 1281;
     assert(submit(many, 5) == -EINVAL && !submits);
-    assert(submit((void *)1, 2) == -EFAULT && !submits);
+    assert(submit(NULL, 2) == -EINVAL && !submits && !imports);
+    assert(submit((void *)1, 2) == -EFAULT && !submits && imports == 1);
 
     resource.virgl = true;
     assert(!submit(sparse, 2) && submits == 1);

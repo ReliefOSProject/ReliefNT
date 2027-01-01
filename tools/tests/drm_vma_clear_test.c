@@ -2,92 +2,201 @@
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <reliefnt/drm.h>
-#include <reliefnt/sched.h>
-#include <reliefnt/device_mapping.h>
-#include <linux/errno.h>
-#include <linux/mman.h>
-#include "exec_source_fixture_stubs.h"
-#include "../../drivers/video/drm/file_ops.h"
-#include "../../drivers/video/drm/drm_internal.h"
+#include <drm/drm_device.h>
+#include <drm/drm_file.h>
+#include <drm/drm_gem.h>
+#include <linux/fs.h>
+#include <linux/mm.h>
+#include "../../drivers/gpu/drm/drm_internal.h"
 
-/* The BO allocator and canonical OFD are the hardware/file boundary. The
- * production DRM adapter, generic reference family and VM clear run unchanged. */
-static struct drm_bo *const expected_bo=(struct drm_bo *)(uintptr_t)0x1000;
-static struct drm_driver driver;
-static struct drm_device device = {.driver = &driver};
-static struct drm_file drm_file = {.device = &device};
-static struct task_file expected_file;
-static unsigned bo_refs,file_refs,allocations;
-static int fail_after=-1,fail_pin;
-struct task *sched_current_task(void){return NULL;}
-void *kernel_malloc(size_t bytes)
+static unsigned freed;
+static bool reject_mmap;
+static unsigned created_fbs;
+
+void *kernel_malloc(size_t size) { return calloc(1, size); }
+void kernel_free(void *ptr) { free(ptr); }
+
+void mutex_lock(struct mutex *lock)
 {
-    if(!fail_after)return NULL;
-    if(fail_after>0)--fail_after;
-    void *memory=malloc(bytes);if(memory)++allocations;return memory;
+    assert(!atomic_long_read(&lock->owner));
+    atomic_long_set(&lock->owner, 1);
 }
-void kernel_free(void *memory){if(memory){assert(allocations);--allocations;free(memory);}}
-bool drm_bo_is_dumb(const struct drm_bo *bo) { assert(bo == expected_bo); return false; }
-struct device_mapping_access *drm_bo_mapping_access(struct drm_bo *bo)
-{ (void)bo; assert(!"unexpected demand mapping"); return NULL; }
-const struct drm_driver *drm_prime_mmap_driver(const struct task_file *file)
-{ (void)file; assert(!"unexpected PRIME mapping"); return NULL; }
-void drm_bo_put(struct drm_bo *bo){assert(bo==expected_bo && bo_refs);--bo_refs;}
-int drm_file_mmap_bo(struct task_file *file,uint64_t offset,uint64_t length,
-                     struct drm_bo **out,uint64_t *bo_offset)
+
+void mutex_unlock(struct mutex *lock)
 {
-    assert(file==&expected_file && offset==0x8000 && length==8192);
-    ++bo_refs;*out=expected_bo;*bo_offset=4096;return 0;
+    assert(atomic_long_read(&lock->owner) == 1);
+    atomic_long_set(&lock->owner, 0);
 }
-uint64_t drm_bo_page_physical(const struct drm_bo *bo,uint64_t offset)
-{assert(bo==expected_bo && (offset==4096 || offset==8192));return 0x200000+offset*2;}
-struct task_file *task_file_get(struct task_file *file)
-{assert(file==&expected_file);if(fail_pin)return NULL;++file_refs;return file;}
-void task_file_put(struct task_file *file){assert(file==&expected_file && file_refs);--file_refs;}
-int file_can_read(const struct task_file *file){return (file->flags&LINUX_O_ACCMODE)!=LINUX_O_WRONLY;}
-int file_can_write(const struct task_file *file){return (file->flags&LINUX_O_ACCMODE)!=LINUX_O_RDONLY;}
-int drm_prime_file_mmap(struct task_file *file,uint64_t flags,uint64_t prot)
-{(void)file;(void)flags;(void)prot;assert(!"unexpected PRIME path");return -EINVAL;}
-int drm_prime_mmap_bo(struct task_file *file,uint64_t offset,uint64_t length,struct drm_bo **out)
-{(void)file;(void)offset;(void)length;(void)out;assert(!"unexpected PRIME mapping");return -EINVAL;}
-void sysv_shm_vma_release(struct task *task,struct task_vma *vma){(void)task;(void)vma;}
-int storage_inode_put(struct storage_inode_ref *reference){assert(!reference);return 0;}
-#ifndef DRM_MM_SOURCE
-#define DRM_MM_SOURCE "modules/user_memory.h"
-#endif
-#include DRM_MM_SOURCE
+
+static void free_object(struct drm_gem_object *obj)
+{
+    drm_gem_free_mmap_offset(obj);
+    ++freed;
+}
+
+static int mmap_object(struct drm_gem_object *obj, struct vm_area_struct *vma)
+{
+    assert(vma->vm_private_data == obj);
+    return reject_mmap ? -EIO : 0;
+}
+
+static int open_object(struct drm_gem_object *obj, struct drm_file *file)
+{
+    assert(obj->handle_count > 0);
+    return file->authenticated ? 0 : -EIO;
+}
+
+static const struct vm_operations_struct gem_vm_ops = {
+    .open = drm_gem_vm_open,
+    .close = drm_gem_vm_close,
+};
+
+static const struct drm_gem_object_funcs gem_funcs = {
+    .free = free_object,
+    .open = open_object,
+    .mmap = mmap_object,
+    .vm_ops = &gem_vm_ops,
+};
+
+static void test_gem_lifetime(void)
+{
+    struct drm_vma_offset_manager manager;
+    drm_vma_offset_manager_init(&manager, DRM_FILE_PAGE_OFFSET_START, 16);
+    struct drm_device dev = { .vma_offset_manager = &manager };
+    struct drm_minor minor = { .dev = &dev };
+    struct drm_file owner = { .minor = &minor, .authenticated = true };
+    struct drm_file other = { .minor = &minor };
+    struct drm_gem_object obj = { .dev = &dev, .size = 2 * PAGE_SIZE, .funcs = &gem_funcs };
+    idr_init(&dev.object_name_idr);
+    idr_init(&owner.object_idr);
+    idr_init(&other.object_idr);
+    spin_lock_init(&owner.table_lock);
+    spin_lock_init(&other.table_lock);
+    drm_vma_node_reset(&obj.vma_node);
+    kref_init(&obj.refcount);
+
+    u32 first, second;
+    assert(drm_gem_handle_create(&other, &obj, &first) == -EIO);
+    assert(!obj.handle_count && !other.object_idr.count);
+    assert(!drm_vma_node_is_allowed(&obj.vma_node, &other));
+    assert(!drm_gem_handle_create(&owner, &obj, &first));
+    assert(!drm_gem_handle_create(&owner, &obj, &second) && first != second);
+    assert(obj.handle_count == 2 && refcount_read(&obj.refcount.refcount) == 2);
+    struct drm_gem_object *looked_up = drm_gem_object_lookup(&owner, first);
+    assert(looked_up == &obj);
+    drm_gem_object_put(looked_up);
+    assert(!drm_gem_object_lookup(&other, first));
+
+    u64 offset;
+    assert(!drm_gem_dumb_map_offset(&owner, &dev, first, &offset));
+    struct file filp = { .private_data = &other, .f_mode = FMODE_READ | FMODE_WRITE };
+    struct vm_area_struct vma = {
+        .vm_file = &filp, .vm_start = PAGE_SIZE, .vm_end = 3 * PAGE_SIZE,
+        .vm_pgoff = offset >> PAGE_SHIFT, .vm_flags = VM_READ | VM_MAYSHARE | VM_MAYEXEC,
+    };
+    assert(drm_gem_mmap(&filp, &vma) == -EACCES);
+    filp.private_data = &owner;
+    vma.vm_flags |= VM_EXEC;
+    assert(drm_gem_mmap(&filp, &vma) == -EACCES);
+    vma.vm_flags = VM_READ | VM_MAYEXEC;
+    assert(drm_gem_mmap(&filp, &vma) == -EINVAL);
+    vma.vm_flags = VM_READ | VM_WRITE | VM_MAYWRITE | VM_MAYSHARE | VM_MAYEXEC;
+    filp.f_mode = FMODE_READ;
+    assert(drm_gem_mmap(&filp, &vma) == -EACCES);
+    vma.vm_flags &= ~VM_WRITE;
+    ++vma.vm_pgoff;
+    assert(drm_gem_mmap(&filp, &vma) == -EINVAL);
+    --vma.vm_pgoff;
+    reject_mmap = true;
+    assert(drm_gem_mmap(&filp, &vma) == -EIO);
+    assert(!vma.vm_private_data && !vma.vm_ops && refcount_read(&obj.refcount.refcount) == 2);
+    reject_mmap = false;
+    assert(!drm_gem_mmap(&filp, &vma) && vma.vm_ops == &gem_vm_ops);
+    assert(!(vma.vm_flags & (VM_MAYWRITE | VM_MAYEXEC)));
+
+    assert(!drm_gem_handle_delete(&owner, first));
+    assert(drm_vma_node_is_allowed(&obj.vma_node, &owner));
+    assert(!drm_gem_handle_delete(&owner, second));
+    assert(!drm_vma_node_is_allowed(&obj.vma_node, &owner));
+    drm_gem_object_put(&obj);
+    assert(!freed && vma.vm_private_data == &obj);
+    struct vm_area_struct clone = vma;
+    clone.vm_ops->open(&clone);
+    vma.vm_ops->close(&vma);
+    assert(!freed);
+    clone.vm_ops->close(&clone);
+    assert(freed == 1 && !drm_mm_node_allocated(&obj.vma_node.vm_node));
+
+    idr_destroy(&owner.object_idr);
+    idr_destroy(&other.object_idr);
+    idr_destroy(&dev.object_name_idr);
+    drm_vma_offset_manager_destroy(&manager);
+    puts("PASS DRM GEM handle rollback, file grants, mapping permissions and final VMA release");
+}
+
+static void test_magic(void)
+{
+    struct drm_device dev = {0};
+    struct drm_master master = {0}, unrelated = {0};
+    struct drm_file client = { .master = &master }, peer = { .master = &master };
+    struct drm_file renderer = { .master = &unrelated };
+    struct drm_auth token = {0}, second = {0};
+    idr_init_base(&master.magic_map, 1);
+    idr_init_base(&unrelated.magic_map, 1);
+
+    assert(!drm_getmagic(&dev, &token, &client) && token.magic == client.magic);
+    assert(token.magic && !client.authenticated);
+    assert(drm_authmagic(&dev, &token, &renderer) == -EINVAL);
+    assert(!drm_authmagic(&dev, &token, &peer) && client.authenticated);
+    assert(drm_authmagic(&dev, &token, &peer) == -EINVAL);
+    assert(!drm_getmagic(&dev, &second, &peer) && second.magic != token.magic);
+    assert(!drm_getmagic(&dev, &second, &client) && second.magic == token.magic);
+
+    idr_destroy(&unrelated.magic_map);
+    idr_destroy(&master.magic_map);
+    puts("PASS DRM magic isolation, authentication and reserved token lifetime");
+}
+
+static struct drm_framebuffer *create_fb(struct drm_device *dev, struct drm_file *file,
+                                         const struct drm_mode_fb_cmd2 *cmd)
+{
+    static struct drm_framebuffer fb;
+    (void)file;
+    ++created_fbs;
+    drm_helper_mode_fill_fb_struct(dev, &fb, cmd);
+    return &fb;
+}
+
+static void test_fb_create(void)
+{
+    static const struct drm_mode_config_funcs funcs = { .fb_create = create_fb };
+    struct drm_device dev = { .mode_config = { .funcs = &funcs, .max_width = 4096,
+                                              .max_height = 4096 } };
+    struct drm_mode_fb_cmd2 cmd = { .width = 640, .height = 480, .pitches = { 2560 },
+                                   .pixel_format = DRM_FORMAT_XRGB8888, .handles = { 1 } };
+
+    cmd.width = 0;
+    assert(PTR_ERR(drm_internal_framebuffer_create(&dev, &cmd, NULL)) == -EINVAL);
+    cmd.width = 640;
+    --cmd.pitches[0];
+    assert(PTR_ERR(drm_internal_framebuffer_create(&dev, &cmd, NULL)) == -EINVAL);
+    cmd.pitches[0] = UINT32_MAX;
+    assert(PTR_ERR(drm_internal_framebuffer_create(&dev, &cmd, NULL)) == -ERANGE);
+    cmd.pitches[0] = 2560;
+    cmd.modifier[0] = 1;
+    assert(PTR_ERR(drm_internal_framebuffer_create(&dev, &cmd, NULL)) == -EINVAL);
+    assert(!created_fbs);
+    cmd.modifier[0] = 0;
+    struct drm_framebuffer *fb = drm_internal_framebuffer_create(&dev, &cmd, NULL);
+    assert(!IS_ERR(fb) && created_fbs == 1 && fb->pitches[0] == 2560 && fb->format->cpp[0] == 4);
+    assert(!drm_framebuffer_check_src_coords(0, 0, 640u << 16, 480u << 16, fb));
+    assert(drm_framebuffer_check_src_coords(1, 0, 640u << 16, 480u << 16, fb) == -ENOSPC);
+    puts("PASS DRM framebuffer layout and fractional scanout bounds");
+}
 
 int main(void)
 {
-    expected_file=(struct task_file){.used=1,.flags=LINUX_O_RDWR,.drm_file=&drm_file};
-    struct device_mapping *mapping=NULL;
-    fail_pin=1;
-    assert(drm_character_mmap(NULL,&expected_file,0x8000,8192,3,LINUX_MAP_SHARED,&mapping)==-ENOMEM);
-    assert(!mapping && !bo_refs && !file_refs);fail_pin=0;
-    for(int failure=0;failure<2;++failure) {
-        fail_after=failure;
-        assert(drm_character_mmap(NULL,&expected_file,0x8000,8192,3,LINUX_MAP_SHARED,&mapping)==-ENOMEM);
-        assert(!mapping && !bo_refs && !file_refs && !allocations);
-    }
-    fail_after=-1;
-    assert(drm_character_mmap(NULL,&expected_file,0x8000,8192,3,LINUX_MAP_PRIVATE,&mapping)==-EINVAL);
-    assert(drm_character_mmap(NULL,&expected_file,0x8000,8192,LINUX_PROT_EXEC,LINUX_MAP_SHARED,&mapping)==-EACCES);
-    assert(!mapping && !bo_refs && !file_refs && !allocations);
-    expected_file.flags=LINUX_O_RDONLY;
-    assert(drm_character_mmap(NULL,&expected_file,0x8000,8192,3,LINUX_MAP_SHARED,&mapping)==-EACCES);
-    assert(!drm_character_mmap(NULL,&expected_file,0x8000,8192,1,LINUX_MAP_SHARED,&mapping));
-    assert(bo_refs==1 && file_refs==1 && allocations==2);
-    assert(device_mapping_info(mapping)->max_prot==LINUX_PROT_READ);
-    assert(device_mapping_info(mapping)->can_split && device_mapping_info(mapping)->can_move);
-    assert(device_mapping_physical(mapping,0)==0x202000);
-    assert(device_mapping_physical(mapping,4096)==0x204000);
-    assert(!device_mapping_physical(mapping,8192));
-    struct task_vma first={.used=1,.device_mapping=mapping},second=first;
-    assert(!device_mapping_get(mapping));
-    task_vma_clear(&first);
-    assert(!first.used && !first.device_mapping && bo_refs==1 && file_refs==1);
-    task_vma_clear(&second);
-    assert(!second.used && !second.device_mapping && !bo_refs && !file_refs && !allocations);
-    puts("drm-vma-clear: PASS actual BO/OFD lease, noncontiguous PFNs, sharing/final clear, access policy and allocation rollback");
+    test_gem_lifetime();
+    test_magic();
+    test_fb_create();
 }

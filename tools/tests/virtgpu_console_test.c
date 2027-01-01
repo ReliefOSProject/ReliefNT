@@ -1,120 +1,79 @@
+/* SPDX-License-Identifier: Apache-2.0 */
 #include <assert.h>
 #include <stdio.h>
-#include <string.h>
-#include <reliefnt/framebuffer.h>
-#include "../../drivers/video/drm/virtio/console.c"
+#include <stdlib.h>
+#include <drm/drm_fb_helper.h>
+#include <drm/drm_fbdev_shmem.h>
+#include "../../drivers/gpu/drm/virtio/kms.h"
 
-enum { WIDTH = 16, HEIGHT = 8, STRIDE = WIDTH + 3 };
-struct vg_device vg;
-static uint32_t source[HEIGHT][STRIDE], backing[HEIGHT][WIDTH];
-static struct framebuffer fb;
-static struct framebuffer_damage damage;
-static uint64_t generation;
-static struct virtio_gpu_transfer_to_host_2d transfer;
-static struct virtio_gpu_resource_flush flush;
-static struct virtio_gpu_rect bound;
-static unsigned transfers, flushes, binds;
-static bool kms_active, fail_flush;
+static struct drm_device device;
+static struct drm_fb_helper *console;
+static struct drm_gem_object object;
+static struct virtio_gpu_rect uploaded;
+static unsigned flushes, frees;
+static bool fail_init, fail_flush;
 
-const struct framebuffer *framebuffer_get(void) { return &fb; }
-uint32_t framebuffer_get_pixel_public(uint32_t x, uint32_t y)
-{ assert(x < fb.width && y < fb.height); return source[y][x]; }
-uint64_t framebuffer_generation(void) { return generation; }
-bool framebuffer_take_damage(uint64_t *seen, struct framebuffer_damage *out)
+void *kernel_malloc(size_t size) { return calloc(1, size); }
+void kernel_free(void *ptr) { ++frees; free(ptr); }
+
+void drm_fb_helper_prepare(struct drm_device *dev, struct drm_fb_helper *helper,
+                          unsigned int bpp, const struct drm_fb_helper_funcs *funcs)
 {
-    if (*seen == generation) return false;
-    *seen = generation;
-    *out = damage;
-    damage = (struct framebuffer_damage){0};
-    return out->x1 < out->x2;
+    assert(dev == &device && bpp == 32 && funcs->fb_dirty);
+    helper->dev = dev;
+    helper->funcs = funcs;
 }
-bool vg_kms_active(void) { return kms_active; }
-int vg_scanout(uint32_t scanout, uint32_t resource, struct virtio_gpu_rect rect)
+
+int drm_fb_helper_init(struct drm_device *dev, struct drm_fb_helper *helper)
 {
-    assert(scanout == 0 && resource == console.resource);
-    bound = rect;
-    ++binds;
-    return 0;
+    assert(dev == &device && helper->dev == dev);
+    return fail_init ? -ENOMEM : 0;
 }
-int vg_command(const void *command, uint32_t bytes, void *response,
-               uint32_t response_bytes, uint32_t expected)
+
+void drm_client_register(struct drm_client_dev *client)
 {
-    assert(!response && !response_bytes && expected == VIRTIO_GPU_RESP_OK_NODATA);
-    uint32_t type = ((const struct virtio_gpu_ctrl_hdr *)command)->type;
-    if (type == VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D) {
-        assert(bytes == sizeof(transfer));
-        memcpy(&transfer, command, bytes);
-        assert(transfer.resource_id == console.resource);
-        ++transfers;
-        return 0;
-    }
-    assert(type == VIRTIO_GPU_CMD_RESOURCE_FLUSH && bytes == sizeof(flush));
-    memcpy(&flush, command, bytes);
-    assert(flush.resource_id == console.resource);
+    assert(!console);
+    console = container_of(client, struct drm_fb_helper, client);
+}
+
+struct vg_resource *virtio_gpu_resource(const struct drm_gem_object *bo)
+{
+    (void)bo;
+    abort(); /* One fbdev clip requires no split policy or GPU metadata. */
+}
+
+int vg_resource_flush(struct drm_gem_object *bo, struct virtio_gpu_rect rect)
+{
+    assert(bo == &object);
+    uploaded = rect;
     ++flushes;
     return fail_flush ? -EIO : 0;
 }
 
-static void publish(uint32_t x1, uint32_t y1, uint32_t x2, uint32_t y2)
-{
-    damage = (struct framebuffer_damage){x1, y1, x2, y2};
-    ++generation;
-}
-
-static void expect_rect(struct virtio_gpu_rect rect, uint32_t x, uint32_t y,
-                        uint32_t width, uint32_t height)
-{
-    if (rect.x != x || rect.y != y || rect.width != width || rect.height != height)
-        fprintf(stderr, "upload=(%u,%u %ux%u), expected (%u,%u %ux%u)\n",
-                rect.x, rect.y, rect.width, rect.height, x, y, width, height);
-    assert(rect.x == x && rect.y == y && rect.width == width && rect.height == height);
-}
-
 int main(void)
 {
-    fb = (struct framebuffer){.pixels = &source[0][0], .width = WIDTH, .height = HEIGHT,
-        .pitch = sizeof(source[0]), .bytes_per_pixel = 4, .available = true,
-        .red_field_position = 16, .green_field_position = 8,
-        .red_mask_size = 8, .green_mask_size = 8, .blue_mask_size = 8};
-    console.pixels.cpu = backing;
-    console.resource = 9;
-    console.width = WIDTH;
-    console.height = HEIGHT;
-    vg.transport.live = true;
-    assert(!vg_console_update(true));
-    expect_rect(bound, 0, 0, WIDTH, HEIGHT);
-    expect_rect(transfer.r, 0, 0, WIDTH, HEIGHT);
+    fail_init = true;
+    drm_fbdev_shmem_setup(&device, 32);
+    assert(!console && frees == 1);
+    fail_init = false;
+    drm_fbdev_shmem_setup(&device, 32);
+    assert(console && frees == 1);
 
-    source[3][4] = 0x111111;
-    source[4][5] = 0x222222;
-    source[3][6] = 0xffffff; /* Outside the uploaded rectangle. */
-    publish(4, 3, 6, 5);
-    assert(!vg_console_update(false));
-    expect_rect(transfer.r, 4, 3, 2, 2);
-    expect_rect(flush.r, 4, 3, 2, 2);
-    assert(transfer.offset == 4 * (3 * WIDTH + 4));
-    assert(backing[3][4] == 0x111111 && backing[4][5] == 0x222222 && !backing[3][6]);
-    assert(!vg_console_update(false) && transfers == 2 && flushes == 2 && binds == 1);
-
-    publish(2, 1, 4, 2);
+    struct drm_framebuffer_funcs ops = { .dirty = vg_dirty_fb };
+    struct drm_framebuffer screen = { .funcs = &ops, .width = 16, .height = 8,
+                                      .obj = { &object } };
+    console->fb = &screen;
+    struct drm_clip_rect clip = { 4, 3, 6, 5 };
+    assert(!console->funcs->fb_dirty(console, &clip) && flushes == 1);
+    assert(uploaded.x == 4 && uploaded.y == 3 && uploaded.width == 2 && uploaded.height == 2);
+    struct drm_clip_rect full = { 0, 0, 16, 8 };
     fail_flush = true;
-    assert(vg_console_update(false) == -EIO);
-    publish(10, 5, 11, 6);
+    assert(console->funcs->fb_dirty(console, &full) == -EIO && flushes == 2);
     fail_flush = false;
-    assert(!vg_console_update(false));
-    expect_rect(transfer.r, 2, 1, 9, 5);
-    assert(!vg_console_update(false) && transfers == 4 && flushes == 4);
-
-    kms_active = true;
-    publish(1, 1, 2, 2);
-    assert(!vg_console_update(false) && transfers == 4);
-    kms_active = false;
-    fail_flush = true;
-    assert(vg_console_update(true) == -EIO);
-    fail_flush = false;
-    assert(!vg_console_update(false) && binds == 3);
-    expect_rect(transfer.r, 0, 0, WIDTH, HEIGHT);
-    assert(backing[3][6] == 0xffffff);
-    assert(!vg_console_update(false) && transfers == 6 && flushes == 6);
-    puts("VirtIO text scanout: exact transfer/offset, retained damage and full VT restore passed");
+    assert(!console->funcs->fb_dirty(console, &full) && flushes == 3);
+    assert(!uploaded.x && !uploaded.y && uploaded.width == 16 && uploaded.height == 8);
+    ops.dirty = NULL;
+    assert(!console->funcs->fb_dirty(console, &clip) && flushes == 3);
+    kernel_free(console);
+    puts("PASS VirtIO DRM fbdev setup and damage forwarding through the native framebuffer");
 }
