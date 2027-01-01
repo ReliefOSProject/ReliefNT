@@ -1,7 +1,7 @@
 #include <reliefnt/syscall_internal.h>
 #include <reliefnt/time.h>
 #include <reliefnt/usercopy.h>
-#include <linux/futex.h>
+#include <reliefnt/futex.h>
 #include <reliefnt/swap.h>
 #include <linux/time.h>
 #include <linux/timex.h>
@@ -23,7 +23,7 @@ struct linux_kernel_sigevent {
  * @param late Preserve an existing late-EFAULT side-effect order.
  * @return Zero, EFAULT for an input, or the private contention marker.
  */
-static int time_prepare_user(struct task_struct *task, uint64_t address, uint64_t size,
+static int time_prepare_user(struct task *task, uint64_t address, uint64_t size,
                              bool writing, bool late)
 {
     if (!task) return 0;
@@ -51,7 +51,7 @@ int64_t syscall_itimer(bool setting, int32_t which, uint64_t value, uint64_t old
             (uint64_t)requested.it_interval.tv_usec >= 1000000) return -LINUX_EINVAL;
     }
     if (which < LINUX_ITIMER_REAL || which > LINUX_ITIMER_PROF) return -LINUX_EINVAL;
-    struct task_struct *task = sched_current_task();
+    struct task *task = sched_current_task();
     if (!task) return -LINUX_ESRCH;
     uint64_t output = setting ? old_value : value;
     if (!setting || output) {
@@ -77,7 +77,7 @@ int64_t syscall_itimer(bool setting, int32_t which, uint64_t value, uint64_t old
  */
 int64_t syscall_nanosleep(int32_t clock, uint32_t flags, uint64_t request, uint64_t remaining)
 {
-    struct task_struct *task = sched_current_task();
+    struct task *task = sched_current_task();
     if (!task) return -LINUX_ESRCH;
     if (clock == LINUX_CLOCK_MONOTONIC_RAW || clock == LINUX_CLOCK_REALTIME_COARSE ||
         clock == LINUX_CLOCK_MONOTONIC_COARSE) return -LINUX_EOPNOTSUPP;
@@ -138,7 +138,7 @@ int64_t syscall_nanosleep(int32_t clock, uint32_t flags, uint64_t request, uint6
  */
 int64_t syscall_timer_create(uint64_t clockid, uint64_t sevp, uint64_t timerid)
 {
-    struct task_struct *task = sched_current_task();
+    struct task *task = sched_current_task();
     struct linux_kernel_sigevent event = {.signo = 14, .notify = -1};
     int32_t id;
     int prep=time_prepare_user(task,timerid,sizeof(id),true,false);
@@ -162,13 +162,13 @@ int64_t syscall_timer_create(uint64_t clockid, uint64_t sevp, uint64_t timerid)
 
 int64_t syscall_timer_delete(uint64_t timerid)
 {
-    struct task_struct *task = sched_current_task();
+    struct task *task = sched_current_task();
     return task ? sched_timer_delete(task, (int32_t)timerid) : -LINUX_ESRCH;
 }
 
 int64_t syscall_timer_settime(uint64_t timerid, uint64_t flags, uint64_t value, uint64_t old_value)
 {
-    struct task_struct *task = sched_current_task();
+    struct task *task = sched_current_task();
     struct linux_itimerspec requested, old;
     int prep=time_prepare_user(task,value,sizeof(requested),false,false);
     if(prep)return prep;
@@ -187,7 +187,7 @@ int64_t syscall_timer_settime(uint64_t timerid, uint64_t flags, uint64_t value, 
 
 int64_t syscall_timer_gettime(uint64_t timerid, uint64_t value)
 {
-    struct task_struct *task = sched_current_task();
+    struct task *task = sched_current_task();
     struct linux_itimerspec result;
     int prep=time_prepare_user(task,value,sizeof(result),true,false);
     if(prep)return prep;
@@ -200,14 +200,14 @@ int64_t syscall_timer_gettime(uint64_t timerid, uint64_t value)
 
 int64_t syscall_timer_getoverrun(uint64_t timerid)
 {
-    struct task_struct *task = sched_current_task();
+    struct task *task = sched_current_task();
     return task ? sched_timer_getoverrun(task, (int32_t)timerid) : -LINUX_ESRCH;
 }
 
 int64_t syscall_rt_sigtimedwait(uint64_t mask, uint64_t info, uint64_t timeout,
                                 uint64_t sigset_size)
 {
-    struct task_struct *task = sched_current_task();
+    struct task *task = sched_current_task();
     uint64_t requested, ticks = 0;
     bool resuming = task && task->sigwait_active;
     if (sigset_size != sizeof(uint64_t)) return -LINUX_EINVAL;
@@ -288,7 +288,7 @@ int64_t syscall_adjtimex(int32_t clock, uint64_t address)
 {
     if (clock != LINUX_CLOCK_REALTIME) return -LINUX_EOPNOTSUPP;
     struct linux_timex value;
-    struct task_struct *task = sched_current_task();
+    struct task *task = sched_current_task();
     int prep=time_prepare_user(task,address,sizeof(value),false,false);
     if(prep)return prep;
     if (!user_range_ok(address, sizeof(value))) return -LINUX_EFAULT;

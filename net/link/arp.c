@@ -1,5 +1,5 @@
 #include "../internal.h"
-#include <net/net_namespace.h>
+#include <reliefnt/net_namespace.h>
 #include <reliefnt/proc_stats.h>
 
 struct net_arp_cache {
@@ -9,7 +9,7 @@ struct net_arp_cache {
 
 static struct net_arp_cache initial_arp;
 
-static struct net_arp_cache *arp_cache(struct net *ns, bool allocate)
+static struct net_arp_cache *arp_cache(struct net_namespace *ns, bool allocate)
 {
     if (!ns) return &initial_arp;
     if (!ns->arp && allocate) {
@@ -23,7 +23,7 @@ static struct net_arp_cache *arp_cache(struct net *ns, bool allocate)
 }
 
 /** @copydoc net_ipv4_neighbors */
-uint32_t net_ipv4_neighbors(struct net *ns, struct net_ipv4_neighbor *out,
+uint32_t net_ipv4_neighbors(struct net_namespace *ns, struct net_ipv4_neighbor *out,
                             uint32_t capacity)
 {
     struct net_arp_cache *cache = arp_cache(ns, false);
@@ -45,7 +45,7 @@ uint32_t net_ipv4_neighbors(struct net *ns, struct net_ipv4_neighbor *out,
 
 /** @brief Invalidate neighbors for one link without disturbing other links.
  * @param ifindex Interface, or zero for a complete reset. */
-void net_arp_forget_interface(struct net *ns, uint32_t ifindex)
+void net_arp_forget_interface(struct net_namespace *ns, uint32_t ifindex)
 {
     struct net_arp_cache *cache = arp_cache(ns, false);
     if (!cache) return;
@@ -68,7 +68,7 @@ void net_arp_cache_clear(void)
 /** @brief Copy a resolved neighbor on the specified Ethernet link.
  * @param ifindex Link. @param ip Host-order neighbor. @param mac Six output bytes.
  * @return One for a resolved entry, zero for a miss. */
-static int net_arp_lookup_on(struct net *ns, uint32_t ifindex, uint32_t ip, uint8_t mac[6])
+static int net_arp_lookup_on(struct net_namespace *ns, uint32_t ifindex, uint32_t ip, uint8_t mac[6])
 {
     struct net_arp_cache *cache = arp_cache(ns, false);
     if (!cache || !ip || !mac) return 0;
@@ -84,7 +84,7 @@ static int net_arp_lookup_on(struct net *ns, uint32_t ifindex, uint32_t ip, uint
 
 /** @brief Cache a unicast mapping with its ingress link identity.
  * @param ifindex Link. @param ip Host-order neighbor. @param mac Six input bytes. */
-static void net_arp_store_on(struct net *ns, uint32_t ifindex, uint32_t ip, const uint8_t mac[6])
+static void net_arp_store_on(struct net_namespace *ns, uint32_t ifindex, uint32_t ip, const uint8_t mac[6])
 {
     if (!ip || !mac || net_mac_is_zero(mac) || ip == UINT32_MAX || (mac[0] & 1)) return;
     struct net_arp_cache *cache = arp_cache(ns, true);
@@ -106,7 +106,7 @@ static void net_arp_store_on(struct net *ns, uint32_t ifindex, uint32_t ip, cons
  * @param ifindex Link. @param frame Forty-two output bytes. @param op ARP opcode.
  * @param dst_mac Ethernet destination. @param target_mac ARP destination.
  * @param target_ip Host-order target IPv4 address. */
-static void net_write_arp_on(struct net *ns, uint32_t ifindex, uint8_t frame[42], uint16_t op,
+static void net_write_arp_on(struct net_namespace *ns, uint32_t ifindex, uint8_t frame[42], uint16_t op,
                               const uint8_t dst_mac[6], const uint8_t target_mac[6], uint32_t target_ip)
 {
     struct reliefos_net_config config = {0};
@@ -126,7 +126,7 @@ static void net_write_arp_on(struct net *ns, uint32_t ifindex, uint8_t frame[42]
 /** @brief Process ARP learning and replies on exactly the receiving link.
  * @param ifindex Ingress link. @param frame Borrowed Ethernet/ARP packet.
  * @param len Bytes available. @param arp_wait Optional link-scoped waiter. */
-void net_handle_arp_on(struct net *ns, uint32_t ifindex, const uint8_t *frame, uint32_t len,
+void net_handle_arp_on(struct net_namespace *ns, uint32_t ifindex, const uint8_t *frame, uint32_t len,
                         struct net_arp_wait *arp_wait)
 {
     if (len < 42 || net_get_u16(frame + 14) != ARP_HTYPE_ETHERNET ||
@@ -160,7 +160,7 @@ void net_handle_arp(const uint8_t *frame, uint32_t len, struct net_arp_wait *wai
  * @param ifindex Egress device. @param ip Host-order next hop.
  * @param timeout_ms Maximum uptime wait. @param out_mac Six output bytes.
  * @return Zero, negative driver error, or legacy minus two on timeout. */
-int net_resolve_mac_on(struct net *ns, uint32_t ifindex, uint32_t ip, uint32_t timeout_ms, uint8_t out_mac[6])
+int net_resolve_mac_on(struct net_namespace *ns, uint32_t ifindex, uint32_t ip, uint32_t timeout_ms, uint8_t out_mac[6])
 {
     if (!out_mac || !ip) return -LINUX_EINVAL;
     if (!net_interface_is_ready(ns, ifindex)) return -LINUX_ENETDOWN;
@@ -201,7 +201,7 @@ int net_resolve_mac(uint32_t ip, uint32_t timeout_ms, uint8_t out_mac[6])
 
 /** @brief Emit live ARP entries with their actual interface names.
  * @param stream Execution-owned output slice. */
-void net_arp_proc_emit(struct net *ns, struct text_stream *stream)
+void net_arp_proc_emit(struct net_namespace *ns, struct text_stream *stream)
 {
     text_string(stream, "IP address       HW type     Flags       HW address            Mask     Device\n");
     struct net_arp_cache *cache = arp_cache(ns, false);

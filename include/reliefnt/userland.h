@@ -11,9 +11,9 @@
 #include <reliefnt/trap.h>
 #include <reliefnt/types.h>
 
-struct task_struct;
+struct task;
 struct storage_node;
-struct path;
+struct vfs_path;
 
 /* Serialize executable and lazy file-backed page loading.  The storage
  * backend and ELF parser both contain shared state and are not reentrant. */
@@ -45,7 +45,7 @@ void userland_process_exit(uint64_t code);
  * Interpreter lookup uses the original task and its syscall retry scope.
  * Diagnostic names never reopen the image or authorize metadata callbacks.
  */
-int userland_exec_current_path(const struct path *image,const char *execfn,
+int userland_exec_current_path(const struct vfs_path *image,const char *execfn,
                                uint32_t argc, char *const argv[],
                                uint32_t envc, char *const envp[],
                                const char *data, uint32_t data_len);
@@ -53,26 +53,32 @@ int userland_exec_current_path(const struct path *image,const char *execfn,
  * @param task Owner of the prepared image. @return Zero after commit, private
  * wait while cleanup progresses, or private fatal result on process exit.
  */
-int userland_exec_continue(struct task_struct *task);
+int userland_exec_continue(struct task *task);
 /** @brief Detach and discard a prepared exec image at cancellation/exit.
  * @param task Owner; an absent image is a no-op. Execution ownership required.
  */
-void userland_exec_cancel(struct task_struct *task);
+void userland_exec_cancel(struct task *task);
 /**
  * @brief Spawn a new process from path; returns the child pid or a negative error.
  */
 int64_t userland_spawn_path(const char *path);
 /**
- * @brief Spawn path with argv/envp; returns child pid or error.
+ * @brief Spawn path attached to pty_id; returns the child pid or a negative error.
+ */
+int64_t userland_spawn_path_with_pty(const char *path, uint32_t pty_id);
+/**
+ * @brief Spawn path with argv/envp and optional pty_id; returns child pid or error.
  */
 int64_t userland_spawn_path_argv(const char *path,
                                  const char *const argv[],
-                                 const char *const envp[]);
+                                 const char *const envp[],
+                                  uint32_t pty_id);
 /**
  * @brief Spawns a user process with caller-selected standard descriptors.
  * @param path NUL-terminated executable path in ReliefOS Unix syntax.
  * @param argv Optional NUL-terminated argument vector copied to the child.
  * @param envp Optional NUL-terminated environment vector copied to the child.
+ * @param pty_id Active PTY inherited by the child.
  * @param stdin_fd Descriptor assigned to child standard input.
  * @param stdout_fd Descriptor assigned to child standard output.
  * @param stderr_fd Descriptor assigned to child standard error.
@@ -81,6 +87,7 @@ int64_t userland_spawn_path_argv(const char *path,
 int64_t userland_spawn_path_argv_with_fds(const char *path,
                                           const char *const argv[],
                                           const char *const envp[],
+                                          uint32_t pty_id,
                                           int stdin_fd, int stdout_fd,
                                           int stderr_fd);
 /**
@@ -98,11 +105,11 @@ int64_t userland_spawn_path_argv_for_user(const char *path,
  * an empty string when the Multiboot2 info carried none.
  */
 const char *userland_boot_cmdline(void);
-struct task_struct *userland_schedule_from_frame(struct trap_frame *frame);
+struct task *userland_schedule_from_frame(struct trap_frame *frame);
 /** @brief Schedule an acknowledged PIT/AP timer return from Ring 3.
  * @param frame Actual interrupted user frame. @return Selected task.
  * Only the timer IRQ entry may call this boundary.
  */
-struct task_struct *userland_schedule_from_timer(struct trap_frame *frame);
+struct task *userland_schedule_from_timer(struct trap_frame *frame);
 
 #endif

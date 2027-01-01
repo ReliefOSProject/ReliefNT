@@ -1,5 +1,4 @@
 /* SPDX-License-Identifier: Apache-2.0 */
-#include <reliefnt/lock.h>
 #include "mount_internal.h"
 #include "storage_backend.h"
 #include "../../block/core/storage_internal.h"
@@ -13,7 +12,7 @@
  * no removed directory slot or displayed name is used as identity. Caller owns
  * execution; native I/O occurs without graph/module callback locks.
  */
-int storage_backend_getattr(void *context,const struct path *path,struct kstat *out)
+int storage_backend_getattr(void *context,const struct vfs_path *path,struct linux_stat_abi *out)
 {
     struct storage_volume *volume=context;const struct storage_node *node=vfs_path_node(path);
     if(!volume || !node || node->volume_id!=volume->volume_id)return -EINVAL;
@@ -24,22 +23,22 @@ int storage_backend_getattr(void *context,const struct path *path,struct kstat *
     struct reliefos_permissions mode;
     if(!rc)rc=storage_backend_permissions(context,path,&mode,false);
     if(!rc) {
-        out->dev=new_decode_dev(storage_volume_device(volume->volume_id));
-        out->mode|=mode.mode&07777;out->uid.val=mode.uid;out->gid.val=mode.gid;
-        if(storage_inode_is_unlinked(node))out->nlink=0;
+        out->st_dev=storage_volume_device(volume->volume_id);
+        out->st_mode|=mode.mode&07777;out->st_uid=mode.uid;out->st_gid=mode.gid;
+        if(storage_inode_is_unlinked(node))out->st_nlink=0;
         if(node->flags&(STORAGE_NODE_FLAG_FAT32|STORAGE_NODE_FLAG_EXFAT)) {
             struct storage_inode_times times;rc=storage_cluster_node_times(node,&times);
             if(!rc) {
-                out->atime.tv_sec=times.atime;out->atime.tv_nsec=times.atime_nsec;
-                out->mtime.tv_sec=times.mtime;out->mtime.tv_nsec=times.mtime_nsec;
-                out->ctime.tv_sec=times.ctime;out->ctime.tv_nsec=times.ctime_nsec;
+                out->atime_sec=times.atime;out->atime_nsec=times.atime_nsec;
+                out->mtime_sec=times.mtime;out->mtime_nsec=times.mtime_nsec;
+                out->ctime_sec=times.ctime;out->ctime_nsec=times.ctime_nsec;
             }
         }
     }
     return rc;
 }
 
-int storage_backend_statfs(void *context,const struct storage_node *node,struct kstatfs *out)
+int storage_backend_statfs(void *context,const struct storage_node *node,struct linux_statfs_abi *out)
 {
     struct storage_volume *volume=context;
     return !volume || !node || node->volume_id!=volume->volume_id ? -EINVAL : storage_statfs(node,out);

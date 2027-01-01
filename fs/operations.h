@@ -6,23 +6,8 @@
 struct storage_volume;
 struct block_device;
 struct module;
-#include <linux/fs.h>
-struct storage_filesystem_ops;
-/* All strings/objects are kernel-owned and borrowed for the factory call.
- * A block source is an already resolved node, never a parsed device name. */
-struct fs_mount_request {
-    const char *options;
-    const struct storage_node *source_node;
-    uint64_t flags;
-    uint32_t uid, gid, umask;
-};
-
-struct block_filesystem {
-    struct file_system_type type;
-    const struct storage_filesystem_ops *storage;
-};
-int storage_init_fs_context(struct fs_context *fc);
-struct mount;
+struct fs_mount_request;
+struct vfs_mount;
 struct storage_cluster_ops;
 struct swap_storage_extent;
 #define STORAGE_FS_READONLY 1u
@@ -68,10 +53,10 @@ struct storage_filesystem_ops {
                       struct reliefos_dir_entry *entry,uint64_t mount_flags);
     int (*permissions)(struct storage_volume *volume,const struct storage_node *node,
                           struct reliefos_permissions *value,bool write);
-    int (*stat)(struct storage_volume *volume,const struct storage_node *node,struct kstat *out);
+    int (*stat)(struct storage_volume *volume,const struct storage_node *node,struct linux_stat_abi *out);
     int (*utimens)(struct storage_volume *volume,const struct storage_node *node,
                    const struct linux_timespec *atime,const struct linux_timespec *mtime,bool update_ctime);
-    int (*statfs)(struct storage_volume *volume,struct kstatfs *out);
+    int (*statfs)(struct storage_volume *volume,struct linux_statfs_abi *out);
     int (*hold_inode)(struct storage_volume *volume,const struct storage_node *node);
     int (*put_inode)(struct storage_volume *volume,const struct storage_node *node,bool unlinked);
     int (*write)(struct storage_volume *volume,struct storage_node *node,uint64_t offset,
@@ -160,7 +145,7 @@ void storage_destroy_volume(struct storage_volume *volume);
  * ownership and factory provider pin required across synchronous block I/O.
  */
 int storage_block_get_tree(const char *name,const struct fs_mount_request *request,
-                             struct mount **out);
+                             struct vfs_mount **out);
 /** @brief Read a retained native inode under one attachment's exact policy.
  * @param node Borrowed pinned actual file. @param offset Byte position.
  * @param bytes Required validated destination. @param capacity Available bytes.

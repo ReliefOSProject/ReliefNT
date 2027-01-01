@@ -1,9 +1,4 @@
-#include <reliefnt/lock.h>
-#include <linux/spinlock.h>
 #include "internal.h"
-#include <linux/fdtable.h>
-#include <linux/err.h>
-#include <linux/sched/signal.h>
 #include <reliefnt/landlock.h>
 #include <reliefnt/cgroup.h>
 #include <reliefnt/seccomp.h>
@@ -21,7 +16,7 @@ extern void sched_oom_membership_changed(void) __attribute__((weak));
  * @return Zero or ENOMEM; successful promotions remain valid on later failure.
  * CLONE_FS transfers root/cwd pins into the shared owner without extra pins.
  */
-static int task_promote_shared(struct task_struct *task, uint64_t flags);
+static int task_promote_shared(struct task *task, uint64_t flags);
 
 
 /**
@@ -31,7 +26,7 @@ static int task_promote_shared(struct task_struct *task, uint64_t flags);
  * @return Zero or ENOMEM; successful promotions remain valid on later failure.
  * CLONE_FS transfers root/cwd pins into the shared owner without extra pins.
  */
-static int task_promote_shared(struct task_struct *task, uint64_t flags)
+static int task_promote_shared(struct task *task, uint64_t flags)
 {
     if ((flags & CLONE_THREAD) && !task->shared_limits) {
         struct task_rlimit_state *limits = kernel_malloc_accounted(sizeof(*limits));
@@ -48,6 +43,13 @@ static int task_promote_shared(struct task_struct *task, uint64_t flags)
         if (!mm->initial_stack_top) mm->initial_stack_top = task->stack_top;
         if (!mm->initial_stack_low) mm->initial_stack_low = task->stack_low;
         task->shared_mm = mm;
+    }
+    if ((flags & CLONE_FILES) && !task->shared_files) {
+        struct task_fd_table_state *files = kernel_malloc_accounted(sizeof(*files));
+        if (!files) return -12;
+        *files = task->fd_table;
+        files->references = 1;
+        task->shared_files = files;
     }
     if ((flags & CLONE_FS) && !task->shared_fs) {
         struct task_fs_state *fs = kernel_malloc_accounted(sizeof(*fs));
@@ -83,9 +85,9 @@ static int task_promote_shared(struct task_struct *task, uint64_t flags)
  * @param child Execution-owned vfork child, nullable, under scheduler_lock.
  * @return Internal tracer PID if completion published a new stop, or zero.
  */
-uint32_t vfork_child_done_locked(struct task_struct *child)
+uint32_t vfork_child_done_locked(struct task *child)
 {
-    struct task_struct *parent = child ? child->vfork_parent : NULL;
+    struct task *parent = child ? child->vfork_parent : NULL;
     if (!parent) return 0;
     child->vfork_parent = NULL;
     if (parent->vfork_child == child) parent->vfork_child = NULL;
@@ -102,9 +104,9 @@ uint32_t vfork_child_done_locked(struct task_struct *child)
 /** @brief Drop a dying parent's vfork link and invalidate OOM holder validation.
  * @param parent Execution-owned parent, nullable, under scheduler_lock.
  */
-void vfork_parent_exit_locked(struct task_struct *parent)
+void vfork_parent_exit_locked(struct task *parent)
 {
-    struct task_struct *child = parent ? parent->vfork_child : NULL;
+    struct task *child = parent ? parent->vfork_child : NULL;
     if (!child) return;
     child->vfork_parent = NULL;
     parent->vfork_child = NULL;
@@ -120,13 +122,13 @@ void vfork_parent_exit_locked(struct task_struct *parent)
  * @param child Execution-owned vfork child, nullable. A cleared link
  * invalidates bounded OOM holder snapshots without transferring ownership.
  */
-void sched_vfork_child_done(struct task_struct *child)
+void sched_vfork_child_done(struct task *child)
 {
     if (!child) return;
     uint64_t flags;
-    raw_spin_lock_irqsave(&scheduler_lock, flags);
+    kernel_spin_lock_irqsave(&scheduler_lock, &flags);
     uint32_t tracer_pid = vfork_child_done_locked(child);
-    raw_spin_unlock_irqrestore(&scheduler_lock, flags);
+    kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
     if (ptrace_notify_stop) ptrace_notify_stop(tracer_pid);
 }
 
@@ -154,8 +156,8 @@ int sched_clone_validate_flags(uint64_t flags,uint64_t tls)
     if (flags & ~supported) return -RELIEFOS_ENOSYS;
     if ((flags & CLONE_NEWPID) && (flags & CLONE_THREAD)) return -LINUX_EINVAL;
     if ((flags & CLONE_THREAD) && (flags & CLONE_NEWPID)) return -LINUX_EINVAL;
-    const struct task_struct *parent = sched_current_task();
-    if ((flags & CLONE_THREAD) && parent && parent->nsproxy->pid_ns_for_children != parent->pid_ns)
+    const struct task *parent = sched_current_task();
+    if ((flags & CLONE_THREAD) && parent && parent->pid_ns_for_children != parent->pid_ns)
         return -LINUX_EINVAL;
     if ((flags & (CLONE_NEWNS | CLONE_NEWUTS | CLONE_NEWNET | CLONE_NEWPID |
                   CLONE_NEWIPC | CLONE_NEWCGROUP)) &&
@@ -207,24 +209,29 @@ int64_t sched_clone_current(const struct trap_frame *parent_frame, uint64_t flag
         parent_frame->rax == LINUX_SYS_FORK && kernel_execution_is_outermost();
     uint64_t fork_free_before = fork_reclaim_admitted ? mm_free_memory_kib() / 4 : 0;
 #endif
-    struct pid *identity = sched_task_identity_prepare();
+    struct task_identity *identity = sched_task_identity_prepare();
     if (!identity) {  return -12; }
     uint64_t lock_flags;
-    raw_spin_lock_irqsave(&scheduler_lock, lock_flags);
-    struct task_struct *parent = sched_current_task();
-    struct task_struct *child;
+    kernel_spin_lock_irqsave(&scheduler_lock, &lock_flags);
+    struct task *parent = sched_current_task();
+    struct task *child;
     uint32_t child_pid;
+    bool files_retained = false;
     struct task_fs_paths snapshot = {0};
     struct user_namespace *user_ns = NULL;
-    struct nsproxy *new_ns = NULL;
+    struct pid_namespace *pid_ns = NULL;
+    struct uts_namespace *uts_ns = NULL;
+    struct net_namespace *net_ns = NULL;
+    struct ipc_namespace *ipc_ns = NULL;
+    struct cgroup_namespace *cgroup_ns = NULL;
     if (!parent || !parent_frame || parent->kind != TASK_KIND_USER ||
         parent->state == TASK_EXITED || !(*sched_task_as(parent)).cr3) {
-        raw_spin_unlock_irqrestore(&scheduler_lock, lock_flags);
+        kernel_spin_unlock_irqrestore(&scheduler_lock, lock_flags);
         sched_task_identity_put(identity);
         return -22;
     }
     if (task_nproc_denied_locked(parent) || (cgroup2_fork_allowed && !cgroup2_fork_allowed(parent))) {
-        raw_spin_unlock_irqrestore(&scheduler_lock, lock_flags);
+        kernel_spin_unlock_irqrestore(&scheduler_lock, lock_flags);
         sched_task_identity_put(identity);
         if (cgroup2_kick) cgroup2_kick();
         return -LINUX_EAGAIN;
@@ -234,33 +241,33 @@ int64_t sched_clone_current(const struct trap_frame *parent_frame, uint64_t flag
                  CLONE_NEWPID | CLONE_NEWIPC | CLONE_NEWCGROUP)) {
         /* Execution ownership keeps admission and the source stable. VFS can
          * call into providers on failure, so take no scheduler lock or PID. */
-        raw_spin_unlock_irqrestore(&scheduler_lock, lock_flags);
+        kernel_spin_unlock_irqrestore(&scheduler_lock, lock_flags);
         int rc = flags & CLONE_NEWUSER ? sched_task_user_namespace_create(parent, &user_ns) : 0;
-        if (!rc && (flags & (CLONE_NEWNS | CLONE_NEWUTS | CLONE_NEWNET |
-                             CLONE_NEWPID | CLONE_NEWIPC | CLONE_NEWCGROUP))) {
-            new_ns = create_new_namespaces(flags, parent, user_ns ? user_ns : parent->user_ns,
-                                           &snapshot);
-            if (IS_ERR(new_ns)) rc = PTR_ERR(new_ns);
-        }
+        if (!rc && (flags & CLONE_NEWPID))
+            rc = pid_namespace_create(parent->pid_ns_for_children,
+                user_ns ? user_ns : parent->user_ns, &pid_ns);
+        if (!rc && (flags & CLONE_NEWUTS))
+            rc = uts_namespace_create(parent->uts_ns, user_ns ? user_ns : parent->user_ns, &uts_ns);
+        if (!rc && (flags & CLONE_NEWNET))
+            rc = net_namespace_create(user_ns ? user_ns : parent->user_ns, &net_ns);
+        if (!rc && (flags & CLONE_NEWIPC))
+            rc = ipc_namespace_create(user_ns ? user_ns : parent->user_ns, &ipc_ns);
+        if (!rc && (flags & CLONE_NEWCGROUP))
+            rc = cgroup_namespace_create(parent, user_ns ? user_ns : parent->user_ns, &cgroup_ns);
+        if (!rc && (flags & CLONE_NEWNS))
+            rc = sched_task_fs_snapshot(parent, user_ns ? user_ns : parent->user_ns, &snapshot);
         if (rc) {
-            put_user_ns(user_ns);
+            pid_namespace_put(pid_ns);
+            net_namespace_put(net_ns);
+            ipc_namespace_put(ipc_ns);
+            cgroup_namespace_put(cgroup_ns);
+            uts_namespace_put(uts_ns);
+            user_namespace_put(user_ns);
             sched_task_identity_put(identity);
             return rc;
         }
-        raw_spin_lock_irqsave(&scheduler_lock, lock_flags);
+        kernel_spin_lock_irqsave(&scheduler_lock, &lock_flags);
     }
-    raw_spin_unlock_irqrestore(&scheduler_lock, lock_flags);
-    struct signal_struct *signal = copy_signal(parent, flags & CLONE_THREAD);
-    struct files_struct *files;
-    if (flags & CLONE_FILES) {
-        files = parent->files;
-        if (files) atomic_inc(&files->count);
-    } else {
-        files = dup_fd(parent->files, NULL);
-        if (IS_ERR(files)) files = NULL;
-    }
-    raw_spin_lock_irqsave(&scheduler_lock, lock_flags);
-    if (!signal || !files) goto fail_prepare;
     if (task_promote_shared(parent, flags) < 0) goto fail_prepare;
     child = alloc_task_slot();
     if (!child) goto fail_prepare;
@@ -273,16 +280,15 @@ int64_t sched_clone_current(const struct trap_frame *parent_frame, uint64_t flag
     }
     task_zero(child);
     *child = *parent;
-    child->signal = signal;
-    child->user_ns = get_user_ns(parent->user_ns);
-    spin_lock_init(&child->alloc_lock);
-    if (new_ns) {
-        child->nsproxy = new_ns;
-        new_ns = NULL;
-    } else {
-        copy_namespaces(0, child);
-    }
-    child->pid_ns = NULL;
+    child->user_ns = user_namespace_get(parent->user_ns);
+    child->uts_ns = flags & CLONE_NEWUTS ? uts_ns : uts_namespace_get(parent->uts_ns);
+    child->net_ns = flags & CLONE_NEWNET ? net_ns : net_namespace_get(parent->net_ns);
+    child->ipc_ns = flags & CLONE_NEWIPC ? ipc_ns : ipc_namespace_get(parent->ipc_ns);
+    child->cgroup_ns = flags & CLONE_NEWCGROUP ? cgroup_ns : cgroup_namespace_get(parent->cgroup_ns);
+    net_ns = NULL;
+    uts_ns = NULL;
+    ipc_ns = NULL;
+    cgroup_ns = NULL;
     if (user_ns) {
         sched_task_user_namespace_install(child, user_ns);
         user_ns = NULL;
@@ -317,19 +323,19 @@ int64_t sched_clone_current(const struct trap_frame *parent_frame, uint64_t flag
     child->shared_mm = NULL;
     child->vfork_parent = NULL;
     child->vfork_child = NULL;
-    child->files = files;
+    child->shared_files = NULL;
     child->shared_fs = NULL;
     child->fs_paths = snapshot;
     if (!(flags & (CLONE_FS | CLONE_NEWNS))) sched_task_fs_inherit(child, parent);
     child->shared_sighand = NULL;
     child->address_space = *sched_task_mm(parent);
-    child->address_space.as = (struct mm_struct){0};
+    child->address_space.as = (struct address_space){0};
     child->address_space.vma_extra = NULL;
     child->address_space.vma_extra_count = 0;
     child->address_space.vma_extra_capacity = 0;
     child->address_space.executable_inode = NULL;
     child->address_space.executable_denied_write = false;
-    child->address_space.executable_path = (struct path){0};
+    child->address_space.executable_path = (struct vfs_path){0};
     for (uint32_t i = 0; i < SCHED_TASK_VMA_MAX; ++i) {
         child->address_space.vmas[i].inode = NULL;
         child->address_space.vmas[i].device_mapping = NULL;
@@ -339,6 +345,14 @@ int64_t sched_clone_current(const struct trap_frame *parent_frame, uint64_t flag
         child->address_space.vmas[i].exec_source = NULL;
         child->address_space.vmas[i].sysv_shm_attachment = NULL;
     }
+    child->fd_table = *sched_task_fds(parent);
+    child->fd_table.lock_owner = 0;
+    child->fd_table.file_extra = NULL;
+    child->fd_table.file_extra_count = 0;
+    child->fd_table.file_extra_capacity = 0;
+    child->fd_table.pty_fds = NULL;
+    child->fd_table.pty_fd_count = 0;
+    child->fd_table.pty_fd_capacity = 0;
     task_copy_cwd(child, sched_task_cwd(parent));
     task_copy_identity_text(child->root_dir, sizeof(child->root_dir), sched_task_root(parent));
     *sched_task_umask(child) = *sched_task_umask(parent);
@@ -353,10 +367,15 @@ int64_t sched_clone_current(const struct trap_frame *parent_frame, uint64_t flag
     child->pid = child_pid;
     child->start_uptime_ms = time_uptime_ms();
     child->tgid = (flags & CLONE_THREAD) ? sched_task_tgid(parent) : child_pid;
-    struct pid_namespace *active_pid_ns = child->nsproxy->pid_ns_for_children;
+    struct pid_namespace *active_pid_ns = flags & CLONE_NEWPID ? pid_ns :
+        flags & CLONE_THREAD ? parent->pid_ns : parent->pid_ns_for_children;
     int pid_ns_rc = pid_namespace_assign_task_locked(child, parent, active_pid_ns,
                                                       (flags & CLONE_THREAD) != 0);
     if (pid_ns_rc) goto fail;
+    if (pid_ns) {
+        pid_namespace_put(pid_ns);
+        pid_ns = NULL;
+    }
     child->process_pending_signals = 0;
     child->signal_queue = (struct kernel_sigqueue){0};
     child->process_signal_queue = (struct kernel_sigqueue){0};
@@ -441,8 +460,6 @@ int64_t sched_clone_current(const struct trap_frame *parent_frame, uint64_t flag
     child->sysv_sem = (struct task_sysv_sem_state){0};
     child->sysv_undo = NULL;
     child->syscall_file = NULL;
-    child->syscall_file_state = NULL;
-    child->syscall_file_state_release = NULL;
 #ifdef CONFIG_FUSE_FS
     child->fuse_requests = NULL;
     child->fuse_writer = NULL;
@@ -455,6 +472,8 @@ int64_t sched_clone_current(const struct trap_frame *parent_frame, uint64_t flag
     child->module_file_inode = NULL;
     child->fifo_open_file = NULL;
     __builtin_memset(&child->regular_io, 0, sizeof(child->regular_io));
+    child->tty_old_pgrp = 0;
+    child->syscall_pty = (struct task_pty_fd){0};
     child->socket_io_deadline = 0;
     child->socket_io_timed = false;
     if ((flags & (CLONE_VM | CLONE_VFORK)) == CLONE_VM) {
@@ -462,12 +481,15 @@ int64_t sched_clone_current(const struct trap_frame *parent_frame, uint64_t flag
         child->signal_stack_size = 0;
         child->signal_stack_flags = 0;
     }
-    child->futex_state = FUTEX_STATE_OK;
-    child->futex_result = 0;
+    child->futex_next = NULL;
+    child->futex_state = 0;
     child->futex_pi = false;
-    child->futex_q = NULL;
-    INIT_LIST_HEAD(&child->pi_state_list);
+    child->futex_pi_owner = NULL;
+    child->futex_pi_result = 0;
+    child->futex_pi_page = 0;
     child->futex_waitv_count = 0;
+    child->futex_waitv_index = 0;
+    child->futex_address = 0;
     if (flags & CLONE_SETTLS) child->fs_base = tls;
     child->image = NULL;
     child->image_len = 0;
@@ -579,6 +601,18 @@ int64_t sched_clone_current(const struct trap_frame *parent_frame, uint64_t flag
             if (sysv_shm_vma_clone(child, dst, src) < 0) {  goto fail; }
         }
     }
+    if (flags & CLONE_FILES) {
+        child->shared_files = parent->shared_files;
+        ++child->shared_files->references;
+    } else {
+        for (uint32_t i = 0; i < sched_task_fds(parent)->file_extra_count; ++i) {
+            struct task_file *dst = sched_task_file_at(child, SCHED_TASK_FILE_MAX + i);
+            if (!dst) {  goto fail; }
+            *dst = sched_task_fds(parent)->file_extra[i];
+        }
+        if (syscall_clone_task_files(parent, child) < 0) {  goto fail; }
+        files_retained = true;
+    }
     /**
  * @brief exec_argv and exec_envp are interior pointers, so rebuild them to reference the child-owned packed string storage after the structure copy.
  */
@@ -648,7 +682,7 @@ int64_t sched_clone_current(const struct trap_frame *parent_frame, uint64_t flag
     sched_task_set_state_locked(child, TASK_READY);
     uint32_t tracer_pid = ptrace_fork_locked ? ptrace_fork_locked(parent, child, flags) : 0;
     if (child->state == TASK_READY) sched_request_reschedule_for_wake(child);
-    raw_spin_unlock_irqrestore(&scheduler_lock, lock_flags);
+    kernel_spin_unlock_irqrestore(&scheduler_lock, lock_flags);
     if (ptrace_notify_stop) ptrace_notify_stop(tracer_pid);
     if (cgroup2_kick) cgroup2_kick();
     /* Execution ownership keeps the published child stable while this
@@ -664,41 +698,58 @@ fail:
     pid_namespace_unassign_task_locked(child);
     child->pid = 0;
     if (child->shared_mm) --child->shared_mm->references;
-    raw_spin_unlock_irqrestore(&scheduler_lock, lock_flags);
-    put_signal_struct(child->signal);
-    child->signal = NULL;
-    put_pid_ns(child->pid_ns);
+    if (child->shared_files) --child->shared_files->references;
+    kernel_spin_unlock_irqrestore(&scheduler_lock, lock_flags);
+    pid_namespace_put(child->pid_ns);
+    pid_namespace_put(pid_ns);
+    pid_ns = NULL;
     child->pid_ns = NULL;
+    pid_namespace_put(child->pid_ns_for_children);
+    child->pid_ns_for_children = NULL;
     child->pid_map_count = 0;
     sched_task_fs_release(child);
-    put_user_ns(child->user_ns);
+    user_namespace_put(child->user_ns);
     child->user_ns = NULL;
-    exit_task_namespaces(child);
+    uts_namespace_put(child->uts_ns);
+    child->uts_ns = NULL;
+    net_namespace_put(child->net_ns);
+    child->net_ns = NULL;
+    ipc_namespace_put(child->ipc_ns);
+    child->ipc_ns = NULL;
+    cgroup_namespace_put(child->cgroup_ns);
+    child->cgroup_ns = NULL;
     if (!child->shared_mm) {
         address_space_destroy(sched_task_as(child));
         sched_task_vma_release(child);
     }
-    put_files_struct(child->files);
-    child->files = NULL;
+    if (!child->shared_files) {
+        if (files_retained) syscall_release_task_files(child);
+        else {
+            sched_task_file_release(child);
+            sched_task_pty_release(child);
+        }
+    }
     kernel_free(child->exec_argv);
     kernel_free(child->exec_envp);
     kernel_free(child->exec_data);
-    raw_spin_lock_irqsave(&scheduler_lock, lock_flags);
+    kernel_spin_lock_irqsave(&scheduler_lock, &lock_flags);
     task_zero(child);
     child->state = TASK_EXITED;
     child->running_cpu = SCHED_CPU_NONE;
     child->flags = TASK_FLAG_RESOURCES_RELEASED;
-    raw_spin_unlock_irqrestore(&scheduler_lock, lock_flags);
+    kernel_spin_unlock_irqrestore(&scheduler_lock, lock_flags);
     sched_task_identity_put(identity);
     return -12;
 
 fail_prepare:
-    raw_spin_unlock_irqrestore(&scheduler_lock, lock_flags);
-    put_signal_struct(signal);
-    put_files_struct(files);
+    kernel_spin_unlock_irqrestore(&scheduler_lock, lock_flags);
     sched_task_fs_paths_put(&snapshot);
-    put_nsproxy(new_ns);
-    put_user_ns(user_ns);
+    pid_namespace_put(pid_ns);
+    net_namespace_put(net_ns);
+    ipc_namespace_put(ipc_ns);
+    cgroup_namespace_put(cgroup_ns);
+    uts_namespace_put(uts_ns);
+    user_namespace_put(user_ns);
     sched_task_identity_put(identity);
     return -LINUX_ENOMEM;
 }
@@ -707,7 +758,7 @@ fail_prepare:
 /** @brief Discard a suspended fork's scalar-only COW reclaim continuation.
  * @param task Current or retiring task, nullable. Holds no MM/child references.
  */
-void sched_fork_reclaim_cancel(struct task_struct *task)
+void sched_fork_reclaim_cancel(struct task *task)
 {
     if (!task) return;
     struct fork_cow_reclaim_state *state =
@@ -722,7 +773,7 @@ void sched_fork_reclaim_cancel(struct task_struct *task)
  * @return Zero when ready, a retry marker, or the original ENOMEM. No child,
  * MM pointer, physical reservation or scheduler lock survives this call.
  */
-static int64_t fork_cow_reclaim_step(struct task_struct *task, const struct trap_frame *frame)
+static int64_t fork_cow_reclaim_step(struct task *task, const struct trap_frame *frame)
 {
     struct fork_cow_reclaim_state *state =
         &((struct sched_task_object *)task)->fork_cow_reclaim;
@@ -757,7 +808,7 @@ static int64_t fork_cow_reclaim_step(struct task_struct *task, const struct trap
 int64_t sched_fork_current(const struct trap_frame *frame)
 {
 #ifdef CONFIG_SWAP
-    struct task_struct *parent = sched_current_task();
+    struct task *parent = sched_current_task();
     if (parent && frame && frame->rax == LINUX_SYS_FORK && kernel_execution_is_outermost()) {
         struct fork_cow_reclaim_state *state =
             &((struct sched_task_object *)parent)->fork_cow_reclaim;

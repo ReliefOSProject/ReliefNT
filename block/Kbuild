@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # Objects are owned by this directory; child modules own their own lists.
-obj-y := bdev.o fops.o ioctl.o blk-flush.o bio.o blk-mq.o blk-merge.o genhd.o blk-sysfs.o core/ device/ install/ partitions/
+obj-y := core/ device/ install/ partition/
 
 include $(srctree)/scripts/Makefile.module

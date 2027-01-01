@@ -1,5 +1,4 @@
 /* Generation-checked kernel handles. Objects never move when the table grows. */
-#include <linux/spinlock.h>
 #include <reliefnt/object.h>
 #include <reliefnt/console.h>
 #include <reliefnt/heap.h>
@@ -41,7 +40,7 @@ void kernel_object_table_init(struct kernel_object_table *table)
     if (!table) return;
     /* Initialization is only valid for an unpublished, uninitialized table. */
     *table = (struct kernel_object_table){.capacity = KERNEL_OBJECT_MAX};
-    raw_spin_lock_init(&table->lock);
+    kernel_spin_init(&table->lock);
     for (uint32_t i = 0; i < KERNEL_OBJECT_MAX; ++i)
         table->generations[i] = 1;
 }
@@ -64,7 +63,7 @@ uint32_t kernel_object_insert(struct kernel_object_table *table, void *object,
     if (!table || !object || type == KERNEL_OBJECT_NONE) return KERNEL_HANDLE_INVALID;
     for (;;) {
         uint64_t flags;
-        raw_spin_lock_irqsave(&table->lock, flags);
+        kernel_spin_lock_irqsave(&table->lock, &flags);
         uint32_t capacity = table->capacity;
         for (uint32_t i = 0; i < capacity; ++i) {
             struct kernel_object_slot slot = read_slot(table, i);
@@ -74,10 +73,10 @@ uint32_t kernel_object_insert(struct kernel_object_table *table, void *object,
             slot.type = (uint16_t)type;
             write_slot(table, i, slot);
             uint32_t handle = make_handle(i, slot.generation);
-            raw_spin_unlock_irqrestore(&table->lock, flags);
+            kernel_spin_unlock_irqrestore(&table->lock, flags);
             return handle;
         }
-        raw_spin_unlock_irqrestore(&table->lock, flags);
+        kernel_spin_unlock_irqrestore(&table->lock, flags);
         if (capacity == KERNEL_OBJECT_HANDLE_SLOTS) return KERNEL_HANDLE_INVALID;
         uint32_t grown = capacity * 2u;
         if (grown > KERNEL_OBJECT_HANDLE_SLOTS) grown = KERNEL_OBJECT_HANDLE_SLOTS;
@@ -85,7 +84,7 @@ uint32_t kernel_object_insert(struct kernel_object_table *table, void *object,
         if (!replacement) return KERNEL_HANDLE_INVALID;
         for (uint32_t i = 0; i < grown; ++i)
             replacement[i] = (struct kernel_object_slot){.generation = 1};
-        raw_spin_lock_irqsave(&table->lock, flags);
+        kernel_spin_lock_irqsave(&table->lock, &flags);
         struct kernel_object_slot *old = NULL;
         if (table->capacity == capacity) {
             for (uint32_t i = 0; i < capacity; ++i) replacement[i] = read_slot(table, i);
@@ -94,7 +93,7 @@ uint32_t kernel_object_insert(struct kernel_object_table *table, void *object,
             table->capacity = grown;
             replacement = NULL;
         }
-        raw_spin_unlock_irqrestore(&table->lock, flags);
+        kernel_spin_unlock_irqrestore(&table->lock, flags);
         kernel_free(old);
         kernel_free(replacement);
     }
@@ -107,13 +106,13 @@ void *kernel_object_lookup(struct kernel_object_table *table, uint32_t handle,
     if (!table || !handle) return NULL;
     uint64_t flags;
     void *object = NULL;
-    raw_spin_lock_irqsave(&table->lock, flags);
+    kernel_spin_lock_irqsave(&table->lock, &flags);
     if (index < table->capacity) {
         struct kernel_object_slot slot = read_slot(table, index);
         if (slot.generation == (uint16_t)(handle >> 16) &&
             (type == KERNEL_OBJECT_NONE || slot.type == (uint16_t)type)) object = slot.object;
     }
-    raw_spin_unlock_irqrestore(&table->lock, flags);
+    kernel_spin_unlock_irqrestore(&table->lock, flags);
     return object;
 }
 
@@ -124,7 +123,7 @@ int kernel_object_remove(struct kernel_object_table *table, uint32_t handle,
     if (object) *object = NULL;
     if (!table || !handle) return -1;
     uint64_t flags;
-    raw_spin_lock_irqsave(&table->lock, flags);
+    kernel_spin_lock_irqsave(&table->lock, &flags);
     if (index < table->capacity) {
         struct kernel_object_slot slot = read_slot(table, index);
         if (slot.object && slot.generation == (uint16_t)(handle >> 16) &&
@@ -133,10 +132,10 @@ int kernel_object_remove(struct kernel_object_table *table, uint32_t handle,
             slot.object = NULL;
             slot.type = KERNEL_OBJECT_NONE;
             write_slot(table, index, slot);
-            raw_spin_unlock_irqrestore(&table->lock, flags);
+            kernel_spin_unlock_irqrestore(&table->lock, flags);
             return 0;
         }
     }
-    raw_spin_unlock_irqrestore(&table->lock, flags);
+    kernel_spin_unlock_irqrestore(&table->lock, flags);
     return -1;
 }

@@ -1,5 +1,0 @@
-# SPDX-License-Identifier: Apache-2.0
-obj-$(CONFIG_I2C_I801) += i2c-i801.o
-obj-$(CONFIG_I2C_DESIGNWARE_CORE) += i2c-designware-common.o i2c-designware-master.o
-obj-$(CONFIG_I2C_DESIGNWARE_PLATFORM) += i2c-designware-platdrv.o
-include $(srctree)/scripts/Makefile.module

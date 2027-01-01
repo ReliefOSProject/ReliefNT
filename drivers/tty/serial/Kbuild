@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-obj-$(CONFIG_SERIAL_CORE) += serial_core.o serial_base_bus.o serial_port.o
-obj-$(CONFIG_SERIAL_8250) += earlycon.o 8250/
+obj-$(CONFIG_SERIAL_8250) += serial.o
+serial-y := serial_main.o module.o
 
 include $(srctree)/scripts/Makefile.module

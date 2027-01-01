@@ -1,20 +1,15 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include <reliefnt/devpts.h>
 #include <reliefnt/heap.h>
-#include <linux/cred.h>
-#include <linux/devpts_fs.h>
-#include <linux/err.h>
-#include <linux/idr.h>
-#include <linux/tty.h>
-#include <reliefnt/syscall_internal.h>
+#include <reliefnt/pty.h>
 #include <reliefnt/sched.h>
 #include <linux/errno.h>
 #include <linux/mount.h>
 #include <linux/stat.h>
-#include <linux/sprintf.h>
 #include <linux/statfs.h>
 #include "../vfs/mount_internal.h"
 
+#define DEVPTS_LIMIT (1u << 20)
 #define DEVPTS_ROOT_INO 1u
 #define DEVPTS_PTMX_INO 2u
 
@@ -23,26 +18,20 @@ struct devpts_options {
     bool set_uid, set_gid;
 };
 
-struct pts_fs_info;
+struct devpts_instance;
 struct devpts_inode {
-    struct pts_fs_info *instance;
+    struct devpts_instance *instance;
     struct devpts_inode *next;
     uint64_t ino, references;
-    uint32_t number, generation;
-    struct path path;
+    uint32_t number, pty_id, generation;
     bool linked;
     struct reliefos_permissions permissions;
 };
 
-struct pts_fs_info {
+struct devpts_instance {
     struct devpts_inode root, ptmx, *slaves;
     struct devpts_options options;
-    uint64_t references, flags, device;
-    struct ida allocated_ptys;
-    struct path root_path;
-    unsigned int users;
-    uint32_t generation;
-    bool reserve;
+    uint64_t references, next_inode, flags, device;
     uint32_t identity;
 };
 
@@ -106,7 +95,7 @@ static int devpts_parse(const char *text, struct devpts_options *options)
             bool ptmxmode = length == 8 && !__builtin_memcmp(text, "ptmxmode", 8);
             bool maximum = length == 3 && !__builtin_memcmp(text, "max", 3);
             if (!uid && !gid && !mode && !ptmxmode && !maximum) return -EINVAL;
-            uint32_t limit = mode || ptmxmode ? 07777u : maximum ? NR_UNIX98_PTY_MAX : UINT32_MAX - 1u;
+            uint32_t limit = mode || ptmxmode ? 07777u : maximum ? DEVPTS_LIMIT : UINT32_MAX - 1u;
             int rc = devpts_unsigned(equals + 1, end, mode || ptmxmode ? 8 : 10, limit, &value);
             if (rc) return rc;
             if (uid) { options->uid = value; options->set_uid = true; }
@@ -128,17 +117,18 @@ static void devpts_node(const struct devpts_inode *inode, struct storage_node *o
     *out = (struct storage_node){
         .type = root ? RELIEFOS_FS_TYPE_DIR : RELIEFOS_FS_TYPE_DEVICE,
         .flags = STORAGE_NODE_FLAG_DEVPTS | (root ? 0 : STORAGE_NODE_FLAG_RDEV | STORAGE_NODE_FLAG_DEV_NODE),
-        .first_cluster = inode->number,
+        .first_cluster = inode->pty_id,
         .volume_id = inode->generation,
         .mount_generation = inode->instance->identity,
         .entry_id = inode->ino,
     };
+    if (inode->pty_id) out->flags |= STORAGE_NODE_FLAG_PTY;
 }
 
 /** @brief Resolve only identities owned by this instance, including unlinked pins.
  * @param instance Borrowed backend. @param node Borrowed metadata.
  * @return Borrowed inode or NULL for stale/foreign metadata. */
-static struct devpts_inode *devpts_find(struct pts_fs_info *instance,
+static struct devpts_inode *devpts_find(struct devpts_instance *instance,
                                        const struct storage_node *node)
 {
     if (!node || !(node->flags & STORAGE_NODE_FLAG_DEVPTS) ||
@@ -146,7 +136,7 @@ static struct devpts_inode *devpts_find(struct pts_fs_info *instance,
     if (node->entry_id == DEVPTS_ROOT_INO) return &instance->root;
     if (node->entry_id == DEVPTS_PTMX_INO) return &instance->ptmx;
     for (struct devpts_inode *inode = instance->slaves; inode; inode = inode->next) {
-        if (inode->ino == node->entry_id && inode->number == node->first_cluster &&
+        if (inode->ino == node->entry_id && inode->pty_id == node->first_cluster &&
             inode->generation == node->volume_id) return inode;
     }
     return NULL;
@@ -154,25 +144,32 @@ static struct devpts_inode *devpts_find(struct pts_fs_info *instance,
 
 /** @brief Drop a mount or slave's instance reference under execution ownership.
  * @param instance Owned reference, freed after its last inode and mount retire. */
-static void pts_fs_info_put(struct pts_fs_info *instance)
+static void devpts_instance_put(struct devpts_instance *instance)
 {
-    if (!--instance->references) {
-        ida_destroy(&instance->allocated_ptys);
-        kernel_free(instance);
-    }
+    if (!--instance->references) kernel_free(instance);
 }
 
-/** @brief Release a slave inode and its owning filesystem reference.
- * @param inode Owned slave pin. The dentry may outlive both endpoints. */
+/** @brief Consume a slave inode reference and its final PTY/instance pins.
+ * @param inode Owned slave pin. Internal session identity survives until here. */
 static void devpts_inode_put(struct devpts_inode *inode)
 {
     if (--inode->references) return;
-    struct pts_fs_info *instance = inode->instance;
+    struct devpts_instance *instance = inode->instance;
     struct devpts_inode **link = &instance->slaves;
     while (*link != inode) link = &(*link)->next;
     *link = inode->next;
+    pty_transfer_put(inode->pty_id, TASK_PTY_ENDPOINT_SLAVE);
     kernel_free(inode);
-    pts_fs_info_put(instance);
+    devpts_instance_put(instance);
+}
+
+/** @brief Remove the slave name when its last master hangs up.
+ * @param binding Owned publication pin, consumed exactly once by PTY core. */
+static void devpts_hangup(void *binding)
+{
+    struct devpts_inode *inode = binding;
+    inode->linked = false;
+    devpts_inode_put(inode);
 }
 
 /** @brief Lookup one currently published child in an execution-owned instance.
@@ -182,7 +179,7 @@ static void devpts_inode_put(struct devpts_inode *inode)
 static int devpts_lookup(void *context, const struct storage_node *parent,
                           const char *name, struct storage_node *out)
 {
-    struct pts_fs_info *instance = context;
+    struct devpts_instance *instance = context;
     if (devpts_find(instance, parent) != &instance->root) return -ENOTDIR;
     if (!__builtin_strcmp(name, "ptmx")) {
         devpts_node(&instance->ptmx, out);
@@ -191,7 +188,7 @@ static int devpts_lookup(void *context, const struct storage_node *parent,
     uint32_t number;
     size_t length = __builtin_strlen(name);
     if ((length > 1 && name[0] == '0') ||
-        devpts_unsigned(name, name + length, 10, NR_UNIX98_PTY_MAX - 1, &number)) return -ENOENT;
+        devpts_unsigned(name, name + length, 10, DEVPTS_LIMIT - 1, &number)) return -ENOENT;
     for (struct devpts_inode *inode = instance->slaves; inode; inode = inode->next) {
         if (inode->number == number && inode->linked) {
             devpts_node(inode, out);
@@ -209,7 +206,7 @@ static int devpts_retain(void *context, const struct storage_node *node, void **
 {
     struct devpts_inode *inode = devpts_find(context, node);
     if (!inode) return -ENOENT;
-    if (inode->ino > DEVPTS_PTMX_INO) ++inode->references;
+    if (inode->pty_id) ++inode->references;
     *pin = inode;
     return 0;
 }
@@ -217,12 +214,12 @@ static int devpts_retain(void *context, const struct storage_node *node, void **
 /** @brief Consume a native inode pin after its final dentry retires.
  * @param context Borrowed backend. @param node Borrowed metadata.
  * @param pin Owned pin returned by retain. Root/ptmx live in the mount. */
-static void devpts_release_inode(void *context, const struct storage_node *node, void *pin)
+static void devpts_release(void *context, const struct storage_node *node, void *pin)
 {
     (void)context;
     (void)node;
     struct devpts_inode *inode = pin;
-    if (inode->ino > DEVPTS_PTMX_INO) devpts_inode_put(inode);
+    if (inode->pty_id) devpts_inode_put(inode);
 }
 
 /** @brief Compare immutable per-instance inode identities.
@@ -239,14 +236,14 @@ static bool devpts_same(void *context, const struct storage_node *left,
  * @param context Owned backend mount reference after all VFS pins retire. */
 static void devpts_destroy(void *context)
 {
-    pts_fs_info_put(context);
+    devpts_instance_put(context);
 }
 
 /** @brief Read/update inode permissions after the caller's DAC authorization.
  * @param context Borrowed backend. @param path Borrowed retained inode.
  * @param value Read result or new metadata. @param write Select update.
  * @return Zero or negative ENOENT. Requires execution ownership. */
-static int devpts_permissions(void *context, const struct path *path,
+static int devpts_permissions(void *context, const struct vfs_path *path,
                                struct reliefos_permissions *value, bool write)
 {
     struct devpts_inode *inode = devpts_find(context, vfs_path_node(path));
@@ -259,32 +256,57 @@ static int devpts_permissions(void *context, const struct path *path,
 /** @brief Return stable metadata and instance-local Linux device identity.
  * @param context Borrowed backend. @param path Retained actual inode.
  * @param out Writable stat output. @return Zero or negative ENOENT. */
-static int devpts_getattr(void *context, const struct path *path, struct kstat *out)
+static int devpts_getattr(void *context, const struct vfs_path *path, struct linux_stat_abi *out)
 {
-    struct pts_fs_info *instance = context;
+    struct devpts_instance *instance = context;
     struct devpts_inode *inode = devpts_find(instance, vfs_path_node(path));
     if (!inode) return -ENOENT;
     bool root = inode == &instance->root;
-    *out = (struct kstat){
-        .dev = new_decode_dev(instance->device), .ino = inode->ino,
-        .nlink = root ? 2 : inode->linked ? 1 : 0,
-        .mode = (root ? S_IFDIR : S_IFCHR) | inode->permissions.mode,
-        .uid.val = inode->permissions.uid, .gid.val = inode->permissions.gid,
-        .rdev = root ? 0 : inode->ino > DEVPTS_PTMX_INO ? MKDEV(136, inode->number) : MKDEV(5, 2),
-        .blksize = 1024,
+    *out = (struct linux_stat_abi){
+        .st_dev = instance->device, .st_ino = inode->ino,
+        .st_nlink = root ? 2 : inode->linked ? 1 : 0,
+        .st_mode = (root ? LINUX_S_IFDIR : LINUX_S_IFCHR) | inode->permissions.mode,
+        .st_uid = inode->permissions.uid, .st_gid = inode->permissions.gid,
+        .st_rdev = root ? 0 : inode->pty_id ? devpts_device(136, inode->number) : devpts_device(5, 2),
+        .st_blksize = 1024,
     };
     return 0;
 }
 
-/** @brief Report the devpts magic and superblock identity.
+/** @brief Check whether a slave still reserves an index and PTY quota.
+ * @param inode Borrowed slave with its own session transfer pin.
+ * @return True while published or held by an endpoint/controlling attachment.
+ * Retained path metadata alone keeps internal identity alive and permits public
+ * index reuse after hangup. Execution ownership stabilizes the reference scan. */
+static bool devpts_reserved(const struct devpts_inode *inode)
+{
+    return inode->linked || sched_pty_reference_count(inode->pty_id) > 1;
+}
+
+/** @brief Count sessions reserving this instance's max quota.
+ * @param instance Borrowed backend under execution ownership.
+ * @return Published sessions plus hung-up sessions with live endpoints. */
+static uint32_t devpts_allocated(const struct devpts_instance *instance)
+{
+    uint32_t count = 0;
+    for (const struct devpts_inode *inode = instance->slaves; inode; inode = inode->next)
+        if (devpts_reserved(inode)) ++count;
+    return count;
+}
+
+/** @brief Report the devpts magic and currently reserved PTY quota.
  * @param context Borrowed backend. @param node Borrowed identity.
  * @param out Writable statfs result. @return Zero or negative ENOENT. */
-static int devpts_statfs(void *context, const struct storage_node *node, struct kstatfs *out)
+static int devpts_statfs(void *context, const struct storage_node *node, struct linux_statfs_abi *out)
 {
-    struct pts_fs_info *instance = context;
+    struct devpts_instance *instance = context;
     if (!devpts_find(instance, node)) return -ENOENT;
-    *out = (struct kstatfs){.f_type = 0x1cd1, .f_bsize = 4096, .f_namelen = 255};
-    out->f_fsid.val[0] = (int32_t)instance->identity;
+    *out = (struct linux_statfs_abi){.f_type = 0x1cd1, .f_bsize = 1024,
+        .f_files = instance->options.maximum, .f_namelen = 255};
+    uint32_t allocated = devpts_allocated(instance);
+    out->f_ffree = allocated < instance->options.maximum ?
+        instance->options.maximum - allocated : 0;
+    out->f_fsid[0] = (int32_t)instance->identity;
     return 0;
 }
 
@@ -297,7 +319,7 @@ static int devpts_readdir(void *context, const struct storage_node *node, uint64
                            struct reliefos_dir_entry *entry, uint64_t flags)
 {
     (void)flags;
-    struct pts_fs_info *instance = context;
+    struct devpts_instance *instance = context;
     if (devpts_find(instance, node) != &instance->root) return -ENOTDIR;
     struct devpts_inode *next = NULL;
     if (*cursor < DEVPTS_PTMX_INO) next = &instance->ptmx;
@@ -321,7 +343,7 @@ static int devpts_readdir(void *context, const struct storage_node *node, uint64
  * @param context Borrowed instance. @return Shared policy flags. */
 static uint64_t devpts_flags(void *context)
 {
-    return ((struct pts_fs_info *)context)->flags;
+    return ((struct devpts_instance *)context)->flags;
 }
 
 /** @brief Atomically change options and shared mount policy.
@@ -331,8 +353,8 @@ static uint64_t devpts_flags(void *context)
  * Execution ownership is required. */
 static int devpts_remount(void *context, uint64_t flags, const char *options)
 {
-    struct pts_fs_info *instance = context;
-    struct devpts_options candidate = {.mode = 0600, .maximum = NR_UNIX98_PTY_MAX};
+    struct devpts_instance *instance = context;
+    struct devpts_options candidate = {.mode = 0600, .maximum = DEVPTS_LIMIT};
     int rc = devpts_parse(options, &candidate);
     if (rc) return rc;
     instance->options = candidate;
@@ -342,7 +364,7 @@ static int devpts_remount(void *context, uint64_t flags, const char *options)
 }
 
 static const struct vfs_backend_ops devpts_ops = {
-    .lookup = devpts_lookup, .retain = devpts_retain, .release = devpts_release_inode,
+    .lookup = devpts_lookup, .retain = devpts_retain, .release = devpts_release,
     .same_node = devpts_same, .destroy = devpts_destroy,
     .permissions = devpts_permissions, .getattr = devpts_getattr,
     .statfs = devpts_statfs, .readdir = devpts_readdir,
@@ -355,22 +377,20 @@ static const struct vfs_backend_ops devpts_ops = {
  * @param gid Root/ptmx GID. @param out Owned detached mount output.
  * @return Zero or negative errno with complete rollback. Execution-owned. */
 int devpts_create_vfs_mount(const char *source, uint64_t flags, const char *options,
-                            uint32_t uid, uint32_t gid, struct mount **out)
+                            uint32_t uid, uint32_t gid, struct vfs_mount **out)
 {
     if (!out) return -EINVAL;
     *out = NULL;
     if (flags & ~(VFS_MOUNT_POLICY_MASK | VFS_SUPER_POLICY_MASK | MS_STRICTATIME)) return -EOPNOTSUPP;
-    struct devpts_options parsed = {.mode = 0600, .maximum = NR_UNIX98_PTY_MAX};
+    struct devpts_options parsed = {.mode = 0600, .maximum = DEVPTS_LIMIT};
     int rc = devpts_parse(options, &parsed);
     if (rc) return rc;
-    if (devpts_next_instance >= NR_UNIX98_PTY_MAX - 0x10000u - 1u) return -ENOSPC;
-    struct pts_fs_info *instance = kernel_malloc(sizeof(*instance));
+    if (devpts_next_instance >= DEVPTS_LIMIT - 0x10000u - 1u) return -ENOSPC;
+    struct devpts_instance *instance = kernel_malloc(sizeof(*instance));
     if (!instance) return -ENOMEM;
-    *instance = (struct pts_fs_info){.options = parsed, .references = 1,
-        .flags = flags & VFS_SUPER_POLICY_MASK,
+    *instance = (struct devpts_instance){.options = parsed, .references = 1,
+        .next_inode = 3, .flags = flags & VFS_SUPER_POLICY_MASK,
         .identity = ++devpts_next_instance};
-    ida_init(&instance->allocated_ptys);
-    instance->reserve = !sched_current_task() || !sched_current_task()->user_ns;
     instance->device = devpts_device(0, instance->identity + 0x10000u);
     instance->root = (struct devpts_inode){.instance = instance, .ino = DEVPTS_ROOT_INO,
         .linked = true, .permissions = {0755, uid, gid}};
@@ -379,7 +399,7 @@ int devpts_create_vfs_mount(const char *source, uint64_t flags, const char *opti
     struct storage_node root;
     devpts_node(&instance->root, &root);
     rc = vfs_mount_new(&devpts_ops, instance, NULL, &root, out);
-    if (rc) { pts_fs_info_put(instance); return rc; }
+    if (rc) { devpts_instance_put(instance); return rc; }
     rc = vfs_mount_set_flags(*out, flags & ~VFS_SUPER_POLICY_MASK);
     if (!rc) rc = vfs_mount_describe(*out, source && *source ? source : "devpts", "devpts", instance->device);
     if (rc) { vfs_mount_put(*out); *out = NULL; }
@@ -390,144 +410,93 @@ int devpts_create_vfs_mount(const char *source, uint64_t flags, const char *opti
  * @param device Borrowed actual device. @param root Borrowed caller root.
  * @param out Owned ptmx path, empty on failure.
  * @return Zero or negative errno. Requires execution ownership. */
-static int devpts_resolve_ptmx(const struct path *device, const struct path *root,
-                        struct path *out)
+int devpts_resolve_ptmx(const struct vfs_path *device, const struct vfs_path *root,
+                        struct vfs_path *out)
 {
     if (!out) return -EINVAL;
-    *out = (struct path){0};
+    *out = (struct vfs_path){0};
     if (!vfs_path_node(device)) return -ENODEV;
-    if (real_mount(device->mnt)->ops == &devpts_ops) {
-        struct pts_fs_info *instance = vfs_path_context(device);
+    if (device->mount->ops == &devpts_ops) {
+        struct devpts_instance *instance = vfs_path_context(device);
         if (devpts_find(instance, vfs_path_node(device)) != &instance->ptmx) return -ENODEV;
         vfs_path_get(device, out);
         return 0;
     }
-    struct mnt_namespace *ns = vfs_path_namespace(device);
+    struct vfs_namespace *ns = vfs_path_namespace(device);
     if (!ns || !vfs_path_node(root)) return -ENODEV;
-    struct path parent = {0};
+    struct vfs_path parent = {0};
     vfs_path_get(device, &parent);
     vfs_path_parent(root, &parent);
     int rc = vfs_path_lookup(ns, root, &parent, "pts/ptmx", VFS_LOOKUP_FOLLOW, out);
     vfs_path_put(&parent);
     if (rc) return rc;
-    if (real_mount(out->mnt)->ops == &devpts_ops) {
-        struct pts_fs_info *instance = vfs_path_context(out);
+    if (out->mount->ops == &devpts_ops) {
+        struct devpts_instance *instance = vfs_path_context(out);
         if (devpts_find(instance, vfs_path_node(out)) == &instance->ptmx) return 0;
     }
     vfs_path_put(out);
     return -ENODEV;
 }
 
-static unsigned int pty_count;
-static unsigned int pty_limit = NR_UNIX98_PTY_DEFAULT;
-static unsigned int pty_reserve = NR_UNIX98_PTY_RESERVE;
-
-/** @brief Pin the devpts instance selected by the opened multiplexor. */
-struct pts_fs_info *devpts_acquire(struct file *file)
+/** @brief Allocate the first free instance-local index and bind a new session.
+ * @param ptmx Borrowed authorized multiplexor. @param owner_pid Session owner.
+ * @param uid Default slave UID. @param gid Default slave GID.
+ * @param out Internal ID, zero on failure.
+ * @return Zero or negative errno, rolling back all pins on failure.
+ * Execution ownership serializes numbering, publication and callback delivery. */
+int devpts_new_pty(const struct vfs_path *ptmx, uint32_t owner_pid,
+                    uint32_t uid, uint32_t gid, uint32_t *out)
 {
-    struct task_struct *task = sched_current_task();
-    if (!task) return ERR_PTR(-ENODEV);
-    struct task_file *opened = task_file_from_filp(file);
-    struct path ptmx = {0};
-    int rc = devpts_resolve_ptmx(&opened->filp.f_path, &sched_task_paths(task)->root, &ptmx);
-    if (rc) return ERR_PTR(rc);
-    struct pts_fs_info *fsi = vfs_path_context(&ptmx);
-    if (!fsi->users) {
-        struct path root = { .mnt = ptmx.mnt, .dentry = ptmx.dentry->parent };
-        if (!root.dentry || root.dentry->backend_pin != &fsi->root) {
-            vfs_path_put(&ptmx);
-            return ERR_PTR(-ENODEV);
+    if (!out) return -EINVAL;
+    *out = 0;
+    if (!vfs_path_node(ptmx) || ptmx->mount->ops != &devpts_ops) return -ENODEV;
+    struct devpts_instance *instance = vfs_path_context(ptmx);
+    if (devpts_find(instance, vfs_path_node(ptmx)) != &instance->ptmx) return -ENODEV;
+    if (devpts_allocated(instance) >= instance->options.maximum || instance->next_inode == UINT64_MAX) return -ENOSPC;
+    uint32_t number = 0;
+    /* Endpoint references reserve indices after unlink, metadata-only pins do not. */
+    for (;;) {
+        bool used = false;
+        for (struct devpts_inode *old = instance->slaves; old; old = old->next) {
+            if (old->number == number && devpts_reserved(old)) { used = true; break; }
         }
-        vfs_path_get(&root, &fsi->root_path);
+        if (!used) break;
+        if (++number == DEVPTS_LIMIT) return -ENOSPC;
     }
-    ++fsi->users;
-    ++fsi->references;
-    vfs_path_put(&ptmx);
-    return fsi;
-}
-
-/** @brief Drop a multiplexor's filesystem reference after releasing its index. */
-void devpts_release(struct pts_fs_info *fsi)
-{
-    if (!--fsi->users) vfs_path_put(&fsi->root_path);
-    pts_fs_info_put(fsi);
-}
-
-/** @brief Pin the matching mount of the slave, even across lazy unmount. */
-struct vfsmount *devpts_mntget(struct file *file, struct pts_fs_info *fsi)
-{
-    struct path *opened = &task_file_from_filp(file)->filp.f_path;
-    struct mount *mount = real_mount(fsi->root_path.mnt);
-    if (real_mount(opened->mnt) && real_mount(opened->mnt)->ops == &devpts_ops && vfs_path_context(opened) == fsi)
-        mount = real_mount(opened->mnt);
-    return mntget(&mount->mnt);
-}
-
-/** @brief Charge one PTY and allocate the lowest free minor in this instance. */
-int devpts_new_index(struct pts_fs_info *fsi)
-{
-    unsigned int reserved = fsi->reserve ? 0 : pty_reserve;
-    if (pty_limit <= reserved || pty_count + 1 >= pty_limit - reserved ||
-        !fsi->options.maximum) return -ENOSPC;
-    int index = ida_alloc_max(&fsi->allocated_ptys, fsi->options.maximum - 1, GFP_KERNEL);
-    if (index >= 0) ++pty_count;
-    return index;
-}
-
-/** @brief Return the reserved minor after both TTY endpoints have closed. */
-void devpts_kill_index(struct pts_fs_info *fsi, int index)
-{
-    ida_free(&fsi->allocated_ptys, index);
-    --pty_count;
-}
-
-/** @brief Publish one slave with the mount's mode and the opener's filesystem IDs. */
-struct dentry *devpts_pty_new(struct pts_fs_info *fsi, int index, void *priv)
-{
     struct devpts_inode *inode = kernel_malloc(sizeof(*inode));
-    if (!inode) return ERR_PTR(-ENOMEM);
-    *inode = (struct devpts_inode){
-        .instance = fsi, .ino = 3u + index, .references = 1, .number = index,
-        .generation = ++fsi->generation, .linked = true,
-        .permissions = { fsi->options.mode,
-            fsi->options.set_uid ? fsi->options.uid : __kuid_val(current_fsuid()),
-            fsi->options.set_gid ? fsi->options.gid : __kgid_val(current_fsgid()) },
-        .next = fsi->slaves,
-    };
-    fsi->slaves = inode;
-    ++fsi->references;
-    char name[16];
-    snprintf(name, sizeof(name), "%d", index);
+    if (!inode) return -ENOMEM;
+    int32_t id = pty_create(owner_pid);
+    if (id < 0) { kernel_free(inode); return id; }
     struct storage_node node;
-    devpts_node(inode, &node);
-    int rc = vfs_bind_child(&fsi->root_path, name, &node, &inode->path);
-    if (rc) {
-        devpts_inode_put(inode);
-        return ERR_PTR(rc);
-    }
-    struct dentry *dentry = inode->path.dentry;
-    dentry->d_fsdata = priv;
-    devpts_inode_put(inode);
-    return dentry;
+    int rc = pty_get_node((uint32_t)id, &node);
+    if (!rc) rc = pty_transfer_get((uint32_t)id, TASK_PTY_ENDPOINT_SLAVE);
+    if (rc) { (void)pty_destroy(owner_pid, (uint32_t)id); kernel_free(inode); return rc; }
+    *inode = (struct devpts_inode){.instance = instance, .ino = instance->next_inode++,
+        .references = 1, .number = number, .pty_id = (uint32_t)id,
+        .generation = node.volume_id, .linked = true,
+        .permissions = {instance->options.mode,
+            instance->options.set_uid ? instance->options.uid : uid,
+            instance->options.set_gid ? instance->options.gid : gid},
+        .next = instance->slaves};
+    instance->slaves = inode;
+    ++instance->references;
+    rc = pty_bind_devpts((uint32_t)id, number, inode, devpts_hangup);
+    if (rc) { devpts_inode_put(inode); (void)pty_destroy(owner_pid, (uint32_t)id); return rc; }
+    *out = (uint32_t)id;
+    return 0;
 }
 
-/** @brief Resolve an open slave by retained inode identity, including bind aliases. */
-void *devpts_get_priv(struct dentry *dentry)
+/** @brief Resolve a live slave using its retained instance/inode/generation.
+ * @param path Borrowed actual slave. @param out Internal session ID output.
+ * @return Zero or negative ENODEV/EIO. Requires execution ownership. */
+int devpts_slave_pty(const struct vfs_path *path, uint32_t *out)
 {
-    if (!dentry || !(dentry->node.flags & STORAGE_NODE_FLAG_DEVPTS)) return NULL;
-    struct devpts_inode *inode = dentry->backend_pin;
-    if (!inode || !inode->linked || !inode->path.dentry) return NULL;
-    return inode->path.dentry->d_fsdata;
-}
-
-/** @brief Unpublish on last master close while retaining metadata for open files. */
-void devpts_pty_kill(struct dentry *dentry)
-{
-    struct devpts_inode *inode = dentry->backend_pin;
-    struct path path = inode->path;
-    inode->path = (struct path){0};
-    inode->linked = false;
-    dentry->d_fsdata = NULL;
-    dentry->disconnected = true;
-    vfs_path_put(&path);
+    if (!out) return -EINVAL;
+    *out = 0;
+    if (!vfs_path_node(path) || path->mount->ops != &devpts_ops) return -ENODEV;
+    struct devpts_inode *inode = devpts_find(vfs_path_context(path), vfs_path_node(path));
+    if (!inode || !inode->pty_id) return -ENODEV;
+    if (!inode->linked || !pty_is_active(inode->pty_id)) return -EIO;
+    *out = inode->pty_id;
+    return 0;
 }

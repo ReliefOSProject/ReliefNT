@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 */
-#include "../partitions/internal.h"
+#include "../partition/internal.h"
 #include <reliefnt/proc_stats.h>
 
 /** @brief Emit one Linux partition or completed-I/O statistics row.

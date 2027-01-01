@@ -3,7 +3,7 @@
 #define RELIEFNT_LANDLOCK_INTERNAL_H
 #include <reliefnt/landlock.h>
 
-struct landlock_rule { struct path object; uint64_t access; };
+struct landlock_rule { struct vfs_path object; uint64_t access; };
 struct landlock_ruleset {
     uint64_t handled;
     size_t count, capacity;
@@ -27,10 +27,10 @@ void landlock_ruleset_free(struct landlock_ruleset *ruleset);
  * @param path Retained real inode, borrowed until its reference is acquired.
  * @param access Validated nonempty allowed mask within handled rights.
  * @return Zero or negative validation/allocation errno. */
-int landlock_ruleset_add(struct landlock_ruleset *ruleset, const struct path *path, uint64_t access);
+int landlock_ruleset_add(struct landlock_ruleset *ruleset, const struct vfs_path *path, uint64_t access);
 /** @brief Publish an immutable snapshot as another restriction on this thread.
  * @param task Execution-owned caller with one owned old domain reference.
  * @param ruleset Borrowed mutable ruleset. Subsequent additions affect future installs.
  * @return Zero, ENOMEM or E2BIG at Linux's sixteen-layer limit. Atomic on failure. */
-int landlock_restrict(struct task_struct *task, const struct landlock_ruleset *ruleset);
+int landlock_restrict(struct task *task, const struct landlock_ruleset *ruleset);
 #endif

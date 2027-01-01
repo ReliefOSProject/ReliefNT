@@ -1,15 +1,15 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 /* Fatal diagnostics use the current TTY or a black framebuffer text console.
  * No allocator, scheduler lock, console lock or GPU lock is used after claim. */
-#include <reliefnt/pstore.h>
 #include <reliefnt/bugcheck.h>
 #include <reliefnt/console.h>
-#include <asm/apic.h>
+#include <reliefnt/apic.h>
+#include <reliefnt/pstore.h>
 #include <reliefnt/sched.h>
 #include <reliefnt/smp.h>
 #include <reliefnt/time.h>
 #include <generated/build_info.h>
-#include <linux/io.h>
+#include "../arch/x86_64/port.h"
 
 static volatile int g_bugcheck_active;
 static volatile uint32_t g_bugcheck_parked[SMP_MAX_CPUS];
@@ -269,7 +269,7 @@ static void collect_bugcheck_info(struct bugcheck_info *info)
     info->ticks = time_ticks();
     info->uptime_ms = time_uptime_ms();
     info->pid = sched_current_pid();
-    const struct task_struct *task = sched_current_task();
+    const struct task *task = sched_current_task();
     const char *name = task && task->name ? task->name : "(none)";
     size_t index = 0;
     while (index + 1u < sizeof(info->task_name) && name[index]) {

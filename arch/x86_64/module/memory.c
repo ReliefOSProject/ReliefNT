@@ -1,14 +1,14 @@
 /* SPDX-License-Identifier: Apache-2.0 */
-#include <linux/spinlock.h>
 #include <reliefnt/module_memory.h>
 #include <reliefnt/heap.h>
+#include <reliefnt/lock.h>
 #include <reliefnt/mm.h>
 #include <reliefnt/paging.h>
 #include <linux/errno.h>
 
 #define MODULE_PAGE_SIZE 4096u
 static struct module_memory *regions;
-static DEFINE_RAW_SPINLOCK(regions_lock);
+static struct kernel_spinlock regions_lock=KERNEL_SPINLOCK_INIT;
 
 /** @brief Find and reserve an aligned virtual gap without running callbacks under lock.
  * @param memory Metadata allocated by caller; receives an owned list reservation.
@@ -19,18 +19,18 @@ static bool reserve_region(struct module_memory *memory,size_t alignment)
 {
     uintptr_t address=RELIEFNT_MODULE_BASE;
     struct module_memory **at=&regions;
-    raw_spin_lock(&regions_lock);
+    kernel_spin_lock(&regions_lock);
     for(;;) {
         if(address>UINTPTR_MAX-(alignment-1)) break;
         address=(address+alignment-1)&~(uintptr_t)(alignment-1);
         if(address>RELIEFNT_MODULE_END || memory->size>RELIEFNT_MODULE_END-address) break;
         if(!*at || (address<=(*at)->address && memory->size<=(*at)->address-address)) {
             memory->address=address; memory->next=*at; *at=memory;
-            raw_spin_unlock(&regions_lock); return true;
+            kernel_spin_unlock(&regions_lock); return true;
         }
         address=(*at)->address+(*at)->size; at=&(*at)->next;
     }
-    raw_spin_unlock(&regions_lock); return false;
+    kernel_spin_unlock(&regions_lock); return false;
 }
 /** @brief Unmap an exclusively owned/quiescent allocation before recycling its virtual reservation.
  * @param memory Owned allocation or NULL; execution and external users must already be drained.
@@ -44,11 +44,11 @@ void module_memory_free(struct module_memory *memory)
         mm_free_page(memory->pages[i]);
     }
     if(memory->address) {
-        raw_spin_lock(&regions_lock);
+        kernel_spin_lock(&regions_lock);
         struct module_memory **at=&regions;
         while(*at && *at!=memory) at=&(*at)->next;
         if(*at) *at=memory->next;
-        raw_spin_unlock(&regions_lock);
+        kernel_spin_unlock(&regions_lock);
     }
     kernel_free(memory->pages); kernel_free(memory->alias_flags); kernel_free(memory);
 }

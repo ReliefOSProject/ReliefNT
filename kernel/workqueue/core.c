@@ -1,620 +1,262 @@
 /* SPDX-License-Identifier: Apache-2.0 */
-#include <linux/workqueue.h>
-#include <asm/processor.h>
-#include <linux/module.h>
-#include <linux/wait.h>
-#include <linux/mutex.h>
-#include <linux/slab.h>
-#include <linux/sprintf.h>
-#include <linux/errno.h>
-#include <reliefnt/kthread.h>
+#include <reliefnt/workqueue.h>
 #include <reliefnt/lock.h>
-#include "internal.h"
+#include <reliefnt/module.h>
+#include <reliefnt/export.h>
+#include <reliefnt/heap.h>
+#include <reliefnt/sched.h>
+#include <reliefnt/smp.h>
+#include <reliefnt/time.h>
+#include <reliefnt/kthread.h>
+#include <linux/errno.h>
 
-/* A pending item's data word names a pool and a flush color. The low byte
- * belongs to workqueue flags, so each pool starts on a 256-byte boundary. */
-struct pool_workqueue {
-    struct workqueue_struct *wq;
-    int cpu;
-    unsigned int nr_active;
-} __attribute__((aligned(1 << WORK_STRUCT_PWQ_SHIFT)));
+enum { PENDING=1, RUNNING=2, CANCELLING=4, DISABLED=8 };
+static struct kernel_spinlock work_lock=KERNEL_SPINLOCK_INIT;
+static struct kernel_work *work_head;
+static uint64_t next_deadline=UINT64_MAX;
+static bool queued,notified;
 
-struct workqueue_struct {
-    char name[64];
-    unsigned int flags, max_active, work_color;
-    unsigned int nr_in_flight[WORK_NR_COLORS];
-    struct mutex flush_mutex;
-    struct pool_workqueue *pwq;
-    bool draining, destroying;
-};
-
-/* Everything used after the callback starts lives on its worker's stack.
- * In particular, a callback may free its containing object. */
-struct worker {
-    struct list_head entry;
-    struct work_struct *current_work;
-    work_func_t current_func;
-    struct pool_workqueue *current_pwq;
-    struct module *owner;
-    struct kthread *thread;
-    unsigned int cpu, color;
-};
-
-struct wq_barrier {
-    struct list_head entry;
-    struct work_struct *work;
-    struct worker *worker;
-    bool done;
-};
-
-static DEFINE_RAW_SPINLOCK(pool_lock);
-static LIST_HEAD(worklist);
-static LIST_HEAD(delayed_list);
-static LIST_HEAD(workers);
-static LIST_HEAD(barriers);
-static DECLARE_WAIT_QUEUE_HEAD(work_done);
-
-#define SYSTEM_WQ(symbol, label, attrs) \
-    static struct pool_workqueue symbol##_pools[NR_CPUS + 1]; \
-    static struct workqueue_struct symbol##_queue = { .name = label, .flags = (attrs), \
-        .max_active = WQ_DFL_ACTIVE, .pwq = symbol##_pools }; \
-    struct workqueue_struct *symbol = &symbol##_queue; \
-    EXPORT_SYMBOL(symbol)
-
-SYSTEM_WQ(system_wq, "events", 0);
-SYSTEM_WQ(system_highpri_wq, "events_highpri", WQ_HIGHPRI);
-SYSTEM_WQ(system_long_wq, "events_long", 0);
-SYSTEM_WQ(system_unbound_wq, "events_unbound", WQ_UNBOUND);
-SYSTEM_WQ(system_freezable_wq, "events_freezable", WQ_FREEZABLE);
-SYSTEM_WQ(system_power_efficient_wq, "events_power_efficient", WQ_POWER_EFFICIENT);
-SYSTEM_WQ(system_freezable_power_efficient_wq, "events_freezable_power_efficient",
-          WQ_FREEZABLE | WQ_POWER_EFFICIENT);
-
-static void init_pwqs(struct workqueue_struct *wq)
+/** @brief Publish the earliest deadline while work_lock stabilizes the list. */
+static void publish_queue(void)
 {
-    mutex_init(&wq->flush_mutex);
-    unsigned int first = wq->flags & WQ_UNBOUND ? WORK_CPU_UNBOUND : 0;
-    for (unsigned int cpu = first; cpu <= WORK_CPU_UNBOUND; ++cpu) {
-        struct pool_workqueue *pwq = &wq->pwq[cpu - first];
-        pwq->wq = wq;
-        pwq->cpu = cpu;
+    struct kernel_work *eligible=work_head;
+    while(eligible && (__atomic_load_n(&eligible->state,__ATOMIC_RELAXED)&RUNNING))
+        eligible=eligible->next;
+    __atomic_store_n(&next_deadline,eligible ? eligible->deadline : UINT64_MAX,__ATOMIC_RELEASE);
+    __atomic_store_n(&queued,eligible!=NULL,__ATOMIC_RELEASE);
+    if(!eligible || eligible->deadline>time_ticks())
+        __atomic_store_n(&notified,false,__ATOMIC_RELEASE);
+}
+/** @brief Remove one pending link under work_lock without dropping its pin.
+ * @param work Linked handle; its execution pin remains caller-owned. */
+static void unlink_work(struct kernel_work *work)
+{
+    struct kernel_work **at=&work_head;
+    while(*at && *at!=work)at=&(*at)->next;
+    if(*at)*at=work->next;
+    work->next=NULL;
+    __atomic_fetch_and(&work->state,~(uint32_t)PENDING,__ATOMIC_RELEASE);
+    publish_queue();
+}
+/** @brief Check the published earliest ready deadline without locking.
+ * @return True when queued work is due; no callback/reference changes. */
+bool kernel_workqueue_due(void)
+{
+    return __atomic_load_n(&queued,__ATOMIC_ACQUIRE) &&
+           __atomic_load_n(&next_deadline,__ATOMIC_ACQUIRE)<=time_ticks();
+}
+/** @brief Read the queue's earliest eligible deadline without claiming work.
+ * @return Absolute tick, or UINT64_MAX for an empty/entirely running queue. */
+uint64_t kernel_workqueue_deadline(void)
+{return __atomic_load_n(&next_deadline,__ATOMIC_ACQUIRE);}
+/** @brief Coalesce immediate notifications for due work.
+ * IRQ/task safe; no queue lock or callback spans the notification. */
+static void notify_due_work(void)
+{
+    if(kernel_workqueue_due() && !__atomic_exchange_n(&notified,true,__ATOMIC_ACQ_REL))
+        kernel_workqueue_wake_workers();
+}
+/** @brief Retry notification at each timer tick while any work stays due.
+ * A wake covers the worker's current scheduling turn. It can be consumed
+ * while the published queue changes, before a worker claims the due item. */
+void kernel_workqueue_tick(void)
+{
+    __atomic_store_n(&notified,false,__ATOMIC_RELEASE);
+    notify_due_work();
+}
+/** @brief Queue a pinned generation with a monotonic tick delay.
+ * @param work Stable handle. @param delay_ticks Delay from the current tick.
+ * @return True on admission, false on duplicate/overflow/closed owner.
+ * IRQ/task safe, no allocation or callback under the queue lock. */
+bool kernel_queue_delayed_work(struct kernel_work *work,uint64_t delay_ticks)
+{
+    if(!work || !work->function)return false;
+    uint64_t now=time_ticks();if(delay_ticks>UINT64_MAX-now)return false;
+    uint64_t flags;kernel_spin_lock_irqsave(&work_lock,&flags);
+    uint32_t state=__atomic_load_n(&work->state,__ATOMIC_RELAXED);
+    bool accepted=!(state&(PENDING|CANCELLING|DISABLED)) && work->issued!=UINT64_MAX &&
+                  module_execution_get(work->owner);
+    if(accepted) {
+        work->deadline=now+delay_ticks;work->pending_sequence=++work->issued;
+        struct kernel_work **at=&work_head;
+        while(*at && (*at)->deadline<=work->deadline)at=&(*at)->next;
+        work->next=*at;*at=work;
+        __atomic_store_n(&work->state,state|PENDING,__ATOMIC_RELEASE);publish_queue();
     }
+    kernel_spin_unlock_irqrestore(&work_lock,flags);
+    if(accepted)notify_due_work();
+    return accepted;
 }
+/** @brief Coalesce one immediate generation with normal owner admission.
+ * @param work Stable handle. @return True only when a generation is queued. */
+bool kernel_queue_work(struct kernel_work *work)
+{ return kernel_queue_delayed_work(work,0); }
 
-/** @brief Accept work queued during initcalls, before kworkers can run. */
-void workqueue_init_early(void)
+/** @brief Claim one generation while preventing concurrent execution of itself.
+ * @param target Optional exact handle for explicit flush. @param force Ignore its delay.
+ * @return Claimed work with its original queue pin transferred to execution.
+ * Requires execution ownership; only list/state changes hold work_lock.
+ */
+static struct kernel_work *take_work(struct kernel_work *target,bool force)
 {
-    init_pwqs(system_wq);
-    init_pwqs(system_highpri_wq);
-    init_pwqs(system_long_wq);
-    init_pwqs(system_unbound_wq);
-    init_pwqs(system_freezable_wq);
-    init_pwqs(system_power_efficient_wq);
-    init_pwqs(system_freezable_power_efficient_wq);
-}
-
-static unsigned int wq_max_active(int n)
-{
-    if (n <= 0) return WQ_DFL_ACTIVE;
-    return n > WQ_MAX_ACTIVE ? WQ_MAX_ACTIVE : n;
-}
-
-/** @brief Allocate a queue with separate flush accounting and concurrency limits. */
-struct workqueue_struct *alloc_workqueue(const char *fmt, unsigned int flags, int max_active, ...)
-{
-    if (!fmt || (flags & WQ_BH)) return NULL;
-    size_t n = flags & WQ_UNBOUND ? 1 : NR_CPUS + 1;
-    struct workqueue_struct *wq = kzalloc(sizeof(*wq) + WORK_STRUCT_FLAG_MASK +
-                                         n * sizeof(struct pool_workqueue), GFP_KERNEL);
-    if (!wq) return NULL;
-    wq->flags = flags;
-    wq->max_active = wq_max_active(max_active);
-    wq->pwq = (void *)(((unsigned long)(wq + 1) + WORK_STRUCT_FLAG_MASK) & WORK_STRUCT_WQ_DATA_MASK);
-    va_list args;
-    va_start(args, max_active);
-    vsnprintf(wq->name, sizeof(wq->name), fmt, args);
-    va_end(args);
-    init_pwqs(wq);
-    return wq;
-}
-EXPORT_SYMBOL_GPL(alloc_workqueue);
-
-static struct pool_workqueue *get_work_pwq(const struct work_struct *work)
-{
-    unsigned long data = atomic_long_read(&work->data);
-    return data & WORK_STRUCT_PWQ ? (void *)(data & WORK_STRUCT_WQ_DATA_MASK) : NULL;
-}
-
-static unsigned int work_color(const struct work_struct *work)
-{
-    return (atomic_long_read(&work->data) >> WORK_STRUCT_COLOR_SHIFT) & (WORK_NR_COLORS - 1);
-}
-
-static struct worker *find_worker_executing_work(const struct work_struct *work)
-{
-    struct worker *worker;
-    list_for_each_entry(worker, &workers, entry)
-        if (worker->current_work == work && worker->current_func == work->func)
-            return worker;
-    return NULL;
-}
-
-static struct worker *current_worker(void)
-{
-    struct kthread *thread = kthread_current();
-    struct worker *worker;
-    list_for_each_entry(worker, &workers, entry)
-        if (thread ? worker->thread == thread :
-            (!worker->thread && worker->cpu == smp_current_cpu())) return worker;
-    return NULL;
-}
-
-struct work_struct *current_work(void)
-{
-    unsigned long flags;
-    raw_spin_lock_irqsave(&pool_lock, flags);
-    struct worker *worker = current_worker();
-    struct work_struct *work = worker ? worker->current_work : NULL;
-    raw_spin_unlock_irqrestore(&pool_lock, flags);
-    return work;
-}
-EXPORT_SYMBOL(current_work);
-
-static struct module *work_owner(struct work_struct *work)
-{
-    return __module_text_address((unsigned long)work->func);
-}
-
-static bool work_admit(struct workqueue_struct *wq, struct work_struct *work)
-{
-    unsigned long data = atomic_long_read(&work->data);
-    if ((data & (WORK_STRUCT_PENDING | WORK_OFFQ_DISABLE_MASK)) || wq->destroying) return false;
-    if (wq->draining) {
-        struct worker *worker = current_worker();
-        if (!worker || worker->current_pwq->wq != wq) return false;
+    uint64_t flags;kernel_spin_lock_irqsave(&work_lock,&flags);
+    struct kernel_work *work=target ? target : work_head;
+    while(work) {
+        uint32_t state=__atomic_load_n(&work->state,__ATOMIC_RELAXED);
+        if((state&(PENDING|RUNNING|CANCELLING|DISABLED))==PENDING &&
+           (force || work->deadline<=time_ticks()))break;
+        if(target || (!force && work->deadline>time_ticks())) {work=NULL;break;}
+        work=work->next;
     }
-    return module_execution_get(work_owner(work));
-}
-
-static int __queue_work(int cpu, struct workqueue_struct *wq, struct work_struct *work)
-{
-    struct pool_workqueue *pwq;
-    if (wq->flags & WQ_UNBOUND) {
-        pwq = wq->pwq;
-    } else {
-        if (cpu == WORK_CPU_UNBOUND) cpu = smp_current_cpu();
-        pwq = &wq->pwq[cpu];
+    if(work) {
+        unlink_work(work);work->running_sequence=work->pending_sequence;
+        work->running_cpu=smp_current_cpu();
+        work->running_thread=kthread_current();
+        __atomic_fetch_or(&work->state,RUNNING,__ATOMIC_RELEASE);
     }
-    unsigned int color = wq->work_color;
-    wq->nr_in_flight[color]++;
-    atomic_long_set(&work->data, (unsigned long)pwq | WORK_STRUCT_PWQ | WORK_STRUCT_PENDING |
-                    (color << WORK_STRUCT_COLOR_SHIFT));
-    list_add_tail(&work->entry, &worklist);
-    return pwq->cpu;
+    kernel_spin_unlock_irqrestore(&work_lock,flags);return work;
 }
-
-/** @brief Queue a single generation, including one successor from a running callback. */
-bool queue_work_on(int cpu, struct workqueue_struct *wq, struct work_struct *work)
+/** @brief Enter one pinned callback without the queue lock and finish its fence.
+ * @param work Exclusively claimed generation; execution ownership remains
+ * caller-owned and may be suspended only by the callback's normal wait scope.
+ * No reference to work is accessed after its RUNNING flag is cleared.
+ */
+static void execute_work(struct kernel_work *work)
 {
-    if (!wq || !work || !work->func || (unsigned int)cpu > WORK_CPU_UNBOUND) return false;
-    unsigned long flags;
-    raw_spin_lock_irqsave(&pool_lock, flags);
-    bool queued = work_admit(wq, work);
-    if (queued) cpu = __queue_work(cpu, wq, work);
-    raw_spin_unlock_irqrestore(&pool_lock, flags);
-    if (queued) wake_up_worker(cpu);
-    return queued;
+    work->function(work,work->context);
+    uint64_t flags;kernel_spin_lock_irqsave(&work_lock,&flags);
+    work->completed=work->running_sequence>work->cancelled ? work->running_sequence : work->cancelled;
+    module_execution_put(work->owner);
+    work->running_thread=NULL;
+    __atomic_fetch_and(&work->state,~(uint32_t)RUNNING,__ATOMIC_RELEASE);
+    publish_queue();
+    kernel_spin_unlock_irqrestore(&work_lock,flags);
+    notify_due_work();
 }
-EXPORT_SYMBOL(queue_work_on);
-
-static int __queue_delayed_work(int cpu, struct workqueue_struct *wq, struct delayed_work *dw,
-                                unsigned long delay)
+/** @brief Run ready callbacks under caller-owned execution lifetime protection.
+ * @param budget Maximum callbacks. @param budget_us Time between callbacks.
+ * @return Number completed; single callbacks are not preempted by this budget.
+ * Dedicated scheduler stack, depth-one writer, no queue lock spans callbacks. */
+uint32_t kernel_workqueue_run(uint32_t budget,uint64_t budget_us)
 {
-    if (!delay) return __queue_work(cpu, wq, &dw->work);
-    dw->wq = wq;
-    dw->cpu = cpu;
-    atomic_long_set(&dw->work.data, WORK_STRUCT_NO_POOL | WORK_STRUCT_PENDING);
-    list_add_tail(&dw->work.entry, &delayed_list);
-    dw->timer.expires = jiffies + delay;
-    add_timer(&dw->timer);
-    return -1;
-}
-
-bool queue_delayed_work_on(int cpu, struct workqueue_struct *wq, struct delayed_work *dw,
-                           unsigned long delay)
-{
-    if (!wq || !dw || !dw->work.func || (unsigned int)cpu > WORK_CPU_UNBOUND) return false;
-    unsigned long flags;
-    raw_spin_lock_irqsave(&pool_lock, flags);
-    bool queued = work_admit(wq, &dw->work);
-    if (queued) cpu = __queue_delayed_work(cpu, wq, dw, delay);
-    raw_spin_unlock_irqrestore(&pool_lock, flags);
-    if (queued && cpu >= 0) wake_up_worker(cpu);
-    return queued;
-}
-EXPORT_SYMBOL(queue_delayed_work_on);
-
-/** @brief Hand a delayed generation directly from its timer to the worker pool. */
-void delayed_work_timer_fn(struct timer_list *timer)
-{
-    struct delayed_work *dw = from_timer(dw, timer, timer);
-    unsigned long flags;
-    raw_spin_lock_irqsave(&pool_lock, flags);
-    list_del_init(&dw->work.entry);
-    int cpu = __queue_work(dw->cpu, dw->wq, &dw->work);
-    raw_spin_unlock_irqrestore(&pool_lock, flags);
-    wake_up_worker(cpu);
-}
-EXPORT_SYMBOL(delayed_work_timer_fn);
-
-static void end_barriers(struct work_struct *work, struct worker *worker)
-{
-    struct wq_barrier *barrier, *next;
-    list_for_each_entry_safe(barrier, next, &barriers, entry) {
-        if (barrier->work != work || barrier->worker != worker) continue;
-        list_del_init(&barrier->entry);
-        __atomic_store_n(&barrier->done, true, __ATOMIC_RELEASE);
+    if(!budget || !kernel_workqueue_due() || !kernel_execution_is_outermost())return 0;
+    uint64_t start=time_work_counter_us();uint32_t count=0;
+    while(count<budget) {
+        struct kernel_work *work=take_work(NULL,false);if(!work)break;
+        execute_work(work);++count;
+        uint64_t now=time_work_counter_us();
+        if(budget_us && (now<start || now-start>=budget_us))break;
     }
+    __atomic_store_n(&notified,false,__ATOMIC_RELEASE);notify_due_work();return count;
 }
-
-static void start_work(struct worker *worker, struct work_struct *work)
+/** @brief Wait for a callback without retaining its required execution owner.
+ * @param work Stable handle. @return Zero or a suspension/context errno.
+ * No queue lock or callback-required caller lock may span this task wait.
+ */
+static int wait_running(struct kernel_work *work)
 {
-    struct pool_workqueue *pwq = get_work_pwq(work);
-    worker->current_work = work;
-    worker->current_func = work->func;
-    worker->current_pwq = pwq;
-    worker->owner = work_owner(work);
-    worker->thread = kthread_current();
-    worker->cpu = smp_current_cpu();
-    worker->color = work_color(work);
-    ++pwq->nr_active;
-    list_add(&worker->entry, &workers);
-    struct wq_barrier *barrier;
-    list_for_each_entry(barrier, &barriers, entry)
-        if (barrier->work == work && !barrier->worker) barrier->worker = worker;
-    list_del_init(&work->entry);
-    atomic_long_set(&work->data, WORK_STRUCT_NO_POOL);
-}
-
-static int next_worker_cpu(struct pool_workqueue *finished, struct work_struct *work)
-{
-    struct work_struct *item;
-    list_for_each_entry(item, &worklist, entry) {
-        struct pool_workqueue *pwq = get_work_pwq(item);
-        if ((pwq == finished || work == item) && pwq->nr_active < pwq->wq->max_active)
-            return pwq->cpu;
+    struct kernel_execution_suspend_token token={0};
+    bool outer=kernel_execution_is_outermost();
+    uint64_t flags=kernel_irq_save();kernel_irq_restore(flags);
+    if(!outer && !(flags&(1ULL<<9)))return -EWOULDBLOCK;
+    if(outer) {int rc=kernel_execution_suspend_irqrestore(&token);if(rc)return rc;}
+    while(__atomic_load_n(&work->state,__ATOMIC_ACQUIRE)&RUNNING) {
+        smp_membarrier_poll();
+        int rc=kthread_wait_tick();
+        if(rc){if(outer)(void)kernel_execution_resume_irqsave(&token);return rc;}
     }
-    return -1;
+    return outer ? kernel_execution_resume_irqsave(&token) : 0;
 }
-
-static void run_work(struct worker *worker)
+/** @brief Detect the exact running context instead of merely sharing its CPU.
+ * @param work Stable handle, work_lock held. @return True for an actual
+ * self-wait; explicit synchronous flushes outside threads retain CPU exclusion.
+ */
+static bool work_is_current(struct kernel_work *work)
+{return work->running_thread ? work->running_thread==kthread_current() : work->running_cpu==smp_current_cpu();}
+/** @brief Close one handle's queue admission and cancel all visible generations.
+ * @param work Stable handle. @param disable Keep admission closed permanently.
+ * @return Zero or cancellation/context/self-wait errno; failures never free it.
+ */
+static int cancel_work(struct kernel_work *work,bool disable)
 {
-    struct pool_workqueue *pwq = worker->current_pwq;
-    struct workqueue_struct *wq = pwq->wq;
-    struct kernel_execution_suspend_token saved = {0};
-    bool may_block = wq != system_wq;
-    bool held = kernel_execution_is_outermost();
-    unsigned long irq = 0;
-    if (!may_block && !held) kernel_execution_lock_irqsave(&irq);
-    if (may_block && held && kernel_execution_suspend_irqrestore(&saved)) __builtin_trap();
-    worker->current_func(worker->current_work);
-    if (saved.active && kernel_execution_resume_irqsave(&saved)) __builtin_trap();
-    if (!may_block && !held) kernel_execution_unlock_irqrestore(irq);
-
-    unsigned long flags;
-    raw_spin_lock_irqsave(&pool_lock, flags);
-    module_execution_put(worker->owner);
-    list_del(&worker->entry);
-    --pwq->nr_active;
-    --wq->nr_in_flight[worker->color];
-    end_barriers(worker->current_work, worker);
-    int cpu = next_worker_cpu(pwq, worker->current_work);
-    raw_spin_unlock_irqrestore(&pool_lock, flags);
-    wake_up_all(&work_done);
-    if (cpu >= 0) wake_up_worker(cpu);
-}
-
-/** @brief Claim one runnable job from this CPU's pools or an unbound queue. */
-bool process_one_work(unsigned int cpu)
-{
-    struct worker worker;
-    struct work_struct *item, *chosen = NULL;
-    unsigned long flags;
-    raw_spin_lock_irqsave(&pool_lock, flags);
-    list_for_each_entry(item, &worklist, entry) {
-        struct pool_workqueue *pwq = get_work_pwq(item);
-        if (pwq->cpu != WORK_CPU_UNBOUND && pwq->cpu != (int)cpu) continue;
-        if (pwq->nr_active >= pwq->wq->max_active || find_worker_executing_work(item)) continue;
-        if (!chosen) chosen = item;
-        if (pwq->wq->flags & WQ_HIGHPRI) {
-            chosen = item;
-            break;
-        }
+    if(!work)return -EINVAL;
+    uint64_t flags;kernel_spin_lock_irqsave(&work_lock,&flags);
+    uint32_t state=__atomic_load_n(&work->state,__ATOMIC_RELAXED);
+    if((state&RUNNING) && work_is_current(work)) {
+        kernel_spin_unlock_irqrestore(&work_lock,flags);return -EDEADLK;
     }
-    if (chosen) start_work(&worker, chosen);
-    raw_spin_unlock_irqrestore(&pool_lock, flags);
-    if (!chosen) return false;
-    run_work(&worker);
-    return true;
+    if(state&CANCELLING) {kernel_spin_unlock_irqrestore(&work_lock,flags);return -EBUSY;}
+    __atomic_fetch_or(&work->state,CANCELLING|(disable ? DISABLED : 0),__ATOMIC_RELEASE);
+    if(state&PENDING) {unlink_work(work);module_execution_put(work->owner);}
+    work->cancelled=work->issued;
+    if(!(state&RUNNING))work->completed=work->issued;
+    kernel_spin_unlock_irqrestore(&work_lock,flags);
+    int rc=(state&RUNNING) ? wait_running(work) : 0;
+    kernel_spin_lock_irqsave(&work_lock,&flags);
+    __atomic_fetch_and(&work->state,~(uint32_t)CANCELLING,__ATOMIC_RELEASE);
+    kernel_spin_unlock_irqrestore(&work_lock,flags);return rc;
 }
-
-/* A timer already executing on a different CPU must finish transferring
- * ownership before a caller may reuse the embedded timer or release dw. */
-static int grab_pending(struct work_struct *work)
+/** @brief Cancel pending work and wait without retaining execution ownership.
+ * @param work Stable caller-retained handle. @return Zero or context/drain errno. */
+int kernel_work_cancel_sync(struct kernel_work *work)
+{ return cancel_work(work,false); }
+/** @brief Complete the observed generation, bringing a pending deadline forward.
+ * @param work Stable caller-retained handle. @return Zero or context/self-wait errno.
+ * Task context with no callback-required locks; later requeues are not awaited. */
+int kernel_work_flush(struct kernel_work *work)
 {
-    if (!work_pending(work)) return 0;
-    struct pool_workqueue *pwq = get_work_pwq(work);
-    if (pwq) {
-        --pwq->wq->nr_in_flight[work_color(work)];
-        end_barriers(work, NULL);
-    } else if (try_to_del_timer_sync(&to_delayed_work(work)->timer) < 0) {
-        return -EAGAIN;
+    if(!work)return -EINVAL;
+    uint64_t flags;kernel_spin_lock_irqsave(&work_lock,&flags);
+    uint64_t target=work->issued;
+    bool self=(work->state&RUNNING) && work_is_current(work);
+    kernel_spin_unlock_irqrestore(&work_lock,flags);if(self)return -EDEADLK;
+    bool acquired=!kernel_execution_is_outermost();uint64_t execution_flags=0;
+    if(acquired) {
+        uint64_t irq=kernel_irq_save();kernel_irq_restore(irq);
+        if(!(irq&(1ULL<<9)))return -EWOULDBLOCK;
+        kernel_execution_lock_irqsave(&execution_flags);
     }
-    list_del_init(&work->entry);
-    atomic_long_set(&work->data, WORK_STRUCT_NO_POOL);
-    module_execution_put(work_owner(work));
-    return 1;
-}
-
-static int try_to_grab_pending(struct work_struct *work, unsigned long *flags)
-{
-    for (;;) {
-        raw_spin_lock_irqsave(&pool_lock, *flags);
-        int rc = grab_pending(work);
-        if (rc >= 0) return rc;
-        raw_spin_unlock_irqrestore(&pool_lock, *flags);
-        cpu_relax();
+    int rc=0;
+    for(;;) {
+        kernel_spin_lock_irqsave(&work_lock,&flags);
+        bool done=work->completed>=target,busy=(work->state&CANCELLING)!=0;
+        bool running=(work->state&RUNNING)!=0;
+        kernel_spin_unlock_irqrestore(&work_lock,flags);
+        if(done || busy) {if(busy)rc=-EBUSY;break;}
+        if(running) {rc=wait_running(work);if(rc)break;}
+        else {struct kernel_work *claimed=take_work(work,true);if(claimed)execute_work(claimed);}
     }
+    if(acquired)kernel_execution_unlock_irqrestore(execution_flags);return rc;
 }
-
-/** @brief Reprogram a timer or move a queued callback back to its timer. */
-bool mod_delayed_work_on(int cpu, struct workqueue_struct *wq, struct delayed_work *dw,
-                         unsigned long delay)
+/** @brief Disable a module-owned work handle before the image may drain.
+ * @param context Ledger-owned work. @return Zero or a safe cancellation errno. */
+static int work_quiesce(void *context) {return cancel_work(context,true);}
+/** @brief Free a fully quiesced module-ledger-owned work handle.
+ * @param context Owned stopped work with no queued/running generation. */
+static void work_release(void *context) {kernel_free(context);}
+/** @brief Allocate work with module-ledger cancellation before owner destruction.
+ * @param function Required callback. @param context Borrowed retained state.
+ * @param owner Borrowed COMING/LIVE owner or NULL. @param out Owned handle result.
+ * @return Zero or validation/allocation/ledger errno; no partial publication. */
+int kernel_work_create(kernel_work_fn function,void *context,struct module *owner,struct kernel_work **out)
 {
-    if (!wq || !dw || !dw->work.func || (unsigned int)cpu > WORK_CPU_UNBOUND) return false;
-    unsigned long flags;
-    int pending = try_to_grab_pending(&dw->work, &flags);
-    bool queued = work_admit(wq, &dw->work);
-    if (queued) cpu = __queue_delayed_work(cpu, wq, dw, delay);
-    raw_spin_unlock_irqrestore(&pool_lock, flags);
-    if (pending) wake_up_all(&work_done);
-    if (queued && cpu >= 0) wake_up_worker(cpu);
-    return pending;
+    if(!out)return -EINVAL;*out=NULL;if(!function)return -EINVAL;
+    struct kernel_work *work=kernel_malloc(sizeof(*work));if(!work)return -ENOMEM;
+    *work=(struct kernel_work){.function=function,.context=context,.owner=owner,.allocated=true};
+    int rc=owner ? module_add_resource(owner,work_quiesce,work_release,work) : 0;
+    if(rc){kernel_free(work);return rc;}*out=work;return 0;
 }
-EXPORT_SYMBOL_GPL(mod_delayed_work_on);
-
-unsigned int work_busy(struct work_struct *work)
+/** @brief Disable allocated work before freeing or retaining its ledger storage.
+ * @param work Owned allocated handle. @return Zero or cancellation errno.
+ * Module-owned storage is freed only by the final module ledger release. */
+int kernel_work_destroy(struct kernel_work *work)
 {
-    unsigned long flags;
-    raw_spin_lock_irqsave(&pool_lock, flags);
-    unsigned int busy = work_pending(work) ? WORK_BUSY_PENDING : 0;
-    if (find_worker_executing_work(work)) busy |= WORK_BUSY_RUNNING;
-    raw_spin_unlock_irqrestore(&pool_lock, flags);
-    return busy;
+    if(!work || !work->allocated)return -EINVAL;
+    int rc=cancel_work(work,true);if(!rc && !work->owner)kernel_free(work);return rc;
 }
-EXPORT_SYMBOL_GPL(work_busy);
-
-static bool insert_wq_barrier(struct wq_barrier *barrier, struct work_struct *work)
-{
-    struct worker *running = find_worker_executing_work(work);
-    if (running && running == current_worker()) return false;
-    bool queued = get_work_pwq(work) != NULL;
-    if (!running && !queued) return false;
-    barrier->work = work;
-    barrier->worker = queued ? NULL : running;
-    barrier->done = false;
-    list_add_tail(&barrier->entry, &barriers);
-    return true;
-}
-
-/* Wait for the generation observed on entry. An independent requeue after
- * the callback started must not prolong this wait. A nested flush may run
- * pending work itself when the only available worker is its caller. */
-static void wait_barrier(struct wq_barrier *barrier)
-{
-    wait_event(work_done, __atomic_load_n(&barrier->done, __ATOMIC_ACQUIRE));
-}
-
-static bool __flush_work(struct work_struct *work, bool delayed)
-{
-    struct worker nested;
-    struct wq_barrier barrier;
-    unsigned long flags;
-    for (;;) {
-        raw_spin_lock_irqsave(&pool_lock, flags);
-        if (!delayed || !work_pending(work) || get_work_pwq(work)) break;
-        struct delayed_work *dw = to_delayed_work(work);
-        if (try_to_del_timer_sync(&dw->timer) >= 0) {
-            list_del_init(&work->entry);
-            __queue_work(dw->cpu, dw->wq, work);
-            break;
-        }
-        raw_spin_unlock_irqrestore(&pool_lock, flags);
-        cpu_relax();
-    }
-    struct pool_workqueue *pwq = get_work_pwq(work);
-    bool execute = pwq && !find_worker_executing_work(work) &&
-                   pwq->nr_active < pwq->wq->max_active &&
-                   (current_worker() || kernel_execution_is_outermost());
-    bool wait = insert_wq_barrier(&barrier, work);
-    if (execute) start_work(&nested, work);
-    int cpu = pwq ? pwq->cpu : -1;
-    raw_spin_unlock_irqrestore(&pool_lock, flags);
-    if (execute) run_work(&nested);
-    else if (cpu >= 0) wake_up_worker(cpu);
-    if (wait) wait_barrier(&barrier);
-    return wait;
-}
-
-bool flush_work(struct work_struct *work) { return __flush_work(work, false); }
-EXPORT_SYMBOL_GPL(flush_work);
-bool flush_delayed_work(struct delayed_work *dw) { return __flush_work(&dw->work, true); }
-EXPORT_SYMBOL(flush_delayed_work);
-
-/** @brief Drop one disable reference, reopening admission only on the last. */
-bool enable_work(struct work_struct *work)
-{
-    unsigned long flags;
-    raw_spin_lock_irqsave(&pool_lock, flags);
-    unsigned long data = atomic_long_read(&work->data);
-    bool disabled = !(data & WORK_STRUCT_PENDING) && (data & WORK_OFFQ_DISABLE_MASK);
-    if (disabled) {
-        data -= 1UL << WORK_OFFQ_DISABLE_SHIFT;
-        atomic_long_set(&work->data, data);
-    }
-    raw_spin_unlock_irqrestore(&pool_lock, flags);
-    return disabled && !(data & WORK_OFFQ_DISABLE_MASK);
-}
-EXPORT_SYMBOL_GPL(enable_work);
-bool enable_delayed_work(struct delayed_work *dw) { return enable_work(&dw->work); }
-EXPORT_SYMBOL_GPL(enable_delayed_work);
-
-static bool cancel_work_common(struct work_struct *work, bool sync, bool disable)
-{
-    struct wq_barrier barrier;
-    unsigned long flags;
-    int pending = try_to_grab_pending(work, &flags);
-    bool wait = sync && insert_wq_barrier(&barrier, work);
-    unsigned long data = atomic_long_read(&work->data);
-    bool close = (disable || wait) && (data & WORK_OFFQ_DISABLE_MASK) != WORK_OFFQ_DISABLE_MASK;
-    if (close) atomic_long_set(&work->data, data + (1UL << WORK_OFFQ_DISABLE_SHIFT));
-    raw_spin_unlock_irqrestore(&pool_lock, flags);
-    if (pending) wake_up_all(&work_done);
-    if (wait) wait_barrier(&barrier);
-    if (close && !disable) enable_work(work);
-    return pending;
-}
-
-bool cancel_work(struct work_struct *work) { return cancel_work_common(work, false, false); }
-EXPORT_SYMBOL(cancel_work);
-bool cancel_work_sync(struct work_struct *work) { return cancel_work_common(work, true, false); }
-EXPORT_SYMBOL_GPL(cancel_work_sync);
-bool cancel_delayed_work(struct delayed_work *dw) { return cancel_work(&dw->work); }
-EXPORT_SYMBOL(cancel_delayed_work);
-bool cancel_delayed_work_sync(struct delayed_work *dw) { return cancel_work_sync(&dw->work); }
-EXPORT_SYMBOL(cancel_delayed_work_sync);
-bool disable_work(struct work_struct *work) { return cancel_work_common(work, false, true); }
-EXPORT_SYMBOL_GPL(disable_work);
-bool disable_work_sync(struct work_struct *work) { return cancel_work_common(work, true, true); }
-EXPORT_SYMBOL_GPL(disable_work_sync);
-bool disable_delayed_work(struct delayed_work *dw) { return disable_work(&dw->work); }
-EXPORT_SYMBOL_GPL(disable_delayed_work);
-bool disable_delayed_work_sync(struct delayed_work *dw) { return disable_work_sync(&dw->work); }
-EXPORT_SYMBOL_GPL(disable_delayed_work_sync);
-
-static bool color_drained(struct workqueue_struct *wq, unsigned int color)
-{
-    unsigned long flags;
-    raw_spin_lock_irqsave(&pool_lock, flags);
-    bool empty = !wq->nr_in_flight[color];
-    raw_spin_unlock_irqrestore(&pool_lock, flags);
-    return empty;
-}
-
-/** @brief Wait for work submitted before this flush, excluding pending timers. */
-void __flush_workqueue(struct workqueue_struct *wq)
-{
-    unsigned long flags;
-    mutex_lock(&wq->flush_mutex);
-    raw_spin_lock_irqsave(&pool_lock, flags);
-    unsigned int color = wq->work_color;
-    wq->work_color = (color + 1) % WORK_NR_COLORS;
-    raw_spin_unlock_irqrestore(&pool_lock, flags);
-    while (!color_drained(wq, color)) {
-        struct worker nested;
-        bool execute = false;
-        raw_spin_lock_irqsave(&pool_lock, flags);
-        if (current_worker() || kernel_execution_is_outermost()) {
-            struct work_struct *work;
-            list_for_each_entry(work, &worklist, entry) {
-                struct pool_workqueue *pwq = get_work_pwq(work);
-                if (pwq->wq != wq || work_color(work) != color ||
-                    pwq->nr_active >= wq->max_active || find_worker_executing_work(work)) continue;
-                start_work(&nested, work);
-                execute = true;
-                break;
-            }
-        }
-        raw_spin_unlock_irqrestore(&pool_lock, flags);
-        if (execute) run_work(&nested);
-        else wait_event(work_done, color_drained(wq, color));
-    }
-    mutex_unlock(&wq->flush_mutex);
-}
-EXPORT_SYMBOL_GPL(__flush_workqueue);
-
-void drain_workqueue(struct workqueue_struct *wq)
-{
-    unsigned long flags;
-    raw_spin_lock_irqsave(&pool_lock, flags);
-    wq->draining = true;
-    for (;;) {
-        raw_spin_unlock_irqrestore(&pool_lock, flags);
-        __flush_workqueue(wq);
-        raw_spin_lock_irqsave(&pool_lock, flags);
-        if (!wq->nr_in_flight[wq->work_color]) break;
-    }
-    wq->draining = false;
-    raw_spin_unlock_irqrestore(&pool_lock, flags);
-}
-EXPORT_SYMBOL_GPL(drain_workqueue);
-
-void workqueue_set_max_active(struct workqueue_struct *wq, int max_active)
-{
-    unsigned long flags;
-    raw_spin_lock_irqsave(&pool_lock, flags);
-    if (!(wq->flags & __WQ_ORDERED)) wq->max_active = wq_max_active(max_active);
-    raw_spin_unlock_irqrestore(&pool_lock, flags);
-    for (unsigned int i = 0; i < smp_cpu_count(); ++i) wake_up_worker(i);
-}
-EXPORT_SYMBOL_GPL(workqueue_set_max_active);
-
-static bool remove_matching_work(struct list_head *list, struct module *owner,
-                                 struct workqueue_struct *wq)
-{
-    struct work_struct *work;
-    list_for_each_entry(work, list, entry) {
-        if (owner && work_owner(work) != owner) continue;
-        if (wq) {
-            struct pool_workqueue *pwq = get_work_pwq(work);
-            if ((pwq ? pwq->wq : to_delayed_work(work)->wq) != wq) continue;
-        }
-        grab_pending(work);
-        return true;
-    }
-    return false;
-}
-
-static void cancel_matching_work(struct module *owner, struct workqueue_struct *wq)
-{
-    for (;;) {
-        unsigned long flags;
-        raw_spin_lock_irqsave(&pool_lock, flags);
-        bool more = remove_matching_work(&delayed_list, owner, wq) ||
-                    remove_matching_work(&worklist, owner, wq);
-        raw_spin_unlock_irqrestore(&pool_lock, flags);
-        if (!more) break;
-        cpu_relax();
-    }
-    wake_up_all(&work_done);
-}
-
-void workqueue_cancel_module(struct module *owner)
-{
-    if (owner) cancel_matching_work(owner, NULL);
-}
-
-/** @brief Drain chained work and release owned pools after the final callback. */
-void destroy_workqueue(struct workqueue_struct *wq)
-{
-    if (!wq) return;
-    drain_workqueue(wq);
-    unsigned long flags;
-    raw_spin_lock_irqsave(&pool_lock, flags);
-    wq->destroying = true;
-    raw_spin_unlock_irqrestore(&pool_lock, flags);
-    cancel_matching_work(NULL, wq);
-    __flush_workqueue(wq);
-    kfree(wq);
-}
-EXPORT_SYMBOL_GPL(destroy_workqueue);
+EXPORT_SYMBOL(kernel_work_create);
+EXPORT_SYMBOL(kernel_queue_work);
+EXPORT_SYMBOL(kernel_queue_delayed_work);
+EXPORT_SYMBOL(kernel_work_cancel_sync);
+EXPORT_SYMBOL(kernel_work_flush);
+EXPORT_SYMBOL(kernel_work_destroy);

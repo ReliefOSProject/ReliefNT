@@ -1,7 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #ifndef RELIEFNT_MODULE_INTERNAL_H
 #define RELIEFNT_MODULE_INTERNAL_H
-#include <linux/spinlock.h>
 #include <reliefnt/module.h>
 #include <reliefnt/module_memory.h>
 #include "../params/internal.h"
@@ -205,7 +204,8 @@ struct module_runtime {
     size_t modinfo_size;
     const char *license;
 };
-extern raw_spinlock_t module_table_lock;
+#include <reliefnt/lock.h>
+extern struct kernel_spinlock module_table_lock;
 extern struct module_runtime *module_list;
 
 /** @brief Validate an address interval within an allocated section.
@@ -265,11 +265,11 @@ int module_symbols_prepare(const struct module_elf *view,struct module_runtime *
  * @param runtime Runtime exclusively owned by its cleanup path; no registry lock held.
  */
 void module_dependencies_release(struct module_runtime *runtime);
-/** @brief Validate and set parameters in a sealed, unpublished layout.
+/** @brief Validate and set parameters in an unpublished writable layout.
  * @param view Checked ELF matching runtime layout.
  * @param runtime Private loading runtime; owns replacement strings until unload.
  * @param arguments Borrowed terminated kernel parameters, NULL means empty.
- * @return Zero or negative errno; module-local setters may run without the global lock.
+ * @return Zero or negative errno; no module callbacks or global lock held.
  */
 int module_parameters_prepare(const struct module_elf *view,struct module_runtime *runtime,const char *arguments);
 /** @brief Validate the native symbol-version table before resolving imports.

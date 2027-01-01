@@ -12,7 +12,7 @@
  * Ownership is cleared before callbacks; final inode release may do backend I/O.
  * Repeated cancellation is harmless, including after a completed snapshot.
  */
-void module_file_cancel(struct task_struct *task)
+void module_file_cancel(struct task *task)
 {
     if(!task || !task->module_file_inode)return;
     struct storage_inode_ref *inode=task->module_file_inode;task->module_file_inode=NULL;
@@ -45,14 +45,14 @@ static int module_read_snapshot(struct task_file *file,void **out,size_t *length
 {
     *out=NULL;*length=0;
     storage_set_io_async_context(false);
-    struct kstat status;
-    int rc=vfs_path_stat(&file->filp.f_path,&status);
+    struct linux_stat_abi status;
+    int rc=vfs_path_stat(&file->path_ref,&status);
     if(rc) return module_file_io_error(rc);
-    if(status.size<0)return -EIO;
-    if(!status.size) return -EINVAL;
-    if((uint64_t)status.size<sizeof(struct module_elf_header)) return -ENOEXEC;
-    if(status.size>INT32_MAX) return -EFBIG; /* Linux module read buffer limit. */
-    size_t size=(size_t)status.size;
+    if(status.st_size<0)return -EIO;
+    if(!status.st_size) return -EINVAL;
+    if((uint64_t)status.st_size<sizeof(struct module_elf_header)) return -ENOEXEC;
+    if(status.st_size>INT32_MAX) return -EFBIG; /* Linux module read buffer limit. */
+    size_t size=(size_t)status.st_size;
     uint8_t *image=kernel_malloc(size);
     if(!image) return -ENOMEM;
     struct storage_read_cursor cursor={0};
@@ -60,7 +60,7 @@ static int module_read_snapshot(struct task_file *file,void **out,size_t *length
     while(position<size) {
         size_t remaining=size-position;
         uint32_t count=remaining>65536 ? 65536u : (uint32_t)remaining,got=0;
-        rc=vfs_path_read_cursor(&file->filp.f_path,position,image+position,count,&got,&cursor);
+        rc=vfs_path_read_cursor(&file->path_ref,position,image+position,count,&got,&cursor);
         if(rc) {rc=module_file_io_error(rc);break;}
         if(!got || got>count) { rc=-EIO; break; }
         position+=got;
@@ -80,7 +80,7 @@ static int module_read_snapshot(struct task_file *file,void **out,size_t *length
  */
 int module_load_file(struct task_file *file,const char *params,unsigned int flags)
 {
-    struct task_struct *task=sched_current_task();
+    struct task *task=sched_current_task();
     int rc=module_file_validate(file,flags);
     if(rc){module_file_cancel(task);return rc;}
     if(!task)return -ESRCH;
@@ -112,7 +112,7 @@ int module_file_validate(const struct task_file *file,unsigned int flags)
     if(flags&(MODULE_INIT_IGNORE_MODVERSIONS|MODULE_INIT_IGNORE_VERMAGIC)) return -ENOEXEC;
     if(flags&MODULE_INIT_COMPRESSED_FILE) return -EOPNOTSUPP;
     if(file->node.type!=RELIEFOS_FS_TYPE_FILE || file->kind ||
-       file->flags&(TASK_FILE_FLAG_PIPE|TASK_FILE_FLAG_SOCKET|
+       file->flags&(TASK_FILE_FLAG_PIPE|TASK_FILE_FLAG_SOCKET|TASK_FILE_FLAG_DEV_NULL|
                     TASK_FILE_FLAG_DEV_NODE|TASK_FILE_FLAG_DEV_BLOCK|TASK_FILE_FLAG_EVENTFD|
                     TASK_FILE_FLAG_EPOLL|TASK_FILE_FLAG_TIMERFD) || file->node.flags&STORAGE_NODE_FLAG_PROC)
         return -EINVAL;

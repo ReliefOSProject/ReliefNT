@@ -1,13 +1,12 @@
 /* SPDX-License-Identifier: Apache-2.0 */
-#include <linux/spinlock.h>
 #include "internal.h"
 #include <reliefnt/fsnotify.h>
-#include <linux/futex.h>
+#include <reliefnt/futex.h>
 #include <reliefnt/heap.h>
 #include <reliefnt/mount.h>
 #include <reliefnt/permissions.h>
 #include <reliefnt/proc_stats.h>
-#include <linux/pid_namespace.h>
+#include <reliefnt/pid_namespace.h>
 #include <reliefnt/sched.h>
 #include <reliefnt/text_stream.h>
 #include <reliefnt/wait.h>
@@ -46,8 +45,8 @@ bool cgroup2_namespace_delegation_enabled(void)
 
 static struct cgroup_namespace *cgroup_current_namespace(void)
 {
-    const struct task_struct *caller = sched_current_task();
-    return caller && caller->nsproxy ? caller->nsproxy->cgroup_ns : NULL;
+    const struct task *caller = sched_current_task();
+    return caller ? caller->cgroup_ns : NULL;
 }
 
 static const struct vfs_backend_ops cgroup_ops;
@@ -202,9 +201,9 @@ static int cgroup_retain(void *context, const struct storage_node *node, void **
         *pin = *slot;
     }
     uint64_t flags;
-    raw_spin_lock_irqsave(&scheduler_lock, flags);
+    kernel_spin_lock_irqsave(&scheduler_lock, &flags);
     cgroup_get_locked(g);
-    raw_spin_unlock_irqrestore(&scheduler_lock, flags);
+    kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
     return 0;
 }
 
@@ -233,9 +232,9 @@ static void cgroup_release(void *context, const struct storage_node *node, void 
         cgroup_metadata_drop(group, node, meta);
     }
     uint64_t flags;
-    raw_spin_lock_irqsave(&scheduler_lock, flags);
+    kernel_spin_lock_irqsave(&scheduler_lock, &flags);
     cgroup_put_locked(group);
-    raw_spin_unlock_irqrestore(&scheduler_lock, flags);
+    kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
     cgroup2_kick();
 }
 
@@ -248,7 +247,7 @@ static bool cgroup_same(void *context, const struct storage_node *a, const struc
  */
 static struct fs_access_cred cgroup_caller_cred(void)
 {
-    const struct task_struct *task = sched_current_task();
+    const struct task *task = sched_current_task();
     return fs_access_credentials(task && task->kind != TASK_KIND_KERNEL ? task : NULL, false);
 }
 
@@ -290,7 +289,7 @@ static int cgroup_control_access(struct cgroup *group, const struct storage_node
  * Directory updates never affect control inodes, and changing a control's
  * attributes does not change its supported operations.
  */
-static int cgroup_permissions(void *context, const struct path *path,
+static int cgroup_permissions(void *context, const struct vfs_path *path,
                               struct reliefos_permissions *value, bool write)
 {
     (void)context;
@@ -313,7 +312,7 @@ static int cgroup_permissions(void *context, const struct path *path,
 }
 
 /** @brief Report shared device identity and zero links for retired inode incarnations. */
-static int cgroup_stat(void *context, const struct path *path, struct kstat *out)
+static int cgroup_stat(void *context, const struct vfs_path *path, struct linux_stat_abi *out)
 {
     (void)context;
     const struct storage_node *node = vfs_path_node(path);
@@ -326,18 +325,18 @@ static int cgroup_stat(void *context, const struct path *path, struct kstat *out
         links = file == CG_DIR ? 2 : 1;
         if (file == CG_DIR) for (const struct cgroup *child = g->children; child; child = child->sibling) ++links;
     }
-    *out = (struct kstat){.dev = CGROUP_DEVICE, .ino = node->entry_id, .nlink = links,
-        .mode = (file == CG_DIR ? S_IFDIR : S_IFREG) | mode.mode,
-        .uid.val = mode.uid, .gid.val = mode.gid, .blksize = 4096};
+    *out = (struct linux_stat_abi){.st_dev = CGROUP_DEVICE, .st_ino = node->entry_id, .st_nlink = links,
+        .st_mode = (file == CG_DIR ? LINUX_S_IFDIR : LINUX_S_IFREG) | mode.mode,
+        .st_uid = mode.uid, .st_gid = mode.gid, .st_blksize = 4096};
     return 0;
 }
 
 /** @brief Return Linux cgroup2 magic and the shared device's filesystem ID. */
-static int cgroup_statfs(void *context, const struct storage_node *node, struct kstatfs *out)
+static int cgroup_statfs(void *context, const struct storage_node *node, struct linux_statfs_abi *out)
 {
     (void)context; (void)node;
-    *out = (struct kstatfs){.f_type = CGROUP_MAGIC, .f_bsize = 4096, .f_frsize = 4096,
-        .f_namelen = VFS_NAME_MAX, .f_fsid.val = {CGROUP_DEVICE, 0}};
+    *out = (struct linux_statfs_abi){.f_type = CGROUP_MAGIC, .f_bsize = 4096, .f_frsize = 4096,
+        .f_namelen = VFS_NAME_MAX, .f_fsid = {CGROUP_DEVICE, 0}};
     return 0;
 }
 
@@ -355,7 +354,7 @@ static int cgroup_create(void *context, const struct storage_node *parent, const
                          struct storage_node *out, void **pin)
 {
     (void)context; (void)target;
-    if (type != S_IFDIR) return -EPERM;
+    if (type != LINUX_S_IFDIR) return -EPERM;
     struct cgroup *group = cgroup_find(parent->first_cluster);
     if (!node_live(group, parent)) return -ENOENT;
     if (node_file(parent) != CG_DIR) return -ENOTDIR;
@@ -392,7 +391,7 @@ static void cgroup_remove_files(struct cgroup *g, enum cgroup_file first, enum c
 /** @brief Remove an empty child after actual parent DAC and sticky checks.
  * A retained child or mount alias is not by itself permission to unlink it.
  */
-static int cgroup_remove(void *context, const struct path *path, bool directory)
+static int cgroup_remove(void *context, const struct vfs_path *path, bool directory)
 {
     (void)context;
     if (!directory) return -EPERM;
@@ -488,7 +487,7 @@ static void sort_ids(uint32_t *ids, size_t count, uint32_t bit)
 }
 
 /** @brief Match one live thread, treating an uncharged membership as the root. */
-static bool cgroup_matches(const struct cgroup *g, const struct task_struct *task)
+static bool cgroup_matches(const struct cgroup *g, const struct task *task)
 {
     return cgroup_live_task(task) && (task->cgroup ? task->cgroup : &cgroup_root) == g;
 }
@@ -497,15 +496,15 @@ static bool cgroup_matches(const struct cgroup *g, const struct task_struct *tas
 static int cgroup_read_members(const struct cgroup *g, bool threads, struct text_stream *text)
 {
     if (!text->capacity) return 0;
-    const struct task_struct *viewer = sched_current_task();
+    const struct task *viewer = sched_current_task();
     const struct pid_namespace *pid_ns = viewer ? viewer->pid_ns : NULL;
     uint64_t flags;
     size_t capacity = 0;
-    const struct task_struct *task;
-    raw_spin_lock_irqsave(&scheduler_lock, flags);
+    const struct task *task;
+    kernel_spin_lock_irqsave(&scheduler_lock, &flags);
     for (uint32_t i = 0; (task = sched_task_at(i)); ++i)
         if (cgroup_matches(g, task) && pid_namespace_task_nr(task, pid_ns)) ++capacity;
-    raw_spin_unlock_irqrestore(&scheduler_lock, flags);
+    kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
     if (!capacity) return 0;
     if (capacity > SIZE_MAX / sizeof(uint32_t)) return -ENOMEM;
     uint32_t *ids = kernel_malloc(capacity * sizeof(*ids));
@@ -513,16 +512,16 @@ static int cgroup_read_members(const struct cgroup *g, bool threads, struct text
     size_t count = 0;
     /* The execution writer serializes admissions and moves; a remote exit can
      * only reduce the number of live members between the count and snapshot. */
-    raw_spin_lock_irqsave(&scheduler_lock, flags);
+    kernel_spin_lock_irqsave(&scheduler_lock, &flags);
     for (uint32_t i = 0; count < capacity; ++i) {
-        const struct task_struct *task = sched_task_at(i);
+        const struct task *task = sched_task_at(i);
         if (!task) break;
         if (!cgroup_matches(g, task)) continue;
         uint32_t visible = threads ? pid_namespace_task_nr(task, pid_ns) :
             pid_namespace_tgid_nr(task, pid_ns);
         if (visible) ids[count++] = visible;
     }
-    raw_spin_unlock_irqrestore(&scheduler_lock, flags);
+    kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
     if (!threads) sort_ids(ids, count, 1u << 31);
     for (size_t i = 0; i < count && text->written < text->capacity; ++i) {
         if (threads || !i || ids[i] != ids[i-1]) {
@@ -553,7 +552,7 @@ static void cgroup_memory_read(struct cgroup *group, enum cgroup_file file,
                                struct text_stream *text, uint64_t *events_seen)
 {
     uint64_t flags;
-    raw_spin_lock_irqsave(&cgroup_account_lock, flags);
+    kernel_spin_lock_irqsave(&cgroup_account_lock, &flags);
     switch (file) {
     case CG_MEMORY_CURRENT: case CG_MEMORY_SWAP_CURRENT:
         text_unsigned(text, file == CG_MEMORY_CURRENT ? group->memory_current : group->memory_swap_current);
@@ -612,7 +611,7 @@ static void cgroup_memory_read(struct cgroup *group, enum cgroup_file file,
     }
     if (events_seen && !text->offset && text->capacity && cgroup_memory_events_file(file))
         *events_seen = cgroup_event_generation(group, file);
-    raw_spin_unlock_irqrestore(&cgroup_account_lock, flags);
+    kernel_spin_unlock_irqrestore(&cgroup_account_lock, flags);
 }
 
 /** @brief Render controls under scheduler_lock, settling all CPUs for cpu.stat.
@@ -637,7 +636,7 @@ static int cgroup_read_control(const struct storage_node *node, uint64_t offset,
         return 0;
     }
     uint64_t flags;
-    raw_spin_lock_irqsave(&scheduler_lock, flags);
+    kernel_spin_lock_irqsave(&scheduler_lock, &flags);
     switch (file) {
     case CG_TYPE: {
         enum cgroup_domain_type type = cgroup_domain_locked(g);
@@ -724,9 +723,9 @@ static int cgroup_read_control(const struct storage_node *node, uint64_t offset,
         text_unsigned(&text, file == CG_PIDS_CURRENT ? g->charged : file == CG_PIDS_PEAK ? g->peak :
             file == CG_PIDS_EVENTS ? g->events : g->local_events);
         text_string(&text, "\n"); break;
-    default: raw_spin_unlock_irqrestore(&scheduler_lock, flags); return -EINVAL;
+    default: kernel_spin_unlock_irqrestore(&scheduler_lock, flags); return -EINVAL;
     }
-    raw_spin_unlock_irqrestore(&scheduler_lock, flags);
+    kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
     *read = text.written;
     return 0;
 }
@@ -977,17 +976,17 @@ static int cgroup_write_command(struct cgroup *g, enum cgroup_file file,
     if (rc) return rc;
     if (file == CG_MEMORY_SWAP_MAX) {
         uint64_t flags;
-        raw_spin_lock_irqsave(&cgroup_account_lock, flags);
+        kernel_spin_lock_irqsave(&cgroup_account_lock, &flags);
         g->memory_swap_max_bytes = limit;
-        raw_spin_unlock_irqrestore(&cgroup_account_lock, flags);
+        kernel_spin_unlock_irqrestore(&cgroup_account_lock, flags);
         *written = length;
         return 0;
     }
     uint64_t flags;
-    raw_spin_lock_irqsave(&scheduler_lock, flags);
+    kernel_spin_lock_irqsave(&scheduler_lock, &flags);
     uint32_t old_subtree_control = g->subtree_control;
     if (file == CG_SUBTREE && (enable || disable)) {
-        const struct task_struct *caller = sched_current_task();
+        const struct task *caller = sched_current_task();
         if ((enable | disable) & CGROUP_CTL_CPU) sched_cpu_accounting_sync_locked();
         rc = cgroup_set_subtree_locked(g, enable, disable,
             caller ? caller->fsuid : 0, caller ? caller->fsgid : 0);
@@ -1019,10 +1018,10 @@ static int cgroup_write_command(struct cgroup *g, enum cgroup_file file,
         g->cpu_throttled = false;
         sched_request_reschedule_all_online();
     }
-    raw_spin_unlock_irqrestore(&scheduler_lock, flags);
+    kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
     if (rc) return rc;
     if (file == CG_MEMORY_MAX || file == CG_MEMORY_HIGH) {
-        struct task_struct *task = sched_current_task();
+        struct task *task = sched_current_task();
         bool file_write = task && task->regular_io.active && task->syscall_file &&
             (task->syscall_file->node.flags & STORAGE_NODE_FLAG_CGROUP);
         bool nonblocking = file_write && (task->syscall_file->flags & LINUX_O_NONBLOCK);
@@ -1089,14 +1088,13 @@ static int cgroup_file_open(void *context, const struct storage_node *node, uint
     if (!snapshot) return -ENOMEM;
     task_groups_retain(cred.groups);
     *snapshot = (struct cgroup_control_open){.cred = cred,
-        .ns = writing ? cgroup_current_namespace() : NULL};
-    get_cgroup_ns(snapshot->ns);
+        .ns = writing ? cgroup_namespace_get(cgroup_current_namespace()) : NULL};
     if (file == CG_EVENTS || memory_events) {
         uint64_t lock_flags;
-        raw_spinlock_t *lock = memory_events ? &cgroup_account_lock : &scheduler_lock;
-        raw_spin_lock_irqsave(lock, lock_flags);
+        struct kernel_spinlock *lock = memory_events ? &cgroup_account_lock : &scheduler_lock;
+        kernel_spin_lock_irqsave(lock, &lock_flags);
         snapshot->events_seen = cgroup_event_generation(g, file);
-        raw_spin_unlock_irqrestore(lock, lock_flags);
+        kernel_spin_unlock_irqrestore(lock, lock_flags);
     }
     *state = snapshot;
     return 0;
@@ -1124,14 +1122,14 @@ static bool cgroup_file_poll(void *context, const struct storage_node *node, voi
     const struct cgroup_control_open *snapshot = state;
     const struct cgroup *group = cgroup_find(node->first_cluster);
     uint64_t flags;
-    raw_spinlock_t *lock = memory_events ? &cgroup_account_lock : &scheduler_lock;
-    raw_spin_lock_irqsave(lock, flags);
+    struct kernel_spinlock *lock = memory_events ? &cgroup_account_lock : &scheduler_lock;
+    kernel_spin_lock_irqsave(lock, &flags);
     *ready = events & (POLLIN | POLLRDNORM | POLLOUT | POLLWRNORM);
     uint64_t current = group ? cgroup_event_generation(group, file) : 0;
     if (!node_live(group, node) || snapshot->events_seen != current)
         *ready |= POLLERR | (events & POLLPRI);
     if (generation) *generation = current;
-    raw_spin_unlock_irqrestore(lock, flags);
+    kernel_spin_unlock_irqrestore(lock, flags);
     return true;
 }
 
@@ -1148,7 +1146,7 @@ static int cgroup_file_write(void *context, struct storage_node *node, void *sta
     struct cgroup *g = cgroup_find(node->first_cluster);
     enum cgroup_file file = node_file(node);
     if (!node_live(g, node)) {
-        const struct task_struct *task = sched_current_task();
+        const struct task *task = sched_current_task();
         if (file == CG_MEMORY_HIGH && task && task->regular_io.active &&
             length && task->regular_io.cgroup_command_bytes == length &&
             task->syscall_file && task->syscall_file->node.entry_id == node->entry_id) {
@@ -1168,7 +1166,7 @@ static void cgroup_file_close(void *context, const struct storage_node *node, vo
     (void)context; (void)node;
     struct cgroup_control_open *snapshot = state;
     task_groups_put(snapshot->cred.groups);
-    put_cgroup_ns(snapshot->ns);
+    cgroup_namespace_put(snapshot->ns);
     kernel_free(snapshot);
 }
 
@@ -1235,7 +1233,7 @@ static const struct vfs_backend_ops cgroup_ops = {
 
 /** @brief Attach the unified hierarchy at the filesystem context's retained root. */
 int cgroup2_create_vfs_mount_in_namespace(const struct cgroup_namespace *ns,
-        const char *source, uint64_t flags, const char *options, struct mount **out)
+        const char *source, uint64_t flags, const char *options, struct vfs_mount **out)
 {
     if (!out) return -EINVAL;
     *out = NULL;
@@ -1254,7 +1252,7 @@ int cgroup2_create_vfs_mount_in_namespace(const struct cgroup_namespace *ns,
 }
 
 int cgroup2_create_vfs_mount(const char *source, uint64_t flags, const char *options,
-                            struct mount **out)
+                            struct vfs_mount **out)
 {
     return cgroup2_create_vfs_mount_in_namespace(cgroup_current_namespace(), source, flags, options, out);
 }

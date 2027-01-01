@@ -2,13 +2,13 @@
 #define RELIEFNT_NET_PACKET_H
 #include <reliefnt/types.h>
 struct task_file;
-struct net;
+struct net_namespace;
 #define TASK_FILE_KIND_PACKET 3u
 /** @brief Borrow the network retained by a raw/packet socket description.
  * @param file Pinned description under execution ownership, or NULL.
  * @return Borrowed creating network, NULL for the initial network or another kind.
  */
-struct net *task_packet_namespace(const struct task_file *file);
+struct net_namespace *task_packet_namespace(const struct task_file *file);
 /** @brief Dispatch raw IPv4 and Ethernet socket operations under the execution lock.
  * @param number Native syscall number.
  * @param a0 First native argument.
@@ -90,12 +90,15 @@ int task_packet_available(struct task_file *file);
  * @param ns Borrowed network, NULL for the permanent initial network.
  * @param ifindex Stable ingress interface. @param frame Borrowed frame.
  * @param length Complete Ethernet frame length. */
-void net_packet_input_on(struct net *ns, uint32_t ifindex, const void *frame, uint32_t length);
+void net_packet_input_on(struct net_namespace *ns, uint32_t ifindex, const void *frame, uint32_t length);
 
 
 /** @brief Wake initial-network raw sockets bound to a removed physical device.
  * @param ifindex Removed initial-network device. */
 void net_packet_device_detached(uint32_t ifindex);
 
+/* The Linux ping socket group range uses kernel GIDs and is scoped to a netns. */
+void net_ping_group_get(struct net_namespace *ns, uint32_t group[2]);
+void net_ping_group_set(struct net_namespace *ns, const uint32_t group[2]);
 
 #endif

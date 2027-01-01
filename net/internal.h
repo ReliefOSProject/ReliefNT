@@ -6,6 +6,7 @@
  * Handles interfaces, packet transport, TCP state, and user-facing requests.
  */
 #include <reliefnt/console.h>
+#include <reliefnt/e1000.h>
 #include <reliefnt/heap.h>
 #include <reliefnt/net.h>
 #include <reliefnt/net_device.h>
@@ -24,6 +25,7 @@
 #include <reliefnt/time.h>
 #include <reliefnt/wait.h>
 
+#include <reliefos/device_abi.h>
 
 #define ETH_TYPE_IPV4 0x0800u
 #define ETH_TYPE_ARP 0x0806u
@@ -83,7 +85,7 @@
 #define NET_NTP_UNIX_EPOCH_OFFSET 2208988800ULL
 
 struct net_arp_wait {
-    struct net *net_ns;
+    struct net_namespace *net_ns;
     uint32_t ifindex;
     uint32_t ip;
     uint8_t mac[6];
@@ -151,7 +153,7 @@ struct net_arp_cache_entry {
  * network reference and the object. Accepted children retain the listener's network.
  */
 struct net_socket {
-    struct net *net_ns;
+    struct net_namespace *net_ns;
     uint32_t used;
     bool fd_owned;
     bool owns_net_ns;
@@ -977,7 +979,7 @@ int net_socket_close(struct reliefos_net_socket_close *request,
  * @note request->count may exceed the fixed UAPI entry-array capacity.
  */
 int net_connections(struct reliefos_net_connection_list *request,
-                    const struct task_struct *viewer);
+                    const struct task *viewer);
 
 /**
  * @brief Report readiness for an AF_INET socket to poll/select/epoll.
@@ -1045,9 +1047,16 @@ void net_close_owner_sockets(uint32_t owner_pid);
 void net_driver_detached(void);
 
 
+/**
+ * Net device info.
+ * @param flags Identifier or flags controlling the operation.
+ * @param mac_value Value supplied by the caller.
+ * @param local_ip Value supplied by the caller.
+ */
+void net_device_info(uint32_t *flags, uint64_t *mac_value, uint32_t *local_ip);
 
 /** @copydoc net_interface_ioctl */
-int net_interface_ioctl(struct net *ns, uint32_t request, uint64_t address);
+int net_interface_ioctl(struct net_namespace *ns, uint32_t request, uint64_t address);
 
 /** @brief Report the real administrative and hardware state of eth0. */
 bool net_interface_ready(void);
@@ -1060,28 +1069,28 @@ void net_arp_cache_clear_on(uint32_t ifindex);
  * @param ifindex Egress link. @param ip Next-hop IPv4, host order.
  * @param timeout_ms Bounded wait. @param out_mac Six writable bytes.
  * @return Zero or negative errno/legacy timeout status. */
-int net_resolve_mac_on(struct net *ns, uint32_t ifindex, uint32_t ip, uint32_t timeout_ms, uint8_t out_mac[6]);
+int net_resolve_mac_on(struct net_namespace *ns, uint32_t ifindex, uint32_t ip, uint32_t timeout_ms, uint8_t out_mac[6]);
 /** @brief Construct the link header with the selected device's source MAC.
  * @param ifindex Egress link. @param frame Fourteen writable bytes.
  * @param dst_mac Six destination bytes. @param type Host-order EtherType. */
-void net_write_eth_on(struct net *ns, uint32_t ifindex, uint8_t *frame, const uint8_t *dst_mac, uint16_t type);
+void net_write_eth_on(struct net_namespace *ns, uint32_t ifindex, uint8_t *frame, const uint8_t *dst_mac, uint16_t type);
 /** @brief Match the frame destination against a specific link and multicast policy.
  * @param ifindex Ingress link. @param frame Fourteen readable bytes.
  * @return Nonzero for an accepted link-layer destination. */
-int net_frame_for_us_on(struct net *ns, uint32_t ifindex, const uint8_t *frame);
+int net_frame_for_us_on(struct net_namespace *ns, uint32_t ifindex, const uint8_t *frame);
 /** @brief Validate and process ARP while preserving ingress link identity.
  * @param ifindex Ingress link. @param frame Borrowed Ethernet frame.
  * @param len Frame bytes. @param wait Optional matching synchronous waiter. */
-void net_handle_arp_on(struct net *ns, uint32_t ifindex, const uint8_t *frame, uint32_t len, struct net_arp_wait *wait);
+void net_handle_arp_on(struct net_namespace *ns, uint32_t ifindex, const uint8_t *frame, uint32_t len, struct net_arp_wait *wait);
 /** @brief Validate and dispatch IPv4 using the receiving interface.
  * @param ifindex Ingress link. @param frame Borrowed Ethernet frame. @param len Bytes.
  * @param ping Optional ICMP waiter. @param udp Optional UDP waiter. @param tcp Optional TCP waiter. */
-void net_handle_ipv4_on(struct net *ns, uint32_t ifindex, const uint8_t *frame, uint32_t len,
+void net_handle_ipv4_on(struct net_namespace *ns, uint32_t ifindex, const uint8_t *frame, uint32_t len,
                          struct net_ping_wait *ping, struct net_udp_wait *udp, struct net_tcp_wait *tcp);
 /** @brief Deliver checked IPv4 UDP with the original ingress interface.
  * @param ifindex Ingress link. @param ip Packet. @param total_len IP bytes.
  * @param ihl Header bytes. @param src_ip Host-order source. @param wait Optional waiter. */
-void net_handle_udp_on(struct net *ns, uint32_t ifindex, const uint8_t *ip, uint32_t total_len,
+void net_handle_udp_on(struct net_namespace *ns, uint32_t ifindex, const uint8_t *ip, uint32_t total_len,
                         uint32_t ihl, uint32_t src_ip, struct net_udp_wait *wait);
 
 
@@ -1090,7 +1099,7 @@ void net_handle_udp_on(struct net *ns, uint32_t ifindex, const uint8_t *ip, uint
  * @param ifindex Ingress. @param ip IP packet. @param total_len Bytes. @param ihl Header size.
  * @param src_ip Peer address. @param source_mac Peer MAC or NULL for loopback.
  * @param wait Optional synchronous waiter. */
-void net_handle_tcp_on(struct net *ns, uint32_t ifindex, const uint8_t *ip, uint32_t total_len,
+void net_handle_tcp_on(struct net_namespace *ns, uint32_t ifindex, const uint8_t *ip, uint32_t total_len,
                         uint32_t ihl, uint32_t src_ip, const uint8_t *source_mac, struct net_tcp_wait *wait);
 /** @brief Create an incoming IPv4 child associated with its ingress link.
  * @param ifindex Ingress. @param listener Parent. @param source Peer. @param destination Local.
@@ -1107,5 +1116,10 @@ struct net_socket *net_tcp_passive4_on(uint32_t ifindex, struct net_socket *list
 int net_send_udp_to_mac_on(uint32_t ifindex, const uint8_t *mac, uint32_t source,
     uint32_t destination, uint16_t source_port, uint16_t destination_port,
     const uint8_t *payload, uint32_t length);
+
+/** @brief Query whether device-state allocation retries remain pending. @return Retry hint. */
+bool net_device_registration_pending(void);
+/** @brief Retry one failed interface registration under execution ownership. */
+void net_device_retry_registration(void);
 
 #endif

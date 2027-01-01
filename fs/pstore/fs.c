@@ -103,7 +103,7 @@ static int pstore_readdir(void *context, const struct storage_node *node, uint64
 }
 
 /** @brief Apply root ownership and protect crash diagnostics from ordinary users. */
-static int pstore_permissions(void *context, const struct path *path,
+static int pstore_permissions(void *context, const struct vfs_path *path,
                                struct reliefos_permissions *out, bool write)
 {
     (void)context;
@@ -114,39 +114,39 @@ static int pstore_permissions(void *context, const struct path *path,
 }
 
 /** @brief Report inode identity, link count, byte count and recovered crash time. */
-static int pstore_stat(void *context, const struct path *path, struct kstat *out)
+static int pstore_stat(void *context, const struct vfs_path *path, struct linux_stat_abi *out)
 {
     const struct storage_node *node = vfs_path_node(path);
     bool root = node->entry_id == PSTORE_ROOT_INODE;
     struct reliefos_permissions mode;
     pstore_permissions(context, path, &mode, false);
-    *out = (struct kstat){.dev = PSTORE_DEVICE, .ino = node->entry_id,
-        .nlink = 2, .mode = (root ? S_IFDIR : S_IFREG) | mode.mode,
-        .size = (int64_t)node->size, .blksize = 4096,
-        .blocks = (int64_t)((node->size + 511u) / 512u)};
+    *out = (struct linux_stat_abi){.st_dev = PSTORE_DEVICE, .st_ino = node->entry_id,
+        .st_nlink = 2, .st_mode = (root ? LINUX_S_IFDIR : LINUX_S_IFREG) | mode.mode,
+        .st_size = (int64_t)node->size, .st_blksize = 4096,
+        .st_blocks = (int64_t)((node->size + 511u) / 512u)};
     if (!root) {
         uint32_t slot = (uint32_t)(node->entry_id - PSTORE_ROOT_INODE - 1);
         const struct ramoops_record *record = &ramoops_records[slot];
-        out->nlink = record_present(slot) ? 1 : 0;
-        out->atime.tv_sec = out->mtime.tv_sec = out->ctime.tv_sec = (int64_t)record->seconds;
-        out->atime.tv_nsec = out->mtime.tv_nsec = out->ctime.tv_nsec = record->microseconds * 1000u;
+        out->st_nlink = record_present(slot) ? 1 : 0;
+        out->atime_sec = out->mtime_sec = out->ctime_sec = (int64_t)record->seconds;
+        out->atime_nsec = out->mtime_nsec = out->ctime_nsec = record->microseconds * 1000u;
     }
     return 0;
 }
 
 /** @brief Identify the filesystem with the Linux pstore statfs magic. */
 static int pstore_statfs(void *context, const struct storage_node *node,
-                         struct kstatfs *out)
+                         struct linux_statfs_abi *out)
 {
     (void)context;
     (void)node;
-    *out = (struct kstatfs){.f_type = PSTORE_MAGIC, .f_bsize = 4096,
-        .f_frsize = 4096, .f_namelen = VFS_NAME_MAX, .f_fsid = {{PSTORE_DEVICE, 0}}};
+    *out = (struct linux_statfs_abi){.f_type = PSTORE_MAGIC, .f_bsize = 4096,
+        .f_frsize = 4096, .f_namelen = VFS_NAME_MAX, .f_fsid = {PSTORE_DEVICE, 0}};
     return 0;
 }
 
 /** @brief Erase the exact retained record after the VFS authorizes unlink. */
-static int pstore_remove(void *context, const struct path *path, bool directory)
+static int pstore_remove(void *context, const struct vfs_path *path, bool directory)
 {
     (void)context;
     if (directory) return -EPERM;
@@ -170,7 +170,7 @@ static const struct vfs_backend_ops pstore_ops = {
 
 /** @copydoc pstore_create_mount */
 int pstore_create_mount(const char *source, uint64_t flags, const char *options,
-                        struct mount **out)
+                        struct vfs_mount **out)
 {
     *out = NULL;
     int rc = pstore_remount(NULL, flags & VFS_SUPER_POLICY_MASK, options);

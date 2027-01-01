@@ -1,146 +1,164 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include "internal.h"
-#include "../ethernet.h"
-#include <linux/dma-mapping.h>
+#include <reliefnt/heap.h>
+#include <reliefnt/net_device.h>
 
-static const struct pci_device_id vmxnet3_ids[] = {
-    { PCI_DEVICE(0x15ad, 0x07b0), .class = 0x020000, .class_mask = 0xffff00 },
-    { }
-};
-MODULE_DEVICE_TABLE(pci, vmxnet3_ids);
-
-static u32 get_link(struct net_device *dev)
+static struct vmx_device *devices;
+/** @brief Report this controller's carrier. @param context Pinned device. @return Nonzero when
+ * ready. */
+static int ready(void *context)
 {
-    return vmx_link(netdev_priv(dev));
+    return vmx_link(context);
 }
-
-static netdev_tx_t vmx_xmit(struct sk_buff *skb, struct net_device *dev)
+/** @brief Return this controller's station address. @param context Pinned device. @return Six
+ * bytes. */
+static const uint8_t *mac(void *context)
 {
-    int rc = skb_linearize(skb);
-    if (!rc) rc = vmx_send(netdev_priv(dev), skb->data, skb->len);
-    return ethernet_tx_complete(dev, skb, rc);
+    return ((struct vmx_device *)context)->mac;
 }
-
-static int vmx_poll(struct napi_struct *napi, int budget)
+/** @brief Transmit through one controller. @param context Pinned device. @param frame Frame bytes.
+ * @param length Byte count. @return Zero or negative errno. */
+static int send(void *context, const void *frame, uint32_t length)
 {
-    struct vmx_device *d = netdev_priv(napi->dev);
-    int done = 0;
-    while (done < budget) {
-        struct sk_buff *skb = ethernet_rx_buffer(napi, VMX_BUFFER_BYTES);
-        if (!skb) break;
-        uint32_t length = 0;
-        int result = vmx_receive(d, skb->data, VMX_BUFFER_BYTES, &length);
-        if (!result) break;
-        ethernet_rx_complete(napi, result, length);
-        ++done;
-        if (result < 0) break;
-    }
-    if (done < budget && napi_complete_done(napi, done))
-        vmx_interrupt_complete(d);
-    return done;
+    return vmx_send(context, frame, length);
 }
-
-static int vmx_open(struct net_device *dev)
+/** @brief Receive through one controller. @param context Pinned device. @param frame Output. @param
+ * capacity Output size. @param length Returned size. @return One, zero or negative errno. */
+static int receive(void *context, void *frame, uint32_t capacity, uint32_t *length)
 {
-    struct vmx_device *d = netdev_priv(dev);
-    napi_enable(&d->napi);
-    netif_start_queue(dev);
-    if (d->irq_handle) napi_schedule(&d->napi);
-    return 0;
+    return vmx_receive(context, frame, capacity, length);
 }
-
-static int vmx_close(struct net_device *dev)
+/** @brief Copy the controller identity. @param context Pinned device. @param out Nullable caller
+ * output. */
+static void info(void *context, struct e1000_info *out)
 {
-    struct vmx_device *d = netdev_priv(dev);
-    netif_stop_queue(dev);
-    napi_disable(&d->napi);
-    return 0;
+    struct vmx_device *d = context;
+    if (!out)
+        return;
+    *out = (struct e1000_info){.present = 1,
+                               .active = vmx_link(d) != 0,
+                               .vendor_id = d->pci.vendor_id,
+                               .device_id = d->pci.device_id,
+                               .bus = d->pci.bus,
+                               .slot = d->pci.slot,
+                               .function = d->pci.function};
+    for (unsigned i = 0; i < 6; ++i)
+        out->mac[i] = d->mac[i];
 }
+static const struct reliefnt_netdev_ops ops = {
+    RELIEFNT_NETDEV_OPS_VERSION, sizeof(ops), ready, mac, send, receive, info};
 
-static const struct net_device_ops netdev_ops = {
-    .ndo_open = vmx_open, .ndo_stop = vmx_close, .ndo_start_xmit = vmx_xmit,
-};
-static const struct ethtool_ops ethtool_ops = { .get_link = get_link };
-
-static void stop_device(struct vmx_device *d)
+/** @brief Quiesce and release one controller, retaining it on unsafe STOP.
+ * @param d Exclusively owned context. @return Zero or negative errno.
+ */
+static int stop_device(struct vmx_device *d)
 {
-    if (vmx_hardware_stop(d))
-        pr_warn("%s controller stop failed\n", pci_name(d->pdev));
-    if (!d->command_saved || net_dma_stopped(d->pdev))
-        vmx_free(d);
+    int rc = vmx_hardware_stop(d);
+    if (rc)
+        return rc;
+    vmx_free(d);
     for (unsigned i = 0; i < 2; ++i)
         if (d->bar[i])
-            pci_iounmap(d->pdev, d->bar[i]);
-    if (d->regions_requested) pci_release_regions(d->pdev);
-    if (d->command_saved)
-        pci_write_config_word(d->pdev, PCI_COMMAND, d->original_command & ~PCI_COMMAND_MASTER);
-}
-
-static void release_device(struct vmx_device *d)
-{
-    unregister_netdev(d->netdev);
-    stop_device(d);
-    netif_napi_del(&d->napi);
-    free_netdev(d->netdev);
-}
-
-static int vmx_probe(struct pci_dev *pdev, const struct pci_device_id *id)
-{
-    (void)id;
-    int rc = dma_set_mask_and_coherent(&pdev->dev, DMA_BIT_MASK(64));
-    if (rc) rc = dma_set_mask_and_coherent(&pdev->dev, DMA_BIT_MASK(32));
-    if (rc) goto failed;
-    struct net_device *dev = alloc_etherdev(sizeof(struct vmx_device));
-    rc = -ENOMEM;
-    if (!dev) goto failed;
-    struct vmx_device *d = netdev_priv(dev);
-    d->pdev = pdev;
-    d->netdev = dev;
-    SET_NETDEV_DEV(dev, &pdev->dev);
-    dev->netdev_ops = &netdev_ops;
-    dev->ethtool_ops = &ethtool_ops;
-    netif_napi_add(dev, &d->napi, vmx_poll);
-    rc = vmx_hardware_start(d);
-    if (!rc) vmx_interrupt_prepare(d);
-    if (!rc) rc = vmx_allocate(d);
-    if (!rc) rc = vmx_activate(d);
-    if (!rc) {
-        eth_hw_addr_set(dev, d->mac);
-        rc = register_netdev(dev);
+            d->api->unmap_mmio(d->bar[i], VMX_BAR_BYTES);
+    if (d->command_saved) {
+        const struct reliefos_driver_pci_device *p = &d->pci;
+        d->api->pci_write16(p->bus, p->slot, p->function, 4, d->original_command);
     }
-    if (rc) {
-        release_device(d);
-        goto failed;
-    }
-    pci_set_drvdata(pdev, dev);
-    d->ifindex = dev->ifindex;
-    d->netdev->irq = d->irq_handle;
-    __atomic_store_n(&d->active, true, __ATOMIC_RELEASE);
-    if (d->irq_handle) napi_schedule(&d->napi);
-    pr_info(
-                     "[vmxnet3] %02x:%02x.%u MAC=%02x:%02x:%02x:%02x:%02x:%02x link=%s irq=%s\n",
-                     pdev->bus->number, PCI_SLOT(pdev->devfn), PCI_FUNC(pdev->devfn), d->mac[0], d->mac[1], d->mac[2],
-                     d->mac[3], d->mac[4], d->mac[5], get_link(dev) ? "up" : "down",
-                     d->irq_mode==1 ? "msix" : d->irq_mode==2 ? "msi" : "poll");
     return 0;
-failed:
-    pr_warn("[vmxnet3] %02x:%02x.%u initialization failed (%d)\n",
-                     pdev->bus->number, PCI_SLOT(pdev->devfn), PCI_FUNC(pdev->devfn), rc);
-    return rc;
 }
-
-static void vmx_remove(struct pci_dev *pdev)
+/** @brief Probe all matching PCI functions and register independent NICs.
+ * @param api Validated services retained until fini. @return Zero or negative Linux errno.
+ */
+static int start(const struct reliefos_driver_kernel_api *api)
 {
-    struct net_device *dev = pci_get_drvdata(pdev);
-    if (!dev) return;
-    pci_set_drvdata(pdev, NULL);
-    release_device(netdev_priv(dev));
+    if (!api || api->abi_version != RELIEFOS_DRIVER_ABI_VERSION ||
+        api->struct_size < RELIEFOS_DRIVER_PHYS_MAP_API_SIZE || !api->pci_enumerate ||
+        !api->pci_read16 || !api->pci_write16 || !api->pci_read32 || !api->map_mmio ||
+        !api->unmap_mmio || !api->alloc_dma || !api->free_dma || !api->phys_to_virt ||
+        !api->console_log || !api->report_teardown_failure)
+        return -22;
+    int first_error = 0;
+    unsigned registered = 0;
+    for (uint32_t index = 0;; ++index) {
+        struct reliefos_driver_pci_device pci;
+        int rc = api->pci_enumerate(index, &pci);
+        if (rc == -19)
+            break;
+        if (rc) {
+            if (!first_error)
+                first_error = rc;
+            break;
+        }
+        if (pci.vendor_id != 0x15ad || pci.device_id != 0x07b0 || pci.class_code != 2 ||
+            pci.subclass != 0)
+            continue;
+        struct vmx_device *d = kernel_malloc(sizeof(*d));
+        if (!d) {
+            if (!first_error)
+                first_error = -12;
+            break;
+        }
+        *d = (struct vmx_device){.api = api, .pci = pci, .next = devices};
+        devices = d;
+        rc = vmx_hardware_start(d);
+        if (!rc)
+            vmx_interrupt_prepare(d);
+        if (!rc)
+            rc = vmx_allocate(d);
+        if (!rc)
+            rc = vmx_activate(d);
+        if (!rc) {
+            uint32_t ifindex=0;
+            rc = driver_register_netdev(&ops, d, &ifindex);
+            if (!rc) {
+                d->ifindex=ifindex;
+                __atomic_store_n(&d->active,true,__ATOMIC_RELEASE);
+                if (d->irq_handle) netdev_rx_notify(d->ifindex);
+            }
+        }
+        if (rc) {
+            api->console_log(CONSOLE_LOG_WARN, "[vmxnet3] %02x:%02x.%u initialization failed: %d\n",
+                             pci.bus, pci.slot, pci.function, rc);
+            if (!first_error)
+                first_error = rc;
+            if (stop_device(d))
+                return rc;
+            devices = d->next;
+            kernel_free(d);
+            continue;
+        }
+        ++registered;
+        api->console_log(CONSOLE_LOG_INFO,
+                         "[vmxnet3] %02x:%02x.%u MAC=%02x:%02x:%02x:%02x:%02x:%02x link=%s irq=%s\n",
+                         pci.bus, pci.slot, pci.function, d->mac[0], d->mac[1], d->mac[2],
+                         d->mac[3], d->mac[4], d->mac[5], ready(d) ? "up" : "down",
+                         d->irq_mode==1 ? "msix" : d->irq_mode==2 ? "msi" : "poll");
+    }
+    return registered ? 0 : first_error ? first_error : -19;
 }
-
-static struct pci_driver vmxnet3_driver = {
-    .name = "vmxnet3", .id_table = vmxnet3_ids, .probe = vmx_probe, .remove = vmx_remove,
+/** @brief Drain controllers; retain any device whose DMA stop failed. */
+static void stop(void)
+{
+    struct vmx_device **link = &devices;
+    while (*link) {
+        struct vmx_device *d = *link;
+        int rc = stop_device(d);
+        if (rc) {
+            d->api->report_teardown_failure(rc);
+            link = &d->next;
+            continue;
+        }
+        *link = d->next;
+        kernel_free(d);
+    }
+}
+const struct reliefos_driver_module vmxnet3_driver_module = {
+    .magic = RELIEFOS_DRIVER_MODULE_MAGIC,
+    .abi_version = RELIEFOS_DRIVER_ABI_VERSION,
+    .struct_size = sizeof(struct reliefos_driver_module),
+    .kind = RELIEFOS_DRIVER_KIND_NETWORK,
+    .name = "vmxnet3",
+    .version = 2,
+    .init = start,
+    .fini = stop,
 };
-module_pci_driver(vmxnet3_driver);
-
-MODULE_LICENSE("Apache-2.0");
-MODULE_DESCRIPTION("ReliefNT VMware VMXNET3 Ethernet driver");

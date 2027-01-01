@@ -12,7 +12,7 @@
  * @return Zero, EINVAL for a malformed descriptor, or EFAULT for inaccessible data.
  * Called under execution ownership, after releasing scheduler_lock.
  */
-static int rseq_fixup(struct task_struct *task, struct trap_frame *frame)
+static int rseq_fixup(struct task *task, struct trap_frame *frame)
 {
     struct rseq area;
     struct rseq_cs section;
@@ -55,7 +55,7 @@ static int rseq_fixup(struct task_struct *task, struct trap_frame *frame)
  * @return Zero, a negative descriptor/usercopy error, or SWAP_STORAGE_CONTENDED
  * before any rseq updates have been written.
  */
-int sched_rseq_notify(struct task_struct *task, struct trap_frame *frame,
+int sched_rseq_notify(struct task *task, struct trap_frame *frame,
                        uint32_t cpu, bool fixup)
 {
     if (!task || task->kind != TASK_KIND_USER || !task->rseq_area) return 0;

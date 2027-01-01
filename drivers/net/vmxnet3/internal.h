@@ -1,13 +1,8 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #ifndef RELIEFNT_VMXNET3_INTERNAL_H
 #define RELIEFNT_VMXNET3_INTERNAL_H
-#include <linux/module.h>
-#include <linux/delay.h>
-#include <linux/jiffies.h>
-#include <linux/printk.h>
-#include <linux/pci.h>
-#include <linux/netdevice.h>
-#include <linux/spinlock.h>
+#include <reliefos/driver.h>
+#include <reliefnt/lock.h>
 
 /* VMXNET3 revision 1 / UPT 1: x86_64 little-endian wire fields. */
 #define VMX_BAR_BYTES 4096u
@@ -63,10 +58,9 @@ _Static_assert(VMX_RX_BODY_OFFSET + VMX_RX_BODY_COUNT * sizeof(struct vmx_desc) 
 _Static_assert(VMX_RXC_OFFSET + VMX_RXC_COUNT * 16 <= VMX_RING_PAGES * 4096, "ring allocation");
 
 struct vmx_device {
-    struct net_device *netdev;
-    struct pci_dev *pdev;
-    struct napi_struct napi;
-    bool regions_requested;
+    struct vmx_device *next;
+    const struct reliefos_driver_kernel_api *api;
+    struct reliefos_driver_pci_device pci;
     void *bar[2];
     uint16_t original_command;
     bool command_saved, exposed, active;
@@ -75,12 +69,12 @@ struct vmx_device {
     unsigned irq_mode;
     bool link_valid, link_up, auto_mask, irq_masked;
     uint8_t mac[6];
-    dma_addr_t shared_pa, rings_pa, tx_data_pa, rx_data_pa;
-    uint8_t *shared, *rings, *tx_data, *rx_data;
+    uint64_t shared_pa, rings_pa, tx_data_pa, rx_data_pa;
+    uint8_t *shared, *tx_data, *rx_data;
     volatile struct vmx_desc *tx, *txc, *rx, *rxc;
     unsigned tx_next, tx_clean, txc_next, tx_gen, txc_gen;
     unsigned rx_next, rx_fill, rxc_next, rx_gen, rxc_gen;
-    spinlock_t command_lock, tx_lock, rx_lock, irq_lock;
+    struct kernel_spinlock command_lock, tx_lock, rx_lock, irq_lock;
 };
 
 /** @brief Read a 32-bit device register from one retained MMIO lease.

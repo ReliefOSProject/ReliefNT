@@ -17,26 +17,26 @@ class ABIChanges(unittest.TestCase):
     def test_current_wire_contract(self):
         self.assertEqual(compare_abi(self.expected, self.current), [])
 
-    def test_incompatible_abi_edits_are_rejected(self):
-        for case in ("constant", "prefix-offset", "prefix-type", "tail-offset",
-                     "tail-type", "size", "extra-member"):
+    def test_incompatible_driver_edits_are_rejected(self):
+        for case in ("version", "prefix-offset", "prefix-type", "tail-offset",
+                     "tail-type", "size", "extra-service"):
             with self.subTest(case=case):
                 current = copy.deepcopy(self.current)
-                api = current["layout"]["reliefos_audio_format"]
-                if case == "constant":
-                    current["consts"]["RELIEFOS_PR_SET_UNAME_LINUX"] = 1
+                api = current["layout"]["reliefos_driver_kernel_api"]
+                if case == "version":
+                    current["consts"]["RELIEFOS_DRIVER_ABI_VERSION"] = 1
                 elif case == "prefix-offset":
                     api["members"][2][0] += 8
                 elif case == "prefix-type":
-                    api["members"][2][1] = "uint64_t struct_size"
+                    api["members"][2][1] = "uint64_t (*)(uint16_t) inb"
                 elif case == "tail-offset":
                     api["members"][-1][0] += 8
                 elif case == "tail-type":
-                    api["members"][-1][1] = "uint64_t sample_count"
+                    api["members"][-1][1] = "void *(*)(uint32_t) phys_to_virt"
                 elif case == "size":
                     api["size"] += 8
                 else:
-                    api["members"].append([72, "uint32_t extra_field"])
+                    api["members"].append([304, "void (*)(void) extra_service"])
                 self.assertTrue(compare_abi(self.expected, current), case)
 
     def test_unchanged_anonymous_type_across_clang_versions(self):

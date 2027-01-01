@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-obj-$(CONFIG_MOUSE_PS2) += psmouse.o
-psmouse-y := psmouse-base.o vmmouse.o
+obj-$(CONFIG_MOUSE_PS2) += mouse.o
+mouse-y := mouse_main.o module.o
 
 include $(srctree)/scripts/Makefile.module

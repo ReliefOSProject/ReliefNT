@@ -1,5 +1,4 @@
 /* SPDX-License-Identifier: Apache-2.0 */
-#include <reliefnt/lock.h>
 #include "internal.h"
 
 /** @brief Select and enumerate one retained native or builtin device directory.

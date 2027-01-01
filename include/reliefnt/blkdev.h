@@ -2,7 +2,6 @@
 #ifndef RELIEFNT_BLKDEV_H
 #define RELIEFNT_BLKDEV_H
 #include <reliefnt/types.h>
-#include <linux/kdev_t.h>
 
 struct module;
 struct block_device;
@@ -21,6 +20,8 @@ struct block_device_ref;
 #define BLOCK_TRANSPORT_NVME 3u
 #define BLOCK_TRANSPORT_MEMORY 4u
 #define BLOCK_TRANSPORT_USB 5u
+#define BLOCK_TRANSPORT_VIRTIO 6u
+#define BLOCK_TRANSPORT_MAPPER 7u
 
 struct block_io_stats {
     uint64_t reads, writes, read_sectors, write_sectors;
@@ -41,15 +42,29 @@ struct block_device_info {
     char model[41];
 };
 
-/* Pending reads in older controller drivers are detached on task exit. */
-struct block_transport_operations {
-    void (*cancel)(void *context, uint32_t pid);
+/* Task-context transport callbacks. The caller pins this registration's module
+ * and CPU buffer, but holds no registry/module lock. Drivers serialize their
+ * engines and DMA backing; zero means the complete block extent transferred,
+ * negative errno includes resumable -EAGAIN. CPU pointers are never bus addresses.
+ * All buffer extents are count*info.block_size bytes; first/count were checked. */
+struct block_device_operations {
+    int (*read)(void *context,uint64_t first,uint32_t count,void *buffer);
+    int (*write)(void *context,uint64_t first,uint32_t count,const void *buffer);
+    int (*flush)(void *context);
+    /* Optional task-exit drain; discard pending reads, never touch old buffers. */
+    void (*cancel)(void *context,uint32_t pid);
 };
 
-struct gendisk;
-/* Attach native inventory and task cancellation to an unpublished gendisk. */
-int block_disk_set_info(struct gendisk *disk, const struct block_device_info *info,
-                        const struct block_transport_operations *operations);
+/* Persistent immutable descriptor/context/operations, retained until final
+ * unregistration/owner cleanup. Registration itself never pins its module.
+ * Flush may be absent only for read-only or explicitly write-through devices. */
+struct block_device_registration {
+    struct block_device_info info;
+    const struct block_device_operations *operations;
+    void *context;
+    struct module *owner;
+};
+
 /* Owned noncopyable external reference. Mounts/OFDs/in-flight work retain one;
  * copying a token without another get is invalid. Empty tokens are all-zero. */
 struct block_device_ref {
@@ -62,7 +77,15 @@ struct block_device_ref {
  * no allocation, lock, provider callback or ownership transfer.
  */
 static inline uint64_t block_device_make_number(uint32_t major,uint32_t minor)
-{ return major>4095 || minor>1048575 ? 0 : new_encode_dev(MKDEV(major, minor)); }
+{ return major>4095 || minor>1048575 ? 0 : ((uint64_t)major<<8)|(minor&255u)|((uint64_t)(minor&~255u)<<12); }
+/** @brief Reserve a never-reused native disk or optical device identity.
+ * @param optical True for the standard major 11 optical namespace; false for
+ * dynamically numbered major 259 disks with 256 reserved partition minors.
+ * @return Nonzero Linux dev_t or zero on exhausted namespace. IRQ-safe short
+ * registry lock; no allocation/callback or module self-reference. Gaps survive
+ * failed probes and unload, preventing a stale inventory/OFD from aliasing reload.
+ */
+uint64_t block_device_allocate_number(bool optical);
 /** @brief Discard an exiting task's pending native transfers through pinned code.
  * @param pid Nonzero task identity; zero is ignored.
  * Execution/storage exclusion held by caller; no registry lock spans callbacks.
@@ -71,6 +94,39 @@ static inline uint64_t block_device_make_number(uint32_t major,uint32_t minor)
  */
 void block_device_cancel_all(uint32_t pid);
 
+/** @brief Publish a block transport after its owner cleanup obligation exists.
+ * @param registration Persistent immutable descriptor with nonzero dev_t, blocks,
+ * power-of-two block_size>=512, max_blocks, read and authorized write/flush ops.
+ * @return Zero or -EINVAL/-EBUSY/-ENOMEM/-EOVERFLOW/owner admission errno.
+ * Init or already-pinned task context; COMING owners cannot admit readers. No
+ * allocation, hardware or provider callback runs under registry/module locks.
+ */
+int register_block_device(const struct block_device_registration *registration);
+/** @brief Publish a read-only optical view and protect its backing disk.
+ * @param registration Built-in optical descriptor.
+ * @param source Borrowed owned reference to the backing disk.
+ * @param generation Backing disk generation sampled before preparing the view.
+ * @param allocation Optional descriptor allocation, transferred on success.
+ * Publication and write protection are atomic. The view is revoked with its
+ * backing disk. The allocation survives until the last held reference drops.
+ */
+int register_block_readonly_map(const struct block_device_registration *registration,
+                                const struct block_device_ref *source, uint64_t generation,
+                                void *allocation);
+/** @brief Unpublish an idle exact descriptor without stopping its hardware.
+ * @param registration Stable exact descriptor; owned context remains caller's.
+ * @return Zero, -ENOENT if absent, -EBUSY while external users remain, or -EINVAL.
+ * Task context. Busy leaves admission unchanged; module unload closes owner
+ * admission before quiesce. Controller STOP/free belongs to the driver's ledger.
+ */
+int unregister_block_device(const struct block_device_registration *registration);
+/** @brief Revoke a physically removed device while retaining its held identities.
+ * @param registration Persistent exact descriptor, held until idle unregister.
+ * @return Zero or -EINVAL/-ENOENT. Task context; no hardware call or wait.
+ * New gets/enumeration and held read/write/flush fail ENODEV. Existing tokens
+ * still retain immutable metadata and owner code until their normal put.
+ */
+int disconnect_block_device(const struct block_device_registration *registration);
 /** @brief Resolve dev_t and acquire both core identity and LIVE module ownership.
  * @param device Nonzero native dev_t identity.
  * @param out Required empty output, unchanged on error.
@@ -78,7 +134,6 @@ void block_device_cancel_all(uint32_t pid);
  * lock order; no callbacks/I/O/allocations. Caller later consumes with put.
  */
 int block_device_get(uint64_t device,struct block_device_ref *out);
-int block_device_retain(struct block_device *device, struct block_device_ref *out);
 /** @brief Enumerate admitted devices in monotonic registration order.
  * @param cursor Required in/out registration serial, zero starts enumeration.
  * @param out Required empty owned reference output, unchanged on failure.

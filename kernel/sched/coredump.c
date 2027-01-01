@@ -1,5 +1,4 @@
 /* SPDX-License-Identifier: Apache-2.0 */
-#include <reliefnt/lock.h>
 #include "internal.h"
 #include <reliefnt/coredump.h>
 #include <reliefnt/exec_file.h>
@@ -61,14 +60,14 @@ struct core_buffer {
 
 struct core_segment {
     struct elf64_phdr phdr;
-    struct path backing;
+    struct vfs_path backing;
     uint64_t file_offset, file_limit;
 };
 
 struct core_dump {
-    struct task_struct *owner;
+    struct task *owner;
     struct linux_siginfo signal;
-    struct path path;
+    struct vfs_path path;
     struct vfs_open_file *file;
     bool opened;
     struct core_segment *segments;
@@ -141,7 +140,7 @@ static struct linux_timeval core_timeval(uint64_t ticks)
  * @param dump Live dump retaining this thread. @param task Quiescent thread.
  * @return True after all register notes were emitted.
  */
-static bool core_thread_notes(struct core_dump *dump, struct task_struct *task)
+static bool core_thread_notes(struct core_dump *dump, struct task *task)
 {
     struct pid_namespace *pid_ns = dump->owner->pid_ns;
     struct core_prstatus note = {
@@ -166,9 +165,9 @@ static bool core_thread_notes(struct core_dump *dump, struct task_struct *task)
 /** @brief Borrow the actual retained path behind an ordinary file mapping.
  * @param vma Snapshot member. @return Backing path or NULL.
  */
-static const struct path *core_vma_path(const struct task_vma *vma)
+static const struct vfs_path *core_vma_path(const struct task_vma *vma)
 {
-    return vma->mapping_file ? &vma->mapping_file->filp.f_path : vfs_exec_source_path(vma->exec_source);
+    return vma->mapping_file ? &vma->mapping_file->path_ref : vfs_exec_source_path(vma->exec_source);
 }
 
 /** @brief Build the file mapping notes from held VMA paths in the victim's root.
@@ -184,7 +183,7 @@ static bool core_file_note(struct core_dump *dump)
     bool ok = false;
     for (uint32_t i = 0; i < dump->count; ++i) {
         const struct core_segment *segment = &dump->segments[i];
-        const struct path *path = &segment->backing;
+        const struct vfs_path *path = &segment->backing;
         if (!vfs_path_node(path)) continue;
         if (vfs_path_format_link(paths->ns, &paths->root, path, (char *)dump->buffer,
                                  sizeof(dump->buffer))) continue;
@@ -212,16 +211,16 @@ out:
  * @param task Crashing thread. @param vma Stable, nonempty mapping.
  * @return Bytes from the start of the mapping to include in its load segment.
  */
-static uint64_t core_vma_size(struct task_struct *task, const struct task_vma *vma)
+static uint64_t core_vma_size(struct task *task, const struct task_vma *vma)
 {
     uint64_t length = vma->end - vma->start;
     if (vma->flags & TASK_VMA_FLAG_VDSO) return length;
     if (vma->flags & (TASK_VMA_FLAG_DEVICE | TASK_VMA_FLAG_VVAR | TASK_VMA_FLAG_DONTDUMP)) return 0;
     if (vma->flags & (TASK_VMA_FLAG_ANON | TASK_VMA_FLAG_SYSV_SHM)) return length;
-    const struct path *path = core_vma_path(vma);
-    struct kstat stat;
+    const struct vfs_path *path = core_vma_path(vma);
+    struct linux_stat_abi stat;
     if (vma->flags & TASK_VMA_FLAG_SHARED)
-        return path && !vfs_path_stat(path, &stat) && !stat.nlink ? length : 0;
+        return path && !vfs_path_stat(path, &stat) && !stat.st_nlink ? length : 0;
     if ((vma->flags & TASK_VMA_FLAG_DYNAMIC_LOAD) && (vma->prot & LINUX_PROT_WRITE))
         return length;
     if (vma->flags & TASK_VMA_FLAG_FILE) {
@@ -234,7 +233,7 @@ static uint64_t core_vma_size(struct task_struct *task, const struct task_vma *v
         }
     }
     if (vma->file_offset || !(vma->prot & LINUX_PROT_READ)) return 0;
-    if (path && !vfs_path_stat(path, &stat) && (stat.mode & 0111)) return CORE_PAGE;
+    if (path && !vfs_path_stat(path, &stat) && (stat.st_mode & 0111)) return CORE_PAGE;
     uint8_t ident[4];
     uint32_t got = 0;
     if (user_copy_from_task(task, ident, vma->start, sizeof(ident)) &&
@@ -272,7 +271,7 @@ static void core_add_segment(struct core_dump *dump, const struct task_vma *vma)
  */
 static int core_build_layout(struct core_dump *dump)
 {
-    struct task_struct *task = dump->owner;
+    struct task *task = dump->owner;
     struct task_address_space_state *mm = sched_task_mm(task);
     uint32_t capacity = sched_task_vma_capacity(task);
     if (capacity >= (UINT32_MAX - 1) / 2) return -LINUX_EOVERFLOW;
@@ -306,7 +305,7 @@ static int core_build_layout(struct core_dump *dump)
     if (!core_buffer_append(&dump->headers, note_offset) || !core_thread_notes(dump, task))
         return -LINUX_ENOMEM;
     struct core_prpsinfo info = {
-        .state_name = 'R', .nice = task_nice(task),
+        .state_name = 'R', .nice = task->priority,
         .uid = user_namespace_id_from_kernel_munged(task->user_ns, false, task->uid),
         .gid = user_namespace_id_from_kernel_munged(task->user_ns, true, task->gid),
         .pid = pid_namespace_tgid_nr(task, task->pid_ns),
@@ -361,15 +360,15 @@ static int core_build_layout(struct core_dump *dump)
  */
 static int core_open(struct core_dump *dump)
 {
-    struct task_struct *task = dump->owner;
-    struct mnt_namespace *ns = sched_task_namespace(task);
+    struct task *task = dump->owner;
+    struct vfs_namespace *ns = sched_task_namespace(task);
     int rc = 0;
     if (!vfs_path_node(&dump->path)) {
         struct vfs_lookup_result parent = {0};
         rc = resolve_kernel_object_at_flags(ns, task, LINUX_AT_FDCWD, "core", false, false,
                                             VFS_LOOKUP_PARENT, &parent);
         if (rc) return rc;
-        struct path existing = {0};
+        struct vfs_path existing = {0};
         rc = vfs_path_lookup_child(&parent.path, parent.last, &existing);
         if (!rc) {
             rc = syscall_mutation_parent(task, &parent.path, &existing);
@@ -377,15 +376,15 @@ static int core_open(struct core_dump *dump)
         } else if (rc == -LINUX_ENOENT) rc = 0;
         vfs_path_put(&existing);
         struct reliefos_permissions mode;
-        if (!rc) rc = syscall_creation_mode(task, &parent.path, S_IFREG, 0600, &mode);
-        if (!rc) rc = vfs_path_create_masked(&parent.path, parent.last, S_IFREG, &mode,
+        if (!rc) rc = syscall_creation_mode(task, &parent.path, LINUX_S_IFREG, 0600, &mode);
+        if (!rc) rc = vfs_path_create_masked(&parent.path, parent.last, LINUX_S_IFREG, &mode,
                                              NULL, 0, *sched_task_umask(task), &dump->path);
         vfs_path_put(&parent.path);
     }
-    struct kstat stat;
+    struct linux_stat_abi stat;
     if (!rc) rc = vfs_path_stat(&dump->path, &stat);
-    if (!rc && ((stat.mode & S_IFMT) != S_IFREG || stat.nlink != 1 ||
-        stat.uid.val != task->fsuid || (stat.mode & 0677) != 0600)) rc = -LINUX_EACCES;
+    if (!rc && ((stat.st_mode & LINUX_S_IFMT) != LINUX_S_IFREG || stat.st_nlink != 1 ||
+        stat.st_uid != task->fsuid || (stat.st_mode & 0677) != 0600)) rc = -LINUX_EACCES;
     if (!rc) rc = vfs_path_write_get(&dump->path);
     if (rc) return rc;
     rc = vfs_file_open(&dump->path, LINUX_O_WRONLY | LINUX_O_LARGEFILE, &dump->file);
@@ -431,7 +430,7 @@ static int core_read_file(struct core_dump *dump, const struct core_segment *seg
  */
 static int core_write_step(struct core_dump *dump)
 {
-    struct mm_struct *as = sched_task_as(dump->owner);
+    struct address_space *as = sched_task_as(dump->owner);
     /* A CLONE_VM peer outside the dumped thread group can still edit an MM. */
     if (mm_context_vma_revision(as) != dump->mm_revision) return -LINUX_EINTR;
     if (dump->position < dump->headers.size) {
@@ -493,10 +492,10 @@ static int core_write_step(struct core_dump *dump)
     }
     /* Sparse positions can exist beyond the last actual write. */
     const uint8_t zero = 0;
-    struct kstat stat;
+    struct linux_stat_abi stat;
     int rc = vfs_path_stat(&dump->path, &stat);
     if (rc) return rc;
-    if ((uint64_t)stat.size < dump->end) {
+    if ((uint64_t)stat.st_size < dump->end) {
         dump->position = dump->end - 1;
         rc = core_write(dump, &zero, 1);
     }
@@ -506,14 +505,14 @@ static int core_write_step(struct core_dump *dump)
 /** @brief Check whether a native regular-file dump is admissible.
  * @param task Signal recipient under execution ownership. @return True if enabled.
  */
-static bool core_enabled(struct task_struct *task)
+static bool core_enabled(struct task *task)
 {
     return !task->core_dump && sched_task_limits(task)->core.rlim_cur >= CORE_PAGE &&
         !sched_task_mm(task)->nondumpable && sched_task_namespace(task);
 }
 
 /** @copydoc coredump_defer_signal */
-bool coredump_defer_signal(struct task_struct *task)
+bool coredump_defer_signal(struct task *task)
 {
     if (!core_enabled(task)) return false;
     sched_wake_fatal(task);
@@ -521,7 +520,7 @@ bool coredump_defer_signal(struct task_struct *task)
 }
 
 /** @copydoc coredump_start */
-void coredump_start(struct task_struct *task, const struct trap_frame *frame,
+void coredump_start(struct task *task, const struct trap_frame *frame,
                     const struct linux_siginfo *info)
 {
     if (!frame || (frame->cs & 3u) != 3u || !core_enabled(task)) return;
@@ -538,7 +537,7 @@ void coredump_start(struct task_struct *task, const struct trap_frame *frame,
 }
 
 /** @copydoc coredump_capture */
-void coredump_capture(struct task_struct *task, const struct trap_frame *frame)
+void coredump_capture(struct task *task, const struct trap_frame *frame)
 {
     if (!frame || (frame->cs & 3u) != 3u || task == task->core_dump->owner) return;
     task->frame = *frame;
@@ -546,7 +545,7 @@ void coredump_capture(struct task_struct *task, const struct trap_frame *frame)
 }
 
 /** @copydoc coredump_release_ready */
-bool coredump_release_ready(struct task_struct *task)
+bool coredump_release_ready(struct task *task)
 {
     struct core_dump *dump = task->core_dump;
     if (!kernel_execution_is_outermost()) return false;
@@ -587,7 +586,7 @@ bool coredump_release_ready(struct task_struct *task)
         console_debug("[reliefnt] core dump pid=%u stage=%s result=%d bytes=%llu\n",
                       dump->owner->pid, stage, rc, (unsigned long long)dump->written);
     uint32_t tgid = sched_task_tgid(dump->owner);
-    struct task_struct *leader = sched_find(tgid);
+    struct task *leader = sched_find(tgid);
     if (leader) leader->core_dumped = dumped;
     for (uint32_t i = 0; i < task_count; ++i) {
         if (tasks[i]->core_dump != dump) continue;

@@ -1,6 +1,0 @@
-# SPDX-License-Identifier: Apache-2.0
-obj-y := qspinlock.o lock.o mutex.o semaphore.o rwsem.o qrwlock.o
-obj-$(CONFIG_RT_MUTEXES) += rtmutex.o
-obj-$(CONFIG_LOCK_STAT) += profile.o
-
-include $(srctree)/scripts/Makefile.module

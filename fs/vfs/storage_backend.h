@@ -44,7 +44,7 @@ int storage_backend_lookup_vfs(void *context,const struct storage_node *parent,
  * @return Zero or negative errno; caller owns execution transaction and all
  * credential checks. No global namespace pathname is resolved.
  */
-int storage_backend_permissions(void *context,const struct path *path,
+int storage_backend_permissions(void *context,const struct vfs_path *path,
                                   struct reliefos_permissions *value,bool write);
 /* All below are explicit backing operations under execution ownership. */
 /* Roll back only a just-created internal/user member, never an old record. */
@@ -98,8 +98,8 @@ void storage_backend_access(void *context,const struct storage_node *node,uint64
  * no removed directory slot or displayed name is used as identity. Caller owns
  * execution; native I/O occurs without graph/module callback locks.
  */
-int storage_backend_getattr(void *context,const struct path *path,struct kstat *out);
-int storage_backend_statfs(void *context,const struct storage_node *node,struct kstatfs *out);
+int storage_backend_getattr(void *context,const struct vfs_path *path,struct linux_stat_abi *out);
+int storage_backend_statfs(void *context,const struct storage_node *node,struct linux_statfs_abi *out);
 int storage_backend_write(void *context,struct storage_node *node,uint64_t offset,
                              const void *bytes,uint32_t length,uint32_t *written);
 int storage_backend_truncate(void *context,struct storage_node *node,uint64_t length);
@@ -114,7 +114,7 @@ bool storage_backend_same_node(void *context,const struct storage_node *left,con
  * @return Zero or validation/readonly/stale/native errno. Caller authorizes;
  * execution ownership required; open backing remains pinned, no callback lock.
  */
-int storage_backend_remove_node(void *context,const struct path *path,bool directory);
+int storage_backend_remove_node(void *context,const struct vfs_path *path,bool directory);
 /** @brief Rename retained operands.
  * @param context Borrowed pinned instance. @param source Actual source member.
  * @param parent Destination directory. @param name Validated new component.
@@ -123,8 +123,8 @@ int storage_backend_remove_node(void *context,const struct path *path,bool direc
  * required; committed stays true on later persistence error and no callback
  * lock spans I/O. Graph operands and implementation remain owned by caller.
  */
-int storage_backend_rename_node(void *context,const struct path *source,const struct path *parent,
-                                   const char *name,const struct path *target,bool *committed);
+int storage_backend_rename_node(void *context,const struct vfs_path *source,const struct vfs_path *parent,
+                                   const char *name,const struct vfs_path *target,bool *committed);
 /** @brief Publish a hard link through the selected native inode operation.
  * @param context Borrowed pinned instance. @param source Actual source inode.
  * @param parent Retained destination directory. @param name Validated component.
@@ -143,5 +143,5 @@ int storage_backend_link_tmpfile_node(void *context,const struct storage_node *s
  * inode-lifetime support. Execution transaction required; backend I/O may wait.
  */
 int storage_create_vfs_mount(struct storage_volume *volume,struct module *owner,
-                               struct mount **out);
+                               struct vfs_mount **out);
 #endif

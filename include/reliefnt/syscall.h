@@ -327,7 +327,7 @@ struct linux_siginfo;
 #define RELIEFOS_ENAMETOOLONG LINUX_ENAMETOOLONG
 #define RELIEFOS_EOPNOTSUPP LINUX_EOPNOTSUPP
 
-struct task_struct;
+struct task;
 
 struct syscall_frame {
     uint64_t number;
@@ -385,23 +385,23 @@ int64_t syscall_dispatch(const struct syscall_frame *frame);
  * the CPU-reserved task with its frame/TLS prepared, or NULL when the caller
  * must run userland_schedule_from_frame() for signals or full scheduling.
  */
-struct task_struct *syscall_dispatch_frame(struct trap_frame *frame);
-bool ptrace_trap(struct task_struct *task, struct trap_frame *frame);
+struct task *syscall_dispatch_frame(struct trap_frame *frame);
+bool ptrace_trap(struct task *task, struct trap_frame *frame);
 /** @brief Report a user #DB trap and record its architectural status.
  * @param task Current user task. @param frame Live interrupted registers.
  * @param status Hardware DR6 read and cleared by the #DB dispatcher.
  * @return True when the task entered a ptrace stop.
  */
-bool ptrace_debug_trap(struct task_struct *task, struct trap_frame *frame,
+bool ptrace_debug_trap(struct task *task, struct trap_frame *frame,
                        uint64_t status) __attribute__((weak));
-bool ptrace_exec_event(struct task_struct *task);
+bool ptrace_exec_event(struct task *task);
 /** @brief Stop before applying a dequeued signal's disposition.
  * @param task Receiving task retained under execution ownership.
  * @param info Dequeued native siginfo, copied before returning.
  * @return True when a signal-delivery stop was published to the tracer.
  * SIGKILL bypasses this stop. Takes scheduler_lock and notifies after unlock.
  */
-bool ptrace_signal_stop(struct task_struct *task,
+bool ptrace_signal_stop(struct task *task,
                          const struct linux_siginfo *info) __attribute__((weak));
 /** @brief Publish the parent event and the automatically attached child's stop.
  * @param parent Creating tracee under scheduler_lock.
@@ -409,21 +409,21 @@ bool ptrace_signal_stop(struct task_struct *task,
  * @param flags Linux clone flags, including the exit signal.
  * @return Internal tracer PID to notify after unlocking, or zero.
  */
-uint32_t ptrace_fork_locked(struct task_struct *parent, struct task_struct *child,
+uint32_t ptrace_fork_locked(struct task *parent, struct task *child,
                             uint64_t flags) __attribute__((weak));
 /** @brief Report vfork completion before the parent's user return.
  * @param parent Parent whose vfork link was cleared under scheduler_lock.
  * @param child Completing child with its PID mapping still intact.
  * @return Internal tracer PID if a new stop is now visible, or zero.
  */
-uint32_t ptrace_vfork_done_locked(struct task_struct *parent,
-                                  struct task_struct *child) __attribute__((weak));
+uint32_t ptrace_vfork_done_locked(struct task *parent,
+                                  struct task *child) __attribute__((weak));
 /** @brief Publish the pre-cleanup Linux exit event of a quiescent tracee.
  * @param task Exiting task with saved registers, under scheduler_lock.
  * @return Internal tracer TID to notify after unlocking, or zero.
  * The caller retains the task's address space and resources until resumption.
  */
-uint32_t ptrace_exit_locked(struct task_struct *task) __attribute__((weak));
+uint32_t ptrace_exit_locked(struct task *task) __attribute__((weak));
 /** @brief Send the SIGCHLD notification for a published ptrace stop.
  * @param tracer_pid Internal tracer thread ID, or zero for no stop.
  * Caller holds execution ownership without scheduler_lock.
@@ -472,13 +472,13 @@ int syscall_handle_user_page_fault_detailed(uint64_t fault_addr, uint64_t error,
  * @return One if resolved; zero if unsupported or allocation fails. Never
  * performs backing I/O, usercopy or scheduling; caller keeps task/MM alive.
  */
-int syscall_handle_private_anon_fault(struct task_struct *task, uint64_t fault_addr, uint64_t error);
+int syscall_handle_private_anon_fault(struct task *task, uint64_t fault_addr, uint64_t error);
 /** @brief Validate a private anonymous demand fault without allocating.
  * @param task Current task under reader or writer ownership. @param fault_addr
  * Faulting user byte. @param error x86 page-fault flags.
  * @return True only for an eligible empty private anonymous mapping.
  */
-bool syscall_private_anon_fault_eligible(struct task_struct *task, uint64_t fault_addr, uint64_t error);
+bool syscall_private_anon_fault_eligible(struct task *task, uint64_t fault_addr, uint64_t error);
 /* Internal dispatcher result: no ABI layout or exported syscall is changed. */
 enum syscall_private_fault_result {
     SYSCALL_PRIVATE_FAULT_UNHANDLED = 0,
@@ -498,10 +498,10 @@ enum syscall_private_fault_result {
  * source and the task/MM are kept alive by execution ownership.
  */
 enum syscall_private_fault_result syscall_handle_private_page_fault(
-    struct task_struct *task, uint64_t fault_addr, uint64_t error, bool exclusive);
-int syscall_handle_task_page_fault(struct task_struct *task, uint64_t fault_addr, uint64_t error);
-int syscall_page_fault_signal_code(struct task_struct *task, uint64_t address);
-void syscall_mm_truncate_file(struct task_struct *task, const struct storage_node *node, uint64_t size);
+    struct task *task, uint64_t fault_addr, uint64_t error, bool exclusive);
+int syscall_handle_task_page_fault(struct task *task, uint64_t fault_addr, uint64_t error);
+int syscall_page_fault_signal_code(struct task *task, uint64_t address);
+void syscall_mm_truncate_file(struct task *task, const struct storage_node *node, uint64_t size);
 /** @brief Rearm write notification across aliases selected for writeback. */
 void syscall_mm_writeprotect_file(uint32_t volume, const struct storage_node *node,
                                  uint64_t start, uint64_t end);
@@ -557,10 +557,17 @@ int64_t syscall_mm_madvise(uint64_t addr, uint64_t len, uint64_t advice);
 /**
  * @brief Close and free every file descriptor still open in task.
  */
-void syscall_release_task_files(struct task_struct *task);
-void syscall_record_lock_cancel(struct task_struct *task);
-int syscall_unshare_task_files(struct task_struct *task);
-uint64_t task_socket_cancel_receive(struct task_struct *task);
+void syscall_release_task_files(struct task *task);
+void syscall_record_lock_cancel(struct task *task);
+/**
+ * @brief Retains shared descriptor backing objects after a task-table fork copy.
+ * @param parent Source task whose descriptor entries were copied.
+ * @param child Fork child containing the copied descriptor entries.
+ * @return Zero on success or a negative errno-style failure.
+ */
+int syscall_clone_task_files(const struct task *parent, struct task *child);
+int syscall_unshare_task_files(struct task *task);
+uint64_t task_socket_cancel_receive(struct task *task);
 /** @brief Cancel the calling task's pending syscall-owned resources.
  * @param task Owner under execution ownership, nullable.
  * Retires copied lookup inputs and retained root/dirfd paths, module snapshots,
@@ -568,8 +575,13 @@ uint64_t task_socket_cancel_receive(struct task_struct *task);
  * release; backend callbacks may perform I/O without scheduler/graph/module
  * spinlocks. Signals, exit, call replacement and final return use this path.
  */
-void task_release_syscall_file(struct task_struct *task);
-int syscall_inherit_task_fds(struct task_struct *parent, struct task_struct *child,
+void task_release_syscall_file(struct task *task);
+/**
+ * @brief Closes all explicitly marked close-on-exec descriptors.
+ * @param task Process replacing its image through execve.
+ */
+void syscall_close_cloexec_files(struct task *task);
+int syscall_inherit_task_fds(struct task *parent, struct task *child,
                              int stdin_fd, int stdout_fd, int stderr_fd);
 
 /** @brief Populate initial exec stack pages before replacing the old address space.
@@ -577,6 +589,6 @@ int syscall_inherit_task_fds(struct task_struct *parent, struct task_struct *chi
  * @param low Page-aligned lowest address occupied by exec data.
  * @return Zero, -E2BIG for the stack limit, or -ENOMEM for AS/allocation limits.
  */
-int syscall_mm_prepare_exec_stack(struct task_struct *task, uint64_t low);
+int syscall_mm_prepare_exec_stack(struct task *task, uint64_t low);
 
 #endif

@@ -49,15 +49,15 @@ bool arch_sched_clock_us(uint64_t *out) __attribute__((weak));
 bool arch_cpu_has_crc32c(void);
 void arch_set_user_fs(uint64_t base);
 uint64_t arch_get_user_fs(void);
-struct task_struct;
+struct task;
 /** @brief Save the executing user's GS selector and base unless edited while stopped.
  * @param task Current CPU's live user context, with interrupts disabled.
  */
-void arch_capture_user_gs(struct task_struct *task);
+void arch_capture_user_gs(struct task *task);
 /** @brief Load a reserved task's GS state without touching syscall scratch MSRs.
  * @param task Task selected on this CPU with interrupts disabled.
  */
-void arch_restore_user_gs(struct task_struct *task);
+void arch_restore_user_gs(struct task *task);
 /**
  * @brief Enable x87/SSE and the supported AVX XSAVE subset, then capture the
  * default FPU state used for new tasks.

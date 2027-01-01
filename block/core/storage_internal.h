@@ -15,21 +15,23 @@
 #include <reliefnt/console.h>
 #include <reliefnt/multiboot2.h>
 #include <reliefnt/paging.h>
-#include <linux/pci.h>
-#include <linux/io.h>
+#include <reliefnt/pci.h>
+#include <reliefnt/port.h>
 #include <reliefnt/sched.h>
 #include <reliefnt/smp.h>
 #include <reliefnt/storage.h>
+#include <reliefnt/audio.h>
 #include <reliefnt/text_utf16.h>
 #include <reliefnt/tmpfs.h>
 #include <reliefnt/syscall.h>
 #include <reliefnt/time.h>
 #include <reliefnt/lock.h>
+#include <reliefnt/pty.h>
 #include <linux/mount.h>
 
 #include "storage_types.h"
 #include "storage_core_api.h"
-#include "../partitions/storage_partition.h"
+#include "../partition/storage_partition.h"
 #include "../../fs/fs_internal.h"
 #include "../../fs/operations.h"
 

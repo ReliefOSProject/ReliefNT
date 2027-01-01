@@ -5,8 +5,8 @@
 
 /* These lists borrow live objects only. They do not acquire references and
  * are accessed exclusively while the kernel execution writer is held. */
-static struct mount *notify_mounts;
-static struct dentry *notify_dentries;
+static struct vfs_mount *notify_mounts;
+static struct vfs_dentry *notify_dentries;
 
 /** @brief Capture the weak provider and inode identity of a held path.
  * @param path Borrowed retained VFS path, or NULL.
@@ -14,12 +14,12 @@ static struct dentry *notify_dentries;
  * @return Zero or -EINVAL. Execution writer is required; the caller keeps the
  * provider code/context live, and the copied key acquires no reference.
  */
-int vfs_notify_key(const struct path *path,struct fsnotify_key *key)
+int vfs_notify_key(const struct vfs_path *path,struct fsnotify_key *key)
 {
     if(!key)return -EINVAL;
     *key=(struct fsnotify_key){0};
     if(!vfs_path_valid(path))return -EINVAL;
-    *key=(struct fsnotify_key){.ops=real_mount(path->mnt)->ops,.context=real_mount(path->mnt)->context,
+    *key=(struct fsnotify_key){.ops=path->mount->ops,.context=path->mount->context,
                                .node=path->dentry->node};
     return 0;
 }
@@ -45,7 +45,7 @@ bool vfs_notify_storage_node_watched(const struct storage_node *node)
  * Execution writer keeps the path and provider live; no reference is retained.
  * Delivery failure becomes queue overflow and cannot fail the operation.
  */
-void vfs_notify_inode(const struct path *path,uint32_t mask)
+void vfs_notify_inode(const struct vfs_path *path,uint32_t mask)
 {
     struct fsnotify_key key;
     if(!fsnotify_has_watches() || vfs_notify_key(path,&key))return;
@@ -61,7 +61,7 @@ void vfs_notify_inode(const struct path *path,uint32_t mask)
  * @param directory True when the child is a directory.
  * Execution writer is required; no path, inode, or provider pin is acquired.
  */
-void vfs_notify_child(const struct path *parent,uint32_t mask,uint32_t cookie,
+void vfs_notify_child(const struct vfs_path *parent,uint32_t mask,uint32_t cookie,
                       const char *name,bool directory)
 {
     struct fsnotify_key key;
@@ -75,16 +75,16 @@ void vfs_notify_child(const struct path *parent,uint32_t mask,uint32_t cookie,
  * Execution writer keeps the path and provider live; parent delivery identifies
  * a disconnected child for EXCL_UNLINK and retains no additional reference.
  */
-void vfs_notify_event(const struct path *path,uint32_t mask)
+void vfs_notify_event(const struct vfs_path *path,uint32_t mask)
 {
     if(!fsnotify_has_watches() || !vfs_path_valid(path))return;
     struct fsnotify_key key;
     if(vfs_notify_key(path,&key))return;
     if(key.node.type==RELIEFOS_FS_TYPE_DIR)mask|=IN_ISDIR;
     fsnotify_emit(&key,mask,0,NULL,false);
-    struct dentry *child=path->dentry;
+    struct vfs_dentry *child=path->dentry;
     if(!child->parent || !child->name || !child->name[0])return;
-    struct path parent={path->mnt,child->parent};
+    struct vfs_path parent={path->mount,child->parent};
     if(!vfs_notify_key(&parent,&key))fsnotify_emit(&key,mask,0,child->name,child->disconnected);
 }
 
@@ -93,7 +93,7 @@ void vfs_notify_event(const struct path *path,uint32_t mask)
  * Execution writer is required. The weak registry entry must be removed before
  * provider destruction; registration itself transfers no ownership.
  */
-void vfs_notify_mount_created(struct mount *mount)
+void vfs_notify_mount_created(struct vfs_mount *mount)
 {
     mount->notify_next=notify_mounts;mount->notify_link=&notify_mounts;
     if(notify_mounts)notify_mounts->notify_link=&mount->notify_next;
@@ -105,13 +105,13 @@ void vfs_notify_mount_created(struct mount *mount)
  * Execution writer is required; unregisters the weak entry and emits UNMOUNT
  * only if no other registered mount shares its live operations and context.
  */
-void vfs_notify_mount_retired(struct mount *mount)
+void vfs_notify_mount_retired(struct vfs_mount *mount)
 {
     if(!mount->notify_link)return;
     *mount->notify_link=mount->notify_next;
     if(mount->notify_next)mount->notify_next->notify_link=mount->notify_link;
     mount->notify_link=NULL;
-    for(struct mount *other=notify_mounts;other;other=other->notify_next)
+    for(struct vfs_mount *other=notify_mounts;other;other=other->notify_next)
         if(other->ops==mount->ops && other->context==mount->context)return;
     fsnotify_unmount(mount->ops,mount->context);
 }
@@ -121,11 +121,11 @@ void vfs_notify_mount_retired(struct mount *mount)
  * @param dentry Borrowed retained dentry registered until its final release.
  * Execution writer is required; neither pointer is retained by reference.
  */
-void vfs_notify_dentry_created(struct mount *mount,struct dentry *dentry)
+void vfs_notify_dentry_created(struct vfs_mount *mount,struct vfs_dentry *dentry)
 {
     /* Shared dentries belong to the backend's canonical mount, which every
      * bind view pins. A short-lived alias must not own weak inode records. */
-    while(real_mount(mount->bind_source.mnt))mount=real_mount(mount->bind_source.mnt);
+    while(mount->bind_source.mount)mount=mount->bind_source.mount;
     dentry->notify_mount=mount;dentry->notify_next=notify_dentries;dentry->notify_link=&notify_dentries;
     if(notify_dentries)notify_dentries->notify_link=&dentry->notify_next;
     notify_dentries=dentry;
@@ -138,9 +138,9 @@ void vfs_notify_dentry_created(struct mount *mount,struct dentry *dentry)
  * keeps both weak registry entries and their provider callbacks live; no pin
  * is acquired or transferred during comparison.
  */
-static bool vfs_notify_same_dentry(const struct dentry *a,const struct dentry *b)
+static bool vfs_notify_same_dentry(const struct vfs_dentry *a,const struct vfs_dentry *b)
 {
-    struct mount *left=a->notify_mount,*right=b->notify_mount;
+    struct vfs_mount *left=a->notify_mount,*right=b->notify_mount;
     return left && right && left->ops==right->ops && left->context==right->context &&
         left->ops->same_node(left->context,&a->node,&b->node);
 }
@@ -151,10 +151,10 @@ static bool vfs_notify_same_dentry(const struct dentry *a,const struct dentry *b
  * Execution writer is required; aliases are weak registry entries and no
  * dentry, inode, mount, or provider reference is acquired.
  */
-void vfs_notify_terminal(const struct path *path,bool recheck)
+void vfs_notify_terminal(const struct vfs_path *path,bool recheck)
 {
     if(!fsnotify_has_watches() || !vfs_path_valid(path))return;
-    for(struct dentry *alias=notify_dentries;alias;alias=alias->notify_next)
+    for(struct vfs_dentry *alias=notify_dentries;alias;alias=alias->notify_next)
         if(vfs_notify_same_dentry(path->dentry,alias)) {
             alias->notify_deleted=true;alias->notify_recheck=recheck;
         }
@@ -166,20 +166,20 @@ void vfs_notify_terminal(const struct path *path,bool recheck)
  * Execution writer is required. An uncertain last link is rechecked while the
  * provider remains live; registry removal transfers no object ownership.
  */
-void vfs_notify_dentry_retired(struct mount *mount,struct dentry *dentry)
+void vfs_notify_dentry_retired(struct vfs_mount *mount,struct vfs_dentry *dentry)
 {
     if(!dentry->notify_link)return;
     *dentry->notify_link=dentry->notify_next;
     if(dentry->notify_next)dentry->notify_next->notify_link=dentry->notify_link;
     dentry->notify_link=NULL;
     if(!dentry->notify_deleted || !fsnotify_has_watches())return;
-    for(struct dentry *alias=notify_dentries;alias;alias=alias->notify_next)
+    for(struct vfs_dentry *alias=notify_dentries;alias;alias=alias->notify_next)
         if(vfs_notify_same_dentry(dentry,alias))return;
     /* A transient pre-unlink stat failure marks aliases conservatively. If the
      * inode still has a link, retain its watch after the last cached alias. */
     if(dentry->notify_recheck) {
-        struct path path={&mount->mnt,dentry};struct kstat status;
-        if(!vfs_path_stat(&path,&status) && status.nlink)return;
+        struct vfs_path path={mount,dentry};struct linux_stat_abi status;
+        if(!vfs_path_stat(&path,&status) && status.st_nlink)return;
     }
     struct fsnotify_key key={.ops=mount->ops,.context=mount->context,.node=dentry->node};
     fsnotify_delete(&key);
@@ -193,13 +193,13 @@ void vfs_notify_dentry_retired(struct mount *mount,struct dentry *dentry)
  * Execution writer keeps all paths and providers live. A nonzero shared cookie
  * correlates the parent events; no input reference is retained or transferred.
  */
-void vfs_notify_rename(const struct path *source,const struct path *parent,
-                       const char *name,const struct path *target)
+void vfs_notify_rename(const struct vfs_path *source,const struct vfs_path *parent,
+                       const char *name,const struct vfs_path *target)
 {
     if(!fsnotify_has_watches() || !vfs_path_valid(source) || !source->dentry->parent)return;
     uint32_t cookie=fsnotify_next_cookie();
     bool directory=source->dentry->node.type==RELIEFOS_FS_TYPE_DIR;
-    struct path oldparent={source->mnt,source->dentry->parent};
+    struct vfs_path oldparent={source->mount,source->dentry->parent};
     vfs_notify_child(&oldparent,IN_MOVED_FROM,cookie,source->dentry->name,directory);
     vfs_notify_child(parent,IN_MOVED_TO,cookie,name,directory);
     if(vfs_path_valid(target))vfs_notify_inode(target,IN_ATTRIB);

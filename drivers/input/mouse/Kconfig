@@ -3,5 +3,6 @@ config MOUSE_PS2
     tristate "PS/2 and VMware backdoor mouse"
     default y
     help
-      Bind the PS/2 protocol driver to the i8042 AUX serio port and report
-      relative or VMware absolute pointer events. M builds psmouse.ko.
+      Poll PS/2 packets and VMware absolute mouse events through the native
+      input core. M builds mouse.ko. The permanent IRQ/input queue dispatch
+      closes and drains callbacks before the mouse provider is removed.

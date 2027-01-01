@@ -328,7 +328,7 @@ static const struct vfs_backend_ops storage_vfs_ops={
  * @return Zero or negative description/allocation errno. Execution ownership
  * required, no pathname routing; copied source/type labels own no provider code.
  */
-static int storage_vfs_describe(struct mount *mount,const struct storage_volume *volume)
+static int storage_vfs_describe(struct vfs_mount *mount,const struct storage_volume *volume)
 {
     const char *filesystem=volume->filesystem==STORAGE_FILESYSTEM_EXT2 ? "ext2" :
         volume->filesystem==STORAGE_FILESYSTEM_EXT3 ? "ext3" :
@@ -364,14 +364,14 @@ static int storage_vfs_describe(struct mount *mount,const struct storage_volume 
  * failed final cleanup transfers both to the normal retirement queue.
  */
 int storage_create_vfs_mount(struct storage_volume *volume,struct module *owner,
-                               struct mount **out)
+                               struct vfs_mount **out)
 {
     if(!out)return -EINVAL;*out=NULL;
     if(!volume || !volume->ready)return -ENODEV;
     if(volume->vfs_mounts==UINT64_MAX)return -EOVERFLOW;
     /* Pin before the first provider callback; vfs_mount_new transfers its own
      * independent pin to the resulting mount, then this admission pin drops. */
-    if(!owner && volume->fs_type)owner=volume->fs_type->owner;
+    if(!owner && volume->fs_type.type)owner=volume->fs_type.type->owner;
     if(!owner && volume->fs_ops)owner=volume->fs_ops->owner;
     if(!try_module_get(owner))return -ENODEV;
     struct storage_node root;

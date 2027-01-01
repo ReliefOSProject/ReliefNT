@@ -1,11 +1,10 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #ifndef RELIEFNT_KTHREAD_INTERNAL_H
 #define RELIEFNT_KTHREAD_INTERNAL_H
-#include <linux/spinlock.h>
 #include <reliefnt/kthread.h>
-#include <reliefnt/completion.h>
 #include <reliefnt/sched.h>
 #include <reliefnt/sched_kernel.h>
+#include <reliefnt/lock.h>
 #include <reliefnt/module.h>
 #include <reliefnt/smp.h>
 #include <reliefnt/time.h>
@@ -15,14 +14,13 @@ struct kthread {
     kthread_fn function;
     void *context,*stack;
     struct module *owner;
-    struct task_struct *task;
+    struct task *task;
     uint64_t rsp,deadline;
     uint32_t cpu;
     int result;
-    struct completion exited;
-    bool queued,running,started,admitted,wake_pending,stop,finished,closed;
+    bool queued,running,started,admitted,wake_pending,stop,finished,exited,closed;
 };
-extern raw_spinlock_t kthread_lock;
+extern struct kernel_spinlock kthread_lock;
 extern struct kthread *kthread_all,*kthread_ready[SMP_MAX_CPUS],*kthread_tail[SMP_MAX_CPUS];
 extern struct kthread *kthread_active[SMP_MAX_CPUS];
 extern uint32_t kthread_ready_count[SMP_MAX_CPUS];

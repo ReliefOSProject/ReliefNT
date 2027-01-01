@@ -28,23 +28,21 @@ struct vfs_pseudo_provider {
     int (*get_identity)(const char *name,void **pin,bool *magic);
     int (*get_identity_instance)(void *instance,const char *name,void **pin,bool *magic);
     bool (*identity_alive)(void *pin);
-    bool (*same_identity)(void *left, void *right);
-    struct inode *(*get_inode)(void *identity);
     void (*put_identity)(void *pin);
     /* Authorize and transfer an exact target for a marked magic link. */
-    int (*follow)(const char *name,struct path *out);
-    int (*follow_instance)(void *instance,const char *name,struct path *out);
+    int (*follow)(const char *name,struct vfs_path *out);
+    int (*follow_instance)(void *instance,const char *name,struct vfs_path *out);
     /* Authorized pathless target metadata; EOPNOTSUPP requests path following. */
-    int (*stat_link)(const char *name,struct kstat *out);
-    int (*stat_link_instance)(void *instance,const char *name,struct kstat *out);
+    int (*stat_link)(const char *name,struct linux_stat_abi *out);
+    int (*stat_link_instance)(void *instance,const char *name,struct linux_stat_abi *out);
     int (*permissions)(const char *intrinsic,const struct storage_node *node,
                         struct reliefos_permissions *value,bool write);
     int (*permissions_instance)(void *instance,const char *intrinsic,
                         const struct storage_node *node,struct reliefos_permissions *value,
                         bool write);
     /* Optional intrinsic-key DAC; EOPNOTSUPP selects ordinary inode mode DAC. */
-    int (*access)(const char *intrinsic,const struct task_struct *task,uint32_t access);
-    int (*access_instance)(void *instance,const char *intrinsic,const struct task_struct *task,
+    int (*access)(const char *intrinsic,const struct task *task,uint32_t access);
+    int (*access_instance)(void *instance,const char *intrinsic,const struct task *task,
                            uint32_t access);
     /* Optional nonblocking per-open capture. An owned state is consumed by
      * close even on failed open; NULL means ordinary stateless reads. Reads
@@ -65,8 +63,8 @@ struct vfs_pseudo_provider {
     bool (*poll_open)(void *state,short events,bool consume,uint64_t *generation,short *ready);
     /* Optional provider-specific attributes after generic metadata is filled.
      * The intrinsic key and its identity remain valid during the call. */
-    void (*getattr)(const char *name,struct kstat *out);
-    void (*getattr_instance)(void *instance,const char *name,struct kstat *out);
+    void (*getattr)(const char *name,struct linux_stat_abi *out);
+    void (*getattr_instance)(void *instance,const char *name,struct linux_stat_abi *out);
     int (*truncate_instance)(void *instance,const char *name,uint64_t length);
     /* Optional instance policy. authorize returns zero or an access error;
      * identity is NULL before a new key has acquired its provider pin.
@@ -99,7 +97,7 @@ struct vfs_pseudo_provider {
  * cached until retain, replacement or final cleanup. Attachment names and
  * MS_MOVE do not alter intrinsic keys. No graph lock spans callbacks.
  */
-int vfs_pseudo_mount_new(const struct vfs_pseudo_provider *provider,struct mount **out);
+int vfs_pseudo_mount_new(const struct vfs_pseudo_provider *provider,struct vfs_mount **out);
 
 /** @brief Create a generated filesystem with an independently copied policy.
  * @param provider Persistent builtin/module descriptor with optional instance callbacks.
@@ -112,5 +110,5 @@ int vfs_pseudo_mount_new(const struct vfs_pseudo_provider *provider,struct mount
  * get_instance/put_instance retain references embedded in the copied bytes.
  */
 int vfs_pseudo_mount_new_with_state(const struct vfs_pseudo_provider *provider,
-                                    const void *initial,size_t size,struct mount **out);
+                                    const void *initial,size_t size,struct vfs_mount **out);
 #endif

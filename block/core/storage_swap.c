@@ -1,5 +1,4 @@
 /* SPDX-License-Identifier: Apache-2.0 */
-#include <reliefnt/lock.h>
 #include "storage_internal.h"
 #include <reliefnt/storage_cache.h>
 #include <reliefnt/swap_internal.h>
@@ -123,10 +122,10 @@ int swap_storage_transfer(const struct swap_storage_token *token,
          * transport lock; device/code ownership remains with reference. */
         storage_filesystem_cache_event_device(reference->device,lba,sectors,false);
     }
-    if (!mutex_trylock(&storage_transport_lock)) return -EBUSY;
+    kernel_spin_lock(&storage_transport_lock);
     rc=write ? block_device_write_native(reference,first,count,buffer) :
                block_device_read(reference,first,count,buffer);
-    mutex_unlock(&storage_transport_lock);
+    kernel_spin_unlock(&storage_transport_lock);
     return rc==-EAGAIN ? -EIO : rc;
 }
 
@@ -142,9 +141,9 @@ int swap_storage_flush(const struct swap_storage_token *token,
     struct block_device_info info;
     int rc=block_device_info(reference,&info); if (rc) return rc;
     if (!(info.flags & BLOCK_DEVICE_SWAP_SAFE)) return -EOPNOTSUPP;
-    if (!mutex_trylock(&storage_transport_lock)) return -EBUSY;
+    kernel_spin_lock(&storage_transport_lock);
     rc=block_device_flush(reference);
-    mutex_unlock(&storage_transport_lock);
+    kernel_spin_unlock(&storage_transport_lock);
     return rc==-EAGAIN ? -EIO : rc;
 }
 

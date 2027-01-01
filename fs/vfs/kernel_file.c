@@ -3,7 +3,7 @@
 #include <reliefnt/mm.h>
 #include <linux/fcntl.h>
 
-struct kernel_read_state {struct path path;struct vfs_open_file *file;};
+struct kernel_read_state {struct vfs_path path;struct vfs_open_file *file;};
 
 /** @brief Resolve and capture one trusted absolute file, retaining its code.
  * @param ns Borrowed initialized namespace under execution ownership.
@@ -12,7 +12,7 @@ struct kernel_read_state {struct path path;struct vfs_open_file *file;};
  * @return Zero or negative lookup/type/capture errno. No graph/module lock
  * spans callbacks; the caller has already suspended asynchronous storage.
  */
-static int kernel_read_open(struct mnt_namespace *ns,const char *name,struct kernel_read_state *out)
+static int kernel_read_open(struct vfs_namespace *ns,const char *name,struct kernel_read_state *out)
 {
     struct vfs_lookup_result found={0};int rc=vfs_kernel_lookup(ns,name,VFS_LOOKUP_FOLLOW,&found);
     if(!rc)out->path=found.path;
@@ -63,7 +63,7 @@ static void kernel_read_close(struct kernel_read_state *state)
  * Execution ownership required, no graph/module lock across callbacks. Saves
  * and restores async state, preserving old/new mutation markers on failure.
  */
-int vfs_kernel_read(struct mnt_namespace *ns,const char *name,uint64_t offset,
+int vfs_kernel_read(struct vfs_namespace *ns,const char *name,uint64_t offset,
                     void *buffer,uint32_t capacity,uint32_t *read)
 {
     if(!read)return -EINVAL;*read=0;
@@ -85,26 +85,26 @@ int vfs_kernel_read(struct mnt_namespace *ns,const char *name,uint64_t offset,
  * restores async state without clearing mutation latches and retires every
  * temporary path/capture on all exits.
  */
-int vfs_kernel_read_file(struct mnt_namespace *ns,const char *name,const void **data,size_t *length)
+int vfs_kernel_read_file(struct vfs_namespace *ns,const char *name,const void **data,size_t *length)
 {
     return vfs_kernel_read_file_bounded(ns, name, SIZE_MAX, data, length);
 }
 
 /** @copydoc vfs_kernel_read_file_bounded */
-int vfs_kernel_read_file_bounded(struct mnt_namespace *ns, const char *name,
+int vfs_kernel_read_file_bounded(struct vfs_namespace *ns, const char *name,
                                  size_t limit, const void **data, size_t *length)
 {
     if(data)*data=NULL;if(length)*length=0;
     if(!data || !length)return -EINVAL;
     struct vfs_kernel_io_scope scope=vfs_kernel_io_begin();
-    struct kernel_read_state state={0};struct kstat status;void *buffer=NULL;
+    struct kernel_read_state state={0};struct linux_stat_abi status;void *buffer=NULL;
     uint64_t physical=0;uint32_t pages=0;size_t size=0,done=0;
     int rc=kernel_read_open(ns,name,&state);
     if(!rc)rc=vfs_path_stat(&state.path,&status);
     if(!rc) {
-        if(status.size<0 || (uint64_t)status.size>limit ||
-           (uint64_t)status.size>SIZE_MAX-4095u)rc=-EFBIG;
-        else {size=(size_t)status.size;uint64_t count=(size+4095u)/4096u;
+        if(status.st_size<0 || (uint64_t)status.st_size>limit ||
+           (uint64_t)status.st_size>SIZE_MAX-4095u)rc=-EFBIG;
+        else {size=(size_t)status.st_size;uint64_t count=(size+4095u)/4096u;
             if(count>UINT32_MAX)rc=-EFBIG;else pages=count ? (uint32_t)count : 1;}
     }
     if(!rc) {

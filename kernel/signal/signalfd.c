@@ -1,6 +1,6 @@
 /* Linux 6.12 fs/signalfd.c: masks belong to the OFD, pending signals to the reader. */
 #include <reliefnt/syscall_internal.h>
-#include <linux/futex.h>
+#include <reliefnt/futex.h>
 #include <reliefnt/usercopy.h>
 #include <reliefnt/heap.h>
 #include <linux/signalfd.h>
@@ -30,7 +30,7 @@ int64_t syscall_signalfd(int32_t fd, uint64_t pointer, uint64_t size, uint32_t f
 {
     if (size != sizeof(uint64_t)) return -LINUX_EINVAL;
 #ifdef CONFIG_SWAP
-    struct task_struct *prepare_task=sched_current_task();
+    struct task *prepare_task=sched_current_task();
     if(prepare_task) {
         int prep=swap_prepare_user_range(prepare_task,pointer,size,false);
         if(prep==SWAP_STORAGE_CONTENDED)return KERNEL_SYSCALL_SWAP_CONTENDED;
@@ -42,7 +42,7 @@ int64_t syscall_signalfd(int32_t fd, uint64_t pointer, uint64_t size, uint32_t f
     __builtin_memcpy(&mask, (const void *)(uintptr_t)pointer, sizeof(mask));
     if (flags & ~(LINUX_SFD_NONBLOCK | LINUX_SFD_CLOEXEC)) return -LINUX_EINVAL;
     mask &= ~((1ULL << 8) | (1ULL << 18));
-    struct task_struct *task = sched_current_task();
+    struct task *task = sched_current_task();
     if (!task) return -LINUX_ESRCH;
     struct task_file *file;
     if (fd != -1) {
@@ -57,14 +57,14 @@ int64_t syscall_signalfd(int32_t fd, uint64_t pointer, uint64_t size, uint32_t f
     if (fd < 0) return fd;
     file->kind = TASK_FILE_KIND_SIGNALFD;
     file->flags = LINUX_O_RDWR | (flags & LINUX_O_NONBLOCK);
-    task_fd_set_descriptor_flags(task, fd, flags & LINUX_O_CLOEXEC ? LINUX_FD_CLOEXEC : 0);
+    file->fd_flags = flags & LINUX_O_CLOEXEC ? LINUX_FD_CLOEXEC : 0;
     file->aux = mask;
     file->node = (struct storage_node){.type = RELIEFOS_FS_TYPE_DEVICE};
     return fd;
 }
 
 /** @brief Query this reader's private and process queues without consuming them. */
-short task_signalfd_poll(struct task_struct *task, const struct task_file *file)
+short task_signalfd_poll(struct task *task, const struct task_file *file)
 {
     return (sched_task_pending(task) & file->aux) ? POLLIN : 0;
 }
@@ -118,7 +118,7 @@ static struct linux_signalfd_siginfo signalfd_info(const struct linux_siginfo *i
 }
 
 /** @brief Copy a record over the imported vectors, retaining Linux partial-copy side effects. */
-static int signalfd_copy(struct task_struct *task, const struct iovec *vectors, uint32_t count,
+static int signalfd_copy(struct task *task, const struct iovec *vectors, uint32_t count,
                          uint64_t position, const struct linux_signalfd_siginfo *info)
 {
     uint64_t copied = 0;
@@ -142,7 +142,7 @@ static int signalfd_copy(struct task_struct *task, const struct iovec *vectors, 
  * the original per-vector copy so signal consumption and partial EFAULT stay
  * unchanged. No signal queue spinlock spans the bounded page preparation.
  */
-static int signalfd_prepare_record(struct task_struct *task,const struct iovec *vectors,
+static int signalfd_prepare_record(struct task *task,const struct iovec *vectors,
                                    uint32_t count,uint64_t position)
 {
     uint64_t remaining=sizeof(struct linux_signalfd_siginfo);
@@ -159,7 +159,7 @@ static int signalfd_prepare_record(struct task_struct *task,const struct iovec *
 #endif
 
 /** @brief Dequeue complete records; only the first record may block. */
-static int64_t signalfd_read_iter(struct task_struct *task, struct task_file *file,
+static int64_t signalfd_read_iter(struct task *task, struct task_file *file,
                                  const struct iovec *vectors, uint32_t count,
                                  uint64_t bytes, bool nowait)
 {
@@ -195,7 +195,7 @@ static int64_t signalfd_read_iter(struct task_struct *task, struct task_file *fi
 }
 
 /** @brief Read records without pre-faulting output, as Linux vfs_read does. */
-int64_t task_signalfd_read(struct task_struct *task, struct task_file *file, uint64_t buffer, uint64_t count)
+int64_t task_signalfd_read(struct task *task, struct task_file *file, uint64_t buffer, uint64_t count)
 {
     if (!signalfd_access(buffer, count)) return -LINUX_EFAULT;
     if ((int64_t)count < 0) return -LINUX_EINVAL;
@@ -205,7 +205,7 @@ int64_t task_signalfd_read(struct task_struct *task, struct task_file *file, uin
 }
 
 /** @brief Import readv/preadv2 vectors as one byte stream, including split records. */
-int64_t task_signalfd_readv(struct task_struct *task, struct task_file *file, uint64_t pointer,
+int64_t task_signalfd_readv(struct task *task, struct task_file *file, uint64_t pointer,
                            uint64_t count, uint32_t flags)
 {
     count = (uint32_t)count; /* import_iovec takes an unsigned native nr_segs. */

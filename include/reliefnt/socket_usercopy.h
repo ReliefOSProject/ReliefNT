@@ -14,7 +14,7 @@
  * @return Zero, EFAULT or private prerequisite wait. No user alias is held
  * after return; caller keeps the writer through its subsequent direct access.
  */
-static inline int socket_user_prepare(struct task_struct *task,uint64_t address,
+static inline int socket_user_prepare(struct task *task,uint64_t address,
                                       uint64_t length,bool output)
 {
 #ifdef CONFIG_SWAP
@@ -35,7 +35,7 @@ static inline int socket_user_prepare(struct task_struct *task,uint64_t address,
  * @return Zero, EFAULT, allocation error or private prerequisite wait.
  * An armed syscall scope owns its snapshot until normal cancellation.
  */
-static inline int socket_user_import(struct task_struct *task,uint64_t address,
+static inline int socket_user_import(struct task *task,uint64_t address,
                                      void *destination,uint32_t length)
 {
 #ifdef CONFIG_SWAP
@@ -59,7 +59,7 @@ static inline int socket_user_import(struct task_struct *task,uint64_t address,
  * @return Zero, EFAULT, ENOMEM or private wait. The syscall lookup scope owns
  * any copied input until common cancellation; no value is reread on retry.
  */
-static inline int socket_user_length(struct task_struct *task,uint64_t address,uint32_t *value)
+static inline int socket_user_length(struct task *task,uint64_t address,uint32_t *value)
 {
     int rc=socket_user_prepare(task,address,sizeof(*value),true);if(rc)return rc;
     if(!user_range_writable(address,sizeof(*value)))return -EFAULT;

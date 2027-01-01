@@ -1,6 +1,4 @@
 /* SPDX-License-Identifier: Apache-2.0 */
-#include <linux/init.h>
-#include <linux/sysctl.h>
 #include "internal.h"
 
 static struct fsnotify_account *accounts;
@@ -92,21 +90,3 @@ void fsnotify_account_watch_release(struct fsnotify_account *account)
 {
     if(account && account->watches)--account->watches;
 }
-
-#ifdef CONFIG_PROC_SYSCTL
-static struct ctl_table inotify_table[] = {
-    { .procname = "max_user_instances", .data = &max_instances, .maxlen = sizeof(max_instances),
-      .mode = 0644, .proc_handler = proc_douintvec_minmax, .extra2 = SYSCTL_INT_MAX },
-    { .procname = "max_user_watches", .data = &max_watches, .maxlen = sizeof(max_watches),
-      .mode = 0644, .proc_handler = proc_douintvec_minmax, .extra2 = SYSCTL_INT_MAX },
-    { .procname = "max_queued_events", .data = &max_queued, .maxlen = sizeof(max_queued),
-      .mode = 0644, .proc_handler = proc_douintvec_minmax, .extra2 = SYSCTL_INT_MAX },
-};
-
-static int __init inotify_sysctl_init(void)
-{
-    register_sysctl_init("fs/inotify", inotify_table);
-    return 0;
-}
-fs_initcall(inotify_sysctl_init);
-#endif

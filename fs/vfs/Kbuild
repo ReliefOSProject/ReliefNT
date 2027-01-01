@@ -3,6 +3,7 @@
 obj-y := attributes.o cluster_inode.o dentry.o exec_file.o file.o initial.o inode.o mount.o mounts.o mount_tree.o mount_table.o mutation.o object.o path.o pseudo.o statfs.o storage_attributes.o storage_backend.o storage_create.o storage_initial.o storage_mutation.o storage_security.o vfs_dir.o storage_status.o vfs_read.o write_access.o
 
 obj-y += cluster_times.o storage_access.o kernel_file.o kernel_path.o open.o storage_mount.o
+obj-y += filesystems.o
 obj-y += filesystem_instance.o notify.o lookup_cache.o
 obj-y += fat_options.o xattr.o
 

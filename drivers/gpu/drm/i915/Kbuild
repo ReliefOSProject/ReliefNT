@@ -1,5 +1,0 @@
-# SPDX-License-Identifier: Apache-2.0
-obj-$(CONFIG_DRM_I915) += i915.o
-i915-y := device.o display.o ggtt.o blitter.o i915_gem.o kms.o
-
-include $(srctree)/scripts/Makefile.module

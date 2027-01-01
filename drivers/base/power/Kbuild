@@ -1,3 +1,0 @@
-# SPDX-License-Identifier: Apache-2.0
-obj-y := common.o generic_ops.o runtime.o sysfs.o
-include $(srctree)/scripts/Makefile.module

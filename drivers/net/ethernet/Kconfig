@@ -1,5 +1,0 @@
-# SPDX-License-Identifier: Apache-2.0
-menu "Ethernet driver support"
-source "drivers/net/ethernet/intel/Kconfig"
-source "drivers/net/ethernet/realtek/Kconfig"
-endmenu

@@ -1,9 +1,0 @@
-# SPDX-License-Identifier: Apache-2.0
-config PCI
-    def_bool y
-config PCI_MSI
-    def_bool PCI
-config PCI_MMCONFIG
-    def_bool PCI
-config PCI_ECAM
-    def_bool PCI_MMCONFIG

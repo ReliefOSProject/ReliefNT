@@ -5,18 +5,31 @@
 #include <stdint.h>
 #include <stdbool.h>
 
-struct task_struct;
+struct task;
 struct task_file;
-struct page;
+struct task_pipe_page;
 struct iovec;
 
+/** @brief Own one writable kernel page for a pipe producer under execution ownership.
+ * @param file Retained pipe endpoint whose preallocated pages may be reused.
+ * @return Stable owned page or NULL on allocation failure. No pipe data is published.
+ */
+struct task_pipe_page *task_pipe_page_alloc(struct task_file *file);
 /** @brief Retain an original readable user frame across unmap, fork and pipe sharing.
  * @param task Execution-owned user task with the page already swap-prepared.
  * @param address Page-aligned user address.
  * @param error Required negative errno output on failure.
  * @return Owned stable page or NULL. The embedded pin stays at a fixed address.
  */
-struct page *task_pipe_page_pin(struct task_struct *task, uint64_t address, int *error);
+struct task_pipe_page *task_pipe_page_pin(struct task *task, uint64_t address, int *error);
+/** @brief Borrow the direct mapping of a retained page.
+ * @param page Live owned page. @return Read/write bytes while the reference is held.
+ */
+void *task_pipe_page_bytes(struct task_pipe_page *page);
+/** @brief Drop one page reference under exclusive execution ownership.
+ * @param page Owned page, nullable. Final release drops user-frame pins and frees backing.
+ */
+void task_pipe_page_put(struct task_pipe_page *page);
 /** @brief Reserve pipe consumption or production across a provider wait.
  * @param file Retained endpoint with the appropriate access mode.
  * @param writing True to reserve free page slots, false to reserve readable data.
@@ -56,7 +69,7 @@ void task_pipe_consume(struct task_file *file, uint32_t count);
  * @return Accepted length or negative errno. Success transfers the page reference to the pipe.
  * Failure retains caller ownership. Missing readers also receive SIGPIPE.
  */
-int task_pipe_append(struct task_file *file, struct page *page,
+int task_pipe_append(struct task_file *file, struct task_pipe_page *page,
                      uint32_t offset, uint32_t length);
 /** @brief Move or share page slices between distinct pipes without copying their bytes.
  * @param input Retained readable endpoint. @param output Retained writable endpoint.

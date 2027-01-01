@@ -1,41 +1,7 @@
-#include <linux/spinlock.h>
 #include <reliefnt/export.h>
-#include <linux/pid_namespace.h>
+#include <reliefnt/pid_namespace.h>
 #include <linux/ptrace.h>
 #include "internal.h"
-#include <linux/sched/signal.h>
-#include <linux/tty.h>
-#include <linux/slab.h>
-
-/** @brief Share a thread group's signal state or inherit the parent's session. */
-struct signal_struct *copy_signal(struct task_struct *parent, bool thread)
-{
-    struct signal_struct *old = parent ? parent->signal : NULL;
-    if (thread) {
-        if (old) refcount_inc(&old->sigcnt);
-        return old;
-    }
-    struct signal_struct *sig = kzalloc(sizeof(*sig), GFP_KERNEL);
-    if (!sig) return NULL;
-    refcount_set(&sig->sigcnt, 1);
-    if (old) {
-        sig->tty = tty_kref_get(old->tty);
-        sig->pids[PIDTYPE_PGID] = get_pid(task_pgrp(parent));
-        sig->pids[PIDTYPE_SID] = get_pid(task_session(parent));
-    }
-    return sig;
-}
-
-/** @brief Release the final references held by a signal group. */
-void put_signal_struct(struct signal_struct *sig)
-{
-    if (!sig || !refcount_dec_and_test(&sig->sigcnt)) return;
-    if (sig->tty) tty_kref_put(sig->tty);
-    put_pid(sig->tty_old_pgrp);
-    put_pid(sig->pids[PIDTYPE_PGID]);
-    put_pid(sig->pids[PIDTYPE_SID]);
-    kfree(sig);
-}
 
 
 
@@ -43,7 +9,7 @@ void sched_mark_orphaned_group(uint32_t group)
 {
     if (!sched_process_group_orphaned(group)) return;
     for (uint32_t i = 0; i < task_count; ++i) {
-        struct task_struct *task = tasks[i];
+        struct task *task = tasks[i];
         if (task && task->process_group == group && task->state == TASK_STOPPED) {
             task->flags |= TASK_FLAG_ORPHAN_NOTIFY;
             return;
@@ -52,13 +18,13 @@ void sched_mark_orphaned_group(uint32_t group)
 }
 
 /** @brief Wake signalfd readers attached to the mask updater's shared sighand. */
-void sched_signalfd_reconfigure(struct task_struct *updater)
+void sched_signalfd_reconfigure(struct task *updater)
 {
     uint64_t flags;
     bool woke = false;
-    raw_spin_lock_irqsave(&scheduler_lock, flags);
+    kernel_spin_lock_irqsave(&scheduler_lock, &flags);
     for (uint32_t i = 0; i < task_count; ++i) {
-        struct task_struct *task = tasks[i];
+        struct task *task = tasks[i];
         if (task->signalfd_waiting && task->state == TASK_BLOCKED && !task->vfork_child &&
             sched_task_actions(task) == sched_task_actions(updater)) {
             if (task->syscall_file && task->syscall_file->kind == TASK_FILE_KIND_SIGNALFD)
@@ -69,7 +35,7 @@ void sched_signalfd_reconfigure(struct task_struct *updater)
         }
     }
     if (woke) sched_request_reschedule_all_online();
-    raw_spin_unlock_irqrestore(&scheduler_lock, flags);
+    kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
 }
 
 /** @copydoc sched_wake_process_signal */
@@ -77,7 +43,7 @@ void sched_wake_process_signal(uint32_t tgid, uint64_t bit)
 {
     bool woke = false;
     for (uint32_t i = 0; i < task_count; ++i) {
-        struct task_struct *task = tasks[i];
+        struct task *task = tasks[i];
         if (sched_task_tgid(task) == tgid && task->state == TASK_BLOCKED &&
             (!task->vfork_child || kernel_signal_fatal_pending(task)) &&
             (((~task->blocked_signals | task->sigwait_mask) & bit) || task->signalfd_waiting)) {
@@ -95,11 +61,11 @@ void sched_wake_process_signal(uint32_t tgid, uint64_t bit)
  * @param sig Signal selected by the exit relationship.
  * Caller holds scheduler_lock.
  */
-static void sched_notify_child_locked(const struct task_struct *child, uint32_t tgid, unsigned sig)
+static void sched_notify_child_locked(const struct task *child, uint32_t tgid, unsigned sig)
 {
     if (!tgid || !sig || sig >= KERNEL_SIGNAL_ACTION_MAX) return;
     for (uint32_t i = 0; i < task_count; ++i) {
-        struct task_struct *parent = tasks[i];
+        struct task *parent = tasks[i];
         if (sched_task_tgid(parent) != tgid || parent->state == TASK_EXITED) continue;
         if (sched_task_actions(parent)[sig].handler != 1) {
             struct linux_siginfo info;
@@ -122,7 +88,7 @@ static void sched_notify_child_locked(const struct task_struct *child, uint32_t 
 /** @brief Notify the tracer or natural parent of an eligible exit.
  * @param task Retired task, nullable. Caller holds scheduler_lock.
  */
-void sched_notify_parent_exit_locked(struct task_struct *task)
+void sched_notify_parent_exit_locked(struct task *task)
 {
     if (!task || task->state != TASK_EXITED || task->running_cpu != SCHED_CPU_NONE) return;
     bool leader = task->pid == sched_task_tgid(task);
@@ -131,7 +97,7 @@ void sched_notify_parent_exit_locked(struct task_struct *task)
         if (!task->ptrace_exit_notified) {
             task->ptrace_exit_notified = true;
             sched_child_wait_notify_locked(task);
-            const struct task_struct *tracer = sched_find(task->ptrace_tracer_pid);
+            const struct task *tracer = sched_find(task->ptrace_tracer_pid);
             if (tracer)
                 sched_notify_child_locked(task, sched_task_tgid(tracer), LINUX_SIGCHLD);
         }
@@ -146,14 +112,14 @@ void sched_notify_parent_exit_locked(struct task_struct *task)
  * @param task Retiring group member, retained by the caller.
  * Takes scheduler_lock to resolve the leader and its current parent together.
  */
-void sched_notify_parent_exit(struct task_struct *task)
+void sched_notify_parent_exit(struct task *task)
 {
     uint64_t flags;
-    raw_spin_lock_irqsave(&scheduler_lock, flags);
+    kernel_spin_lock_irqsave(&scheduler_lock, &flags);
     sched_notify_parent_exit_locked(task);
     if (task->pid != sched_task_tgid(task))
         sched_notify_parent_exit_locked(sched_find(sched_task_tgid(task)));
-    raw_spin_unlock_irqrestore(&scheduler_lock, flags);
+    kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
 }
 
 /** @brief Publish interruptible sleep before rechecking pending notifications.
@@ -165,8 +131,8 @@ void sched_notify_parent_exit(struct task_struct *task)
 void sched_signal_wait_current(uint64_t deadline)
 {
     uint64_t flags;
-    raw_spin_lock_irqsave(&scheduler_lock, flags);
-    struct task_struct *task = sched_current_task();
+    kernel_spin_lock_irqsave(&scheduler_lock, &flags);
+    struct task *task = sched_current_task();
     if (task && task->pid && task->state != TASK_EXITED) {
         task->wake_tick = deadline;
         task->child_waiting = false;
@@ -180,7 +146,7 @@ void sched_signal_wait_current(uint64_t deadline)
             sched_task_set_state_locked(task, TASK_READY);
         }
     }
-    raw_spin_unlock_irqrestore(&scheduler_lock, flags);
+    kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
 }
 
 /**
@@ -188,7 +154,7 @@ void sched_signal_wait_current(uint64_t deadline)
  */
 int sched_kill_user_task(uint32_t pid, uint64_t code)
 {
-    struct task_struct *task = sched_find(pid);
+    struct task *task = sched_find(pid);
     if (!task || task->pid == 0) {
         return -2;
     }
@@ -205,7 +171,7 @@ int sched_kill_user_task(uint32_t pid, uint64_t code)
  */
 int sched_signal_user_task(uint32_t pid, int signal_number)
 {
-    struct task_struct *task = sched_find(pid);
+    struct task *task = sched_find(pid);
     if (!task || task->pid == 0 || task->kind != TASK_KIND_USER ||
         task->state == TASK_EXITED || signal_number < 0 || (unsigned)signal_number >= KERNEL_SIGNAL_ACTION_MAX) {
         return -1;
@@ -219,7 +185,7 @@ int sched_signal_user_task(uint32_t pid, int signal_number)
     return kernel_signal_queue_task(task, signal_number);
 }
 
-void sched_signal_discard(struct task_struct *task, int signal_number)
+void sched_signal_discard(struct task *task, int signal_number)
 {
     uint64_t bit = 1ULL << (signal_number - 1);
     kernel_signal_flush(task, true, bit);
@@ -235,24 +201,24 @@ void sched_signal_job_control(uint32_t tgid, int signal_number)
 {
     const uint64_t stopped = (1ULL << 18) | (1ULL << 19) | (1ULL << 20) | (1ULL << 21);
     for (uint32_t i = 0; i < task_count; ++i) {
-        struct task_struct *task = tasks[i];
+        struct task *task = tasks[i];
         uint64_t flags;
-        raw_spin_lock_irqsave(&scheduler_lock, flags);
+        kernel_spin_lock_irqsave(&scheduler_lock, &flags);
         if (sched_task_tgid(task) != tgid || task->state == TASK_EXITED ||
             task->ptrace_exit_pending) {
-            raw_spin_unlock_irqrestore(&scheduler_lock, flags);
+            kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
             continue;
         }
         uint64_t discard = signal_number == 18 ? stopped : 1ULL << 17;
         kernel_signal_flush(task, false, discard);
         kernel_signal_flush(task, true, discard);
         if (task->ptrace_stopped) {
-            raw_spin_unlock_irqrestore(&scheduler_lock, flags);
+            kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
             continue;
         }
         if (signal_number == 18) {
             if (task->state != TASK_STOPPED) {
-                raw_spin_unlock_irqrestore(&scheduler_lock, flags);
+                kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
                 continue;
             }
             sched_task_set_state_locked(task, task->vfork_child ? TASK_BLOCKED : TASK_READY);
@@ -263,7 +229,7 @@ void sched_signal_job_control(uint32_t tgid, int signal_number)
             if (task->vfork_child) {
                 /* TASK_KILLABLE does not enter a group stop until completion. */
                 kernel_signal_enqueue(task, false, signal_number, NULL);
-                raw_spin_unlock_irqrestore(&scheduler_lock, flags);
+                kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
                 continue;
             }
             sched_task_set_state_locked(task, TASK_STOPPED);
@@ -282,7 +248,7 @@ void sched_signal_job_control(uint32_t tgid, int signal_number)
         if (task->child_event == TASK_CHILD_EVENT_CONTINUED ||
             task->running_cpu == SCHED_CPU_NONE)
             sched_child_wait_notify_locked(task);
-        raw_spin_unlock_irqrestore(&scheduler_lock, flags);
+        kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
         if (signal_number != 18) {
             storage_pause_task_io(task->pid);
             task_sysv_sem_stop(task);
@@ -292,7 +258,7 @@ void sched_signal_job_control(uint32_t tgid, int signal_number)
 
 int sched_signal_user_process(uint32_t tgid, int signal_number)
 {
-    struct task_struct *leader = sched_find(tgid);
+    struct task *leader = sched_find(tgid);
     if (!leader || sched_task_tgid(leader) != tgid) return -1;
     return sched_signal_user_process_info(tgid, signal_number, NULL);
 }
@@ -318,17 +284,17 @@ int sched_signal_user_process_info(uint32_t pid, int signal_number,
  * queue error. Caller holds execution ownership and has checked permissions;
  * no scheduler_lock may be held across queueing and wakeup. No refs escape.
  */
-int sched_signal_user_process_target(struct task_struct *leader, int signal_number,
+int sched_signal_user_process_target(struct task *leader, int signal_number,
                                      const struct linux_siginfo *info)
 {
-    struct task_struct *live = NULL, *eligible = NULL;
+    struct task *live = NULL, *eligible = NULL;
     if (!leader || leader->kind != TASK_KIND_USER ||
         signal_number < 0 || (unsigned)signal_number >= KERNEL_SIGNAL_ACTION_MAX) return -1;
     uint32_t tgid = sched_task_tgid(leader);
     if (!signal_number) return 0;
     uint64_t bit = 1ULL << (signal_number - 1);
     for (uint32_t i = 0; i < task_count; ++i) {
-        struct task_struct *task = tasks[i];
+        struct task *task = tasks[i];
         if (sched_task_tgid(task) != tgid || task->state == TASK_EXITED) continue;
         if (!live) live = task;
         if (!eligible && ((~task->blocked_signals | task->sigwait_mask) & bit)) eligible = task;
@@ -351,9 +317,9 @@ int sched_signal_user_process_target(struct task_struct *leader, int signal_numb
     if (result < 0) return result;
     /* All eligible sleepers may recheck; only one consumes the process signal. */
     uint64_t flags;
-    raw_spin_lock_irqsave(&scheduler_lock, flags);
+    kernel_spin_lock_irqsave(&scheduler_lock, &flags);
     sched_wake_process_signal(tgid, bit);
-    raw_spin_unlock_irqrestore(&scheduler_lock, flags);
+    kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
     return 0;
 }
 
@@ -368,7 +334,7 @@ int sched_signal_user_process_target(struct task_struct *leader, int signal_numb
 int sched_signal_action(uint32_t pid, int signal_number, uint32_t operation,
                         uint32_t *disposition)
 {
-    struct task_struct *task = sched_find(pid);
+    struct task *task = sched_find(pid);
     uint32_t bit;
     if (!task || task->pid == 0 || task->kind != TASK_KIND_USER ||
         task->state == TASK_EXITED || !disposition || signal_number <= 0 ||
@@ -403,7 +369,7 @@ int sched_signal_kernel_group(uint32_t process_group, int signal_number)
 {
     int count = 0;
     for (uint32_t i = 0; i < task_count; ++i) {
-        struct task_struct *task = tasks[i];
+        struct task *task = tasks[i];
         if (task && task->kind == TASK_KIND_USER && task->state != TASK_EXITED &&
             task->process_group == process_group && task->pid == sched_task_tgid(task) &&
             sched_signal_user_process(task->pid, signal_number) == 0)
@@ -418,7 +384,7 @@ int sched_signal_kernel_group(uint32_t process_group, int signal_number)
  * @param signum Valid Linux signal number or zero.
  * @return Zero on acceptance, EPERM for denied sends, or the queue error.
  */
-static int signal_user_from(struct task_struct *sender, struct task_struct *target, int signum)
+static int signal_user_from(struct task *sender, struct task *target, int signum)
 {
     if (!kernel_signal_may_send(sender, target, signum)) return -LINUX_EPERM;
     struct linux_siginfo info = {.signo = signum, .code = LINUX_SI_USER,
@@ -429,13 +395,13 @@ static int signal_user_from(struct task_struct *sender, struct task_struct *targ
 }
 
 /** @copydoc sched_signal_broadcast */
-int sched_signal_broadcast(struct task_struct *sender, int signal_number)
+int sched_signal_broadcast(struct task *sender, int signal_number)
 {
     uint32_t tgid = sched_task_tgid(sender);
     bool found = false;
     int result = 0;
     for (uint32_t i = 0; i < task_count; ++i) {
-        struct task_struct *task = tasks[i];
+        struct task *task = tasks[i];
         uint32_t visible_pid = task ? pid_namespace_tgid_nr(task, sender->pid_ns) : 0;
         if (!task || task->kind != TASK_KIND_USER || visible_pid <= 1 || task->pid == tgid ||
             task->pid != sched_task_tgid(task) ||
@@ -452,12 +418,12 @@ int sched_signal_broadcast(struct task_struct *sender, int signal_number)
 int sched_signal_process_group(uint32_t sender_pid, uint32_t process_group,
                                int signal_number)
 {
-    struct task_struct *sender = sched_find(sender_pid);
+    struct task *sender = sched_find(sender_pid);
     int count = 0;
     int error = -LINUX_ESRCH;
     if (!sender) return -LINUX_EPERM;
     for (uint32_t i = 0; i < task_count; ++i) {
-        struct task_struct *task = tasks[i];
+        struct task *task = tasks[i];
         if (!task || !task->pid || task->kind != TASK_KIND_USER ||
             !pid_namespace_tgid_nr(task, sender->pid_ns) ||
             task->process_group != process_group || task->pid != sched_task_tgid(task) ||
@@ -474,6 +440,56 @@ int sched_signal_process_group(uint32_t sender_pid, uint32_t process_group,
 }
 
 /**
+ * @brief Kill every user task (except keep_pid) attached to pty_id and clear its PTY fds.
+ */
+int sched_kill_user_tasks_for_pty(uint32_t pty_id, uint32_t keep_pid,
+                                  uint64_t code)
+{
+    int killed = 0;
+    if (!pty_id) {
+        return 0;
+    }
+    for (uint32_t i = 0; i < task_count; ++i) {
+        struct task *task = tasks[i];
+        if (task->pid == 0 || task->pid == keep_pid ||
+            task->kind != TASK_KIND_USER || task->state == TASK_EXITED ||
+            (task->flags & TASK_FLAG_SERVICE) || task->pty_id != pty_id) {
+            continue;
+        }
+        /* This task may still be executing on another CPU.  It becomes
+         * reclaimable only after that CPU observes TASK_EXITED and clears
+         * running_cpu at its next scheduling boundary. */
+        sched_exit(task->pid, code);
+        ++killed;
+    }
+    return killed;
+}
+
+int sched_hangup_user_tasks_for_pty(uint32_t pty_id, uint32_t keep_pid)
+{
+    int detached = 0;
+    (void)keep_pid;
+    if (!pty_id) {
+        return 0;
+    }
+    for (uint32_t i = 0; i < task_count; ++i) {
+        struct task *task = tasks[i];
+        if (!task || task->kind != TASK_KIND_USER) continue;
+        if (task->controlling_pty_id == pty_id) {
+            task->controlling_pty_id = 0;
+            ++detached;
+        }
+        if (task->pty_id == pty_id) {
+            task->pty_id = 0;
+            task->wait_pty_id = 0;
+            /* Open endpoints retain their descriptions through hangup. */
+        }
+    }
+    pty_reap_hungup(pty_id);
+    return detached;
+}
+
+/**
  * @brief Kill every non-service user task in this uid/session except keep_pid.
  */
 int sched_kill_user_tasks_for_logout(uint32_t uid, uint32_t session_id,
@@ -484,7 +500,7 @@ int sched_kill_user_tasks_for_logout(uint32_t uid, uint32_t session_id,
         return 0;
     }
     for (uint32_t i = 0; i < task_count; ++i) {
-        struct task_struct *task = tasks[i];
+        struct task *task = tasks[i];
         if (task->pid == 0 || task->pid == keep_pid ||
             task->kind != TASK_KIND_USER || task->state == TASK_EXITED ||
             task->uid != uid || task->session_id != session_id ||

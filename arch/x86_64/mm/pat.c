@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
-#include <linux/irqflags.h>
 #include <reliefnt/pat.h>
+#include <reliefnt/lock.h>
 #include "pat_internal.h"
 
 static bool attempted, ready;
@@ -16,8 +16,7 @@ bool arch_pat_boot_init(bool enabled)
 {
     if (attempted) return arch_pat_writecombine_ready();
     attempted=true;
-    unsigned long flags;
-    local_irq_save(flags);
+    uint64_t flags=kernel_irq_save();
     x86_mtrr_capture_boot();
     if (enabled && x86_pat_native_supported()) {
         uint64_t firmware=x86_pat_native_read();
@@ -30,7 +29,7 @@ bool arch_pat_boot_init(bool enabled)
             } else x86_pat_native_install(firmware);
         }
     }
-    local_irq_restore(flags);
+    kernel_irq_restore(flags);
     return arch_pat_writecombine_ready();
 }
 
@@ -42,8 +41,7 @@ bool arch_pat_boot_init(bool enabled)
  */
 bool arch_pat_ap_init(void)
 {
-    unsigned long flags;
-    local_irq_save(flags);
+    uint64_t flags=kernel_irq_save();
     bool compatible=false;
     if (!x86_mtrr_restore_ap()) goto done;
     if (!arch_pat_writecombine_ready()) compatible=true;
@@ -52,7 +50,7 @@ bool arch_pat_ap_init(void)
         compatible=x86_pat_native_read()==boot_layout;
     }
 done:
-    local_irq_restore(flags);
+    kernel_irq_restore(flags);
     return compatible;
 }
 

@@ -21,8 +21,8 @@ uint32_t storage_ext4_inode_type(uint16_t mode)
  */
 void storage_ext4_node_from_inode(struct storage_volume *v,uint64_t ino,const struct ext4_inode_view *in,struct storage_node *out)
 {
-    uint32_t type=in->mode&S_IFMT;
-    uint32_t device_flags=type==S_IFCHR || type==S_IFBLK ?
+    uint32_t type=in->mode&LINUX_S_IFMT;
+    uint32_t device_flags=type==LINUX_S_IFCHR || type==LINUX_S_IFBLK ?
         STORAGE_NODE_FLAG_DEV_NODE|STORAGE_NODE_FLAG_RDEV : 0;
     if (out) *out=(struct storage_node){.type=storage_ext4_inode_type(in->mode),.flags=STORAGE_NODE_FLAG_EXT_FAMILY|
         device_flags|(ino==2?STORAGE_NODE_FLAG_ROOT:0),.first_cluster=ino,.volume_id=v->volume_id,.size=in->size,

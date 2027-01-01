@@ -1,3 +1,0 @@
-# SPDX-License-Identifier: Apache-2.0
-obj-y := apic.o io_apic.o vector.o
-include $(srctree)/scripts/Makefile.module

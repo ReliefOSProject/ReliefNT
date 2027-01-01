@@ -10,7 +10,7 @@
  * @param dst_port Local destination port.
  * @return Matching live socket, or null when the tuple is not registered.
  */
-static struct net_socket *net_socket_match(struct net *ns, uint32_t ifindex, uint32_t src_ip, uint32_t dst_ip, uint16_t src_port,
+static struct net_socket *net_socket_match(struct net_namespace *ns, uint32_t ifindex, uint32_t src_ip, uint32_t dst_ip, uint16_t src_port,
                                            uint16_t dst_port);
 
 /**
@@ -79,7 +79,7 @@ static bool net_tcp_parse_syn_options(const uint8_t *tcp, uint32_t header,
  * @param ns Borrowed network, NULL for the permanent initial network.
  * @param source Network-order peer. @param destination Network-order local address.
  * @param data Borrowed TCP bytes. @param length Segment bytes. @param ifindex Ingress interface. */
-void net_tcp6_input(struct net *ns, const struct in6_addr *source, const struct in6_addr *destination,
+void net_tcp6_input(struct net_namespace *ns, const struct in6_addr *source, const struct in6_addr *destination,
                     const void *data, uint32_t length, uint32_t ifindex)
 {
     const uint8_t *tcp = data;
@@ -184,7 +184,7 @@ static bool net_tcp_segment_acceptable(const struct net_socket *socket,
  * @param tcp_wait Optional synchronous legacy TCP exchange waiter.
  * @note Socket dispatch is serialized by the network execution transaction.
  */
-void net_handle_tcp_on(struct net *ns, uint32_t ifindex, const uint8_t *ip, uint32_t total_len,
+void net_handle_tcp_on(struct net_namespace *ns, uint32_t ifindex, const uint8_t *ip, uint32_t total_len,
                            uint32_t ihl, uint32_t src_ip,
                            const uint8_t *source_mac,
                            struct net_tcp_wait *tcp_wait)
@@ -340,7 +340,7 @@ void net_handle_tcp_on(struct net *ns, uint32_t ifindex, const uint8_t *ip, uint
  * @param dst_port Local destination port.
  * @return Matching live socket, or null when the tuple is not registered.
  */
-static struct net_socket *net_socket_match(struct net *ns, uint32_t ifindex, uint32_t src_ip, uint32_t dst_ip, uint16_t src_port,
+static struct net_socket *net_socket_match(struct net_namespace *ns, uint32_t ifindex, uint32_t src_ip, uint32_t dst_ip, uint16_t src_port,
                                            uint16_t dst_port)
 {
     for (struct net_socket *socket = net_sockets; socket;

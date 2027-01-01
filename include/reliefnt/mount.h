@@ -4,26 +4,22 @@
 #include <reliefnt/storage.h>
 #include <reliefnt/types.h>
 #include <linux/mount.h>
-#include <linux/mnt_namespace.h>
 
 /* Native attachment policy and shared superblock state have distinct owners.
  * MS_STRICTATIME is an input selector, represented by cleared atime bits. */
-#define VFS_MOUNT_POLICY_MASK (MS_RDONLY|MS_NOSUID|MS_NODEV|MS_NOEXEC|MS_NOSYMFOLLOW|MS_NOATIME|MS_NODIRATIME|MS_RELATIME)
+#define VFS_MOUNT_POLICY_MASK (MS_RDONLY|MS_NOSUID|MS_NODEV|MS_NOEXEC|MS_NOATIME|MS_NODIRATIME|MS_RELATIME)
 #define VFS_SUPER_POLICY_MASK (MS_RDONLY|MS_SYNCHRONOUS|MS_DIRSYNC|MS_LAZYTIME)
 #define VFS_PROPAGATION_MASK (MS_SHARED|MS_PRIVATE|MS_SLAVE|MS_UNBINDABLE)
 
 struct module;
 struct user_namespace;
-struct task_struct;
-struct mount;
-struct dentry;
+struct task;
+struct vfs_mount;
+struct vfs_dentry;
 struct vfs_rename;
-struct path;
+struct vfs_path;
 struct vfs_walk;
 struct vfs_open_file;
-struct file;
-struct inode;
-int vfs_open(const struct path *path, struct file *file);
 struct reliefos_permissions;
 
 /** @brief Capture authorized per-OFD provider state, owning its provider path.
@@ -35,7 +31,7 @@ struct reliefos_permissions;
  * request a retry when the provider owns an asynchronous open exchange.
  * Canonical OFD sharing also shares this handle; final close consumes it once.
  */
-int vfs_file_open(const struct path *path,uint32_t flags,struct vfs_open_file **out);
+int vfs_file_open(const struct vfs_path *path,uint32_t flags,struct vfs_open_file **out);
 /** @brief Read through captured state independently of later inode identities.
  * @param file Borrowed live per-open provider handle.
  * @param offset Positional byte offset, no ownership transfer.
@@ -64,7 +60,7 @@ int vfs_file_write(struct vfs_open_file *file,uint64_t offset,const void *bytes,
  * @param cursor Current/next opaque cookie. @param name NAME_MAX + 1 output bytes.
  * @param out Inode number and type. @return One entry, zero EOF, or negative
  * errno. EOPNOTSUPP selects the path-based directory adapter. */
-int vfs_file_readdir(struct vfs_open_file *file,uint64_t *cursor,char *name,struct kstat *out);
+int vfs_file_readdir(struct vfs_open_file *file,uint64_t *cursor,char *name,struct linux_stat_abi *out);
 /** @brief Synchronize a retained open description or fall back to its inode.
  * @param file Borrowed provider handle, required. @param data_only fdatasync policy.
  * @return Zero or negative errno, including a provider wait. */
@@ -114,11 +110,11 @@ struct vfs_backend_ops {
      * before returning one independently owned target path. No textual
      * pathname replay; an anonymous file may belong to an unmounted backend.
      * Error output must be empty. No graph lock spans this provider callback. */
-    int (*follow_link)(void *context,const struct storage_node *node,struct path *out);
+    int (*follow_link)(void *context,const struct storage_node *node,struct vfs_path *out);
     /* Optional authorized metadata for a magic target without a VFS path.
      * EOPNOTSUPP falls back to follow_link; all other errors are final.
      * Caller retains the link/provider, with no graph lock across this call. */
-    int (*stat_link)(void *context,const struct storage_node *node,struct kstat *out);
+    int (*stat_link)(void *context,const struct storage_node *node,struct linux_stat_abi *out);
     /* Optional final backend quiescence, after every root/inode path retires.
      * Zero permits destroy; a negative error preserves the context and its
      * module pin in the core's detached retirement queue. Failure must leave
@@ -161,7 +157,6 @@ struct vfs_backend_ops {
      * The retained provider path outlives every callback; no graph lock spans
      * callbacks. Authorization precedes open, and O_PATH bypasses capture.
      * Direction without a capture callback uses the corresponding path I/O. */
-    struct inode *(*get_inode)(void *context, const struct storage_node *node);
     int (*file_open)(void *context,const struct storage_node *node,uint32_t flags,void **state);
     int (*file_read)(void *context,const struct storage_node *node,void *state,
                      uint64_t offset,void *buffer,uint32_t capacity,uint32_t *read,uint64_t mount_flags);
@@ -169,7 +164,7 @@ struct vfs_backend_ops {
                       uint64_t offset,const void *bytes,uint32_t length,uint32_t *written);
     void (*file_close)(void *context,const struct storage_node *node,void *state);
     int (*file_readdir)(void *context,const struct storage_node *node,void *state,
-                        uint64_t *cursor,char *name,struct kstat *out);
+                        uint64_t *cursor,char *name,struct linux_stat_abi *out);
     int (*file_sync)(void *context,const struct storage_node *node,void *state,bool data_only);
     /* Optional readiness and generation for a captured OFD. Probes with
      * consume=false must preserve pending events for nested epoll watches. */
@@ -178,13 +173,13 @@ struct vfs_backend_ops {
     int (*readdir)(void *context,const struct storage_node *node,uint64_t *cursor,
                    struct reliefos_dir_entry *entry,uint64_t mount_flags);
     /* The caller retains the inode path throughout the execution transaction. */
-    int (*permissions)(void *context,const struct path *path,
+    int (*permissions)(void *context,const struct vfs_path *path,
                        struct reliefos_permissions *value,bool write);
     /* Optional inode-specific DAC after common mount-policy checks. The path
      * pins the provider throughout this execution-owned nonblocking query.
      * EOPNOTSUPP requests ordinary mode/fsuid/capability authorization. */
-    int (*access)(void *context,const struct path *path,
-                  const struct task_struct *task,uint32_t access);
+    int (*access)(void *context,const struct vfs_path *path,
+                  const struct task *task,uint32_t access);
     /* Pure shared-state query. Initial creation also snapshots legacy/default
      * attachment bits once; later policy queries use only shared flags. */
     uint64_t (*mount_flags)(void *context);
@@ -205,8 +200,8 @@ struct vfs_backend_ops {
     int (*create_tmpfile)(void *context,const struct storage_node *parent,
                           const struct reliefos_permissions *value,uint32_t umask,
                           struct storage_node *out,void **pin);
-    int (*getattr)(void *context,const struct path *path,struct kstat *out);
-    int (*statfs)(void *context,const struct storage_node *node,struct kstatfs *out);
+    int (*getattr)(void *context,const struct vfs_path *path,struct linux_stat_abi *out);
+    int (*statfs)(void *context,const struct storage_node *node,struct linux_statfs_abi *out);
     int (*write)(void *context,struct storage_node *node,uint64_t offset,
                  const void *bytes,uint32_t length,uint32_t *written);
     int (*truncate)(void *context,struct storage_node *node,uint64_t length);
@@ -220,18 +215,18 @@ struct vfs_backend_ops {
     int (*display_name)(void *context,const struct storage_node *node,char *buffer,size_t capacity);
     int (*utimens)(void *context,const struct storage_node *node,const struct linux_timespec *atime,
                    const struct linux_timespec *mtime);
-    int (*remove_node)(void *context,const struct path *path,bool directory);
+    int (*remove_node)(void *context,const struct vfs_path *path,bool directory);
     /* Rename actual entries, retaining a replaced inode through completion.
      * committed is set once the namespace change happened, including an EIO
      * during later metadata persistence. Never request retry after commitment. */
-    int (*rename_node)(void *context,const struct path *source,const struct path *parent,
-                       const char *name,const struct path *target,bool *committed);
+    int (*rename_node)(void *context,const struct vfs_path *source,const struct vfs_path *parent,
+                       const char *name,const struct vfs_path *target,bool *committed);
     /* Optional atomic rename which must fail if the destination exists. */
-    int (*rename_noreplace)(void *context,const struct path *source,
-                            const struct path *parent,const char *name,bool *committed);
+    int (*rename_noreplace)(void *context,const struct vfs_path *source,
+                            const struct vfs_path *parent,const char *name,bool *committed);
     /* Optional atomic exchange of two existing names and their retained inodes. */
-    int (*rename_exchange)(void *context,const struct path *source,
-                           const struct path *parent,const char *name,bool *committed);
+    int (*rename_exchange)(void *context,const struct vfs_path *source,
+                           const struct vfs_path *parent,const char *name,bool *committed);
     int (*link_node)(void *context,const struct storage_node *source,
                      const struct storage_node *parent,const char *name);
     int (*link_tmpfile_node)(void *context,const struct storage_node *source,
@@ -249,6 +244,7 @@ struct vfs_backend_ops {
     int (*readdir_name)(void *context,const struct storage_node *node,uint64_t *cursor,
                         char *name,size_t capacity,uint64_t mount_flags);
 };
+struct vfs_path { struct vfs_mount *mount;struct vfs_dentry *dentry; };
 /** @brief Borrow the next visible inode ancestor, including mountpoint edges.
  * @param path Retained live path stabilizing its ancestry under execution ownership.
  * @param parent Required borrowed output, valid while the graph and path stay pinned.
@@ -256,14 +252,14 @@ struct vfs_backend_ops {
  * No lookup boundary, names, allocation, I/O or reference changes are involved.
  * A bind root follows its visible mountpoint, excluding hidden backing parents.
  */
-bool vfs_path_next_ancestor(const struct path *path, struct path *parent);
+bool vfs_path_next_ancestor(const struct vfs_path *path, struct vfs_path *parent);
 /** @brief Compare the actual pinned inode identity, including hardlink aliases.
  * @param left Borrowed retained path, nullable/empty means no identity.
  * @param right Borrowed retained path, nullable/empty means no identity.
  * @return True for the same inode in the same provider instance. Names and
  * dentry equality are not authority. Serialized task context, no I/O or puts.
  */
-bool vfs_path_same_inode(const struct path *left,const struct path *right);
+bool vfs_path_same_inode(const struct vfs_path *left,const struct vfs_path *right);
 /** @brief Compare the actual filesystem instances retained by two paths.
  * @param left Borrowed live path, nullable.
  * @param right Borrowed live path, nullable.
@@ -272,7 +268,7 @@ bool vfs_path_same_inode(const struct path *left,const struct path *right);
  * Execution-owned, allocation-free, no callback or name lookup. This does not
  * advertise optional cross-filesystem copy/reflink support.
  */
-bool vfs_path_same_filesystem(const struct path *left,const struct path *right);
+bool vfs_path_same_filesystem(const struct vfs_path *left,const struct vfs_path *right);
 /** @brief Borrow the shared namespace containing an owned path.
  * @param path Borrowed retained path, nullable; serialized task context.
  * @return Attachment membership, or NULL for an invalid or detached path.
@@ -280,7 +276,37 @@ bool vfs_path_same_filesystem(const struct path *left,const struct path *right);
  * without taking a separate graph reference under execution ownership. No I/O,
  * graph traversal, locking or ownership transfer occurs.
  */
-struct mnt_namespace *vfs_path_namespace(const struct path *path);
+struct vfs_namespace *vfs_path_namespace(const struct vfs_path *path);
+/** @brief Mount graph plus its execution-owned lifetime, independent of paths. */
+struct vfs_namespace {
+    struct vfs_mount *root,*mounts;
+    struct user_namespace *user_ns; /* Owned immutable authority scope; NULL is initial. */
+    uint64_t references;
+    uint64_t nsfs_inode; /* Lazy identity shared by every retained nsfs handle. */
+    uint64_t mount_generation; /* Successful visible mount graph changes. */
+    /* Only managed snapshots have a finalizer; boot/fixture storage is external. */
+    void (*release)(struct vfs_namespace *ns);
+};
+
+/** @brief Retain a live graph while holding VFS execution ownership.
+ * @param ns Borrowed namespace whose owner guarantees liveness, or NULL.
+ * @return An owned graph reference, or NULL. Does not pin a specific path.
+ */
+static inline struct vfs_namespace *vfs_namespace_get(struct vfs_namespace *ns)
+{
+    if(ns)++ns->references;
+    return ns;
+}
+
+/** @brief Drop one retained graph reference under VFS execution ownership.
+ * @param ns Owned reference, or NULL. The last managed reference retires
+ * the entire graph locally and frees it; caller-owned graphs are not freed.
+ * No scheduler or module lock may span a final put.
+ */
+static inline void vfs_namespace_put(struct vfs_namespace *ns)
+{
+    if(ns && !--ns->references && ns->release)ns->release(ns);
+}
 /** @brief Assign immutable diagnostic identity before publishing a mount.
  * @param mount Owned mount not yet exposed or attached, required.
  * @param source Kernel source label, possibly empty, copied with PATH_MAX bounds.
@@ -290,14 +316,14 @@ struct mnt_namespace *vfs_path_namespace(const struct path *path);
  * on allocation failure. Names never select a backend or authorize operations.
  * Serialized task context, no I/O or locks; mount retirement frees the copy.
  */
-int vfs_mount_describe(struct mount *mount,const char *source,const char *filesystem,uint64_t device);
+int vfs_mount_describe(struct vfs_mount *mount,const char *source,const char *filesystem,uint64_t device);
 /** @brief Replace an unpublished mount's diagnostic source label.
  * @param mount Owned mount not yet exposed or attached, required.
  * @param source Kernel source label, possibly empty, copied with PATH_MAX bounds.
  * @return Zero or negative input/state/allocation errno. The filesystem name
  * and device stay unchanged, and allocation failure retains the old identity.
  */
-int vfs_mount_set_source(struct mount *mount,const char *source);
+int vfs_mount_set_source(struct vfs_mount *mount,const char *source);
 /** @brief Render proc mounts/mountinfo from the actual referenced mount graph.
  * @param ns Borrowed execution-owned namespace, required.
  * @param root Retained viewing root; mounts outside it are omitted. A lazily
@@ -313,7 +339,7 @@ int vfs_mount_set_source(struct mount *mount,const char *source);
  * Providers stay pinned by their mounts. Uses a temporary PATH_MAX workspace;
  * no graph spinlock or new inode I/O spans this serialized read.
  */
-int vfs_read_mount_table(const struct mnt_namespace *ns,const struct path *root,bool mountinfo,
+int vfs_read_mount_table(const struct vfs_namespace *ns,const struct vfs_path *root,bool mountinfo,
                             uint64_t offset,void *buffer,uint32_t capacity,uint32_t *read);
 /** @brief Format an attached backend's current namespace mountpoint for display.
  * @param ns Borrowed live namespace, under execution ownership.
@@ -325,7 +351,7 @@ int vfs_read_mount_table(const struct mnt_namespace *ns,const struct path *root,
  * changes, allocation, provider callback or I/O occurs. This text carries no
  * authority for backend selection, opening, or unmounting an inode.
  */
-int vfs_namespace_context_mountpoint(const struct mnt_namespace *ns,const void *context,char *buffer,size_t capacity);
+int vfs_namespace_context_mountpoint(const struct vfs_namespace *ns,const void *context,char *buffer,size_t capacity);
 /** @brief Remount the exact retained attachment rather than a formatted name.
  * @param path Retained attached or exposed unpublished filesystem root.
  * @param flags Supported final filesystem/mount policy, excluding MS_REMOUNT.
@@ -334,7 +360,7 @@ int vfs_namespace_context_mountpoint(const struct mnt_namespace *ns,const void *
  * callbacks. Caller separately checks CAP_SYS_ADMIN.
  * Execution-owned task context without graph/module locks across callbacks.
  */
-int vfs_path_remount(const struct path *path,uint64_t flags);
+int vfs_path_remount(const struct vfs_path *path,uint64_t flags);
 /** @brief Validate filesystem-specific options before changing remount policy.
  * @param path Retained attached or exposed unpublished filesystem root.
  * @param flags Final policy excluding MS_REMOUNT.
@@ -344,7 +370,7 @@ int vfs_path_remount(const struct path *path,uint64_t flags);
  * Inherited policy locks return EPERM before backend callbacks. Caller holds
  * execution ownership and has checked CAP_SYS_ADMIN.
  */
-int vfs_path_remount_options(const struct path *path,uint64_t flags,const char *options);
+int vfs_path_remount_options(const struct vfs_path *path,uint64_t flags,const char *options);
 /** @brief Apply bind-remount flags only to the exact selected attachment.
  * @param path Borrowed retained mount root under execution ownership.
  * @param flags Requested flags without MS_BIND and MS_REMOUNT.
@@ -354,12 +380,12 @@ int vfs_path_remount_options(const struct path *path,uint64_t flags,const char *
  * backend flags stay effective and no provider reconfiguration is invoked.
  * Inherited restriction or atime-lock changes return EPERM before mutation.
  */
-int vfs_path_bind_remount(const struct path *path,uint64_t flags);
+int vfs_path_bind_remount(const struct vfs_path *path,uint64_t flags);
 struct vfs_boot_mount {
     const char *target;
     /* Transfer one detached owned mount only on success; callbacks/context
      * are borrowed for this synchronous bootstrap and run without graph locks. */
-    int (*create)(void *context,struct mount **out);
+    int (*create)(void *context,struct vfs_mount **out);
     void *context;
     /* Create only a missing final resolved directory, root-owned 0755. Parent
      * directories must already exist; existing inode metadata is preserved. */
@@ -380,14 +406,14 @@ struct vfs_boot_mount {
  * Called before task creation under exclusive execution ownership, without
  * scheduler, graph or module locks across I/O. An existing graph returns EBUSY.
  */
-int vfs_system_bootstrap(int (*create_root)(void *,struct mount **),void *root_context,
+int vfs_system_bootstrap(int (*create_root)(void *,struct vfs_mount **),void *root_context,
                             const struct vfs_boot_mount *mounts,size_t count);
 /** @brief Borrow the one shared namespace after initial assembly succeeds.
  * @return Live namespace or NULL before publication/after final destruction.
  * Caller holds execution ownership; the pointer does not add a reference or
  * create a private namespace. Paths retain individual mounts independently.
  */
-struct mnt_namespace *vfs_system_namespace(void);
+struct vfs_namespace *vfs_system_namespace(void);
 /** @brief Look up one member of the exact retained backend directory.
  * @param parent Borrowed directory retaining the provider through lookup I/O.
  * @param name Borrowed single kernel component, excluding dot/dot-dot.
@@ -396,7 +422,7 @@ struct mnt_namespace *vfs_system_namespace(void);
  * namespace traversal/search authorization belongs to the caller. Deleted
  * directories reject new lookups. No graph lock spans provider callbacks.
  */
-int vfs_path_lookup_child(const struct path *parent,const char *name,struct path *out);
+int vfs_path_lookup_child(const struct vfs_path *parent,const char *name,struct vfs_path *out);
 /** @brief Query the retained inode's native metadata and actual ownership.
  * @param path Borrowed owned path under execution ownership.
  * @param out Required Linux stat output, empty on failure.
@@ -404,7 +430,7 @@ int vfs_path_lookup_child(const struct path *parent,const char *name,struct path
  * lock across provider I/O. Native timestamps, links and inode numbers survive
  * rename/unlink; the caller separately encodes device-specific rdev values.
  */
-int vfs_path_stat(const struct path *path,struct kstat *out);
+int vfs_path_stat(const struct vfs_path *path,struct linux_stat_abi *out);
 /** @brief Obtain native inode/type metadata for one enumerated directory member.
  * @param directory Retained directory authorizing the enumeration, required.
  * @param name Borrowed NUL-terminated backend component, including dot/dot-dot.
@@ -415,24 +441,24 @@ int vfs_path_stat(const struct path *path,struct kstat *out);
  * A temporary path pins provider code through metadata I/O. Caller owns the
  * execution transaction; no graph/module spinlock spans callbacks.
  */
-int vfs_path_dirent_stat(const struct path *directory,const char *name,struct kstat *out);
+int vfs_path_dirent_stat(const struct vfs_path *directory,const char *name,struct linux_stat_abi *out);
 /** @brief Query the actual filesystem backing a retained path.
  * @param path Borrowed path retaining its provider.
  * @param out Required Linux statfs output, empty on failure.
  * @return Zero or negative errno; no namespace lookup or lock across I/O.
  */
-int vfs_path_statfs(const struct path *path,struct kstatfs *out);
+int vfs_path_statfs(const struct vfs_path *path,struct linux_statfs_abi *out);
 /** @brief Acquire one writer charge on a held regular file's attachment.
  * @param path Borrowed path retained by the caller until vfs_path_write_put.
  * @return Zero or negative errno. Execution ownership serializes access with
  * per-mount policy changes; no additional path or inode reference is taken.
  */
-int vfs_path_write_get(const struct path *path);
+int vfs_path_write_get(const struct vfs_path *path);
 /** @brief Release the writer charge before dropping its path reference.
  * @param path Retained path on which vfs_path_write_get succeeded.
  * Caller holds execution ownership and consumes exactly one charge.
  */
-void vfs_path_write_put(const struct path *path);
+void vfs_path_write_put(const struct vfs_path *path);
 /** @brief Write through a retained inode after caller DAC/writer admission.
  * @param path Borrowed file path retaining its provider.
  * @param offset Nonnegative byte offset.
@@ -442,7 +468,7 @@ void vfs_path_write_put(const struct path *path);
  * @return Zero or negative errno; short completion is preserved, impossible
  * counts fail EIO. Caller serializes mutation without graph/module spinlocks.
  */
-int vfs_path_write(const struct path *path,uint64_t offset,const void *bytes,
+int vfs_path_write(const struct vfs_path *path,uint64_t offset,const void *bytes,
                       uint32_t length,uint32_t *written);
 /** @brief Resize a retained regular file after DAC and writer admission.
  * @param path Borrowed file path retaining its provider.
@@ -450,7 +476,7 @@ int vfs_path_write(const struct path *path,uint64_t offset,const void *bytes,
  * @return Zero or negative errno. No pathname replay or graph lock across I/O;
  * directory/type/readonly checks happen before the provider callback.
  */
-int vfs_path_truncate(const struct path *path,uint64_t length);
+int vfs_path_truncate(const struct vfs_path *path,uint64_t length);
 /** @brief Preallocate an authorized retained regular inode's actual backing.
  * @param path Borrowed path retaining its provider through allocation/I/O.
  * @param mode Linux fallocate flags, interpreted by the provider.
@@ -460,7 +486,7 @@ int vfs_path_truncate(const struct path *path,uint64_t length);
  * provider callback. Caller holds writer admission under execution ownership;
  * no namespace lookup or graph/module spinlock spans allocation or I/O.
  */
-int vfs_path_fallocate(const struct path *path,uint32_t mode,uint64_t offset,uint64_t length);
+int vfs_path_fallocate(const struct vfs_path *path,uint32_t mode,uint64_t offset,uint64_t length);
 /** @brief Synchronize an actual held file or its containing filesystem.
  * @param path Borrowed path retaining the provider during synchronous I/O.
  * @param filesystem True for superblock syncfs, false for inode fsync.
@@ -469,21 +495,21 @@ int vfs_path_fallocate(const struct path *path,uint32_t mode,uint64_t offset,uin
  * inode fsync is EINVAL, a filesystem without persistent state succeeds.
  * Execution ownership required; no graph/module lock spans callbacks.
  */
-int vfs_path_sync(const struct path *path,bool filesystem,bool data_only);
+int vfs_path_sync(const struct vfs_path *path,bool filesystem,bool data_only);
 /** @brief Complete an implicit synchronous write to the retained inode.
  * @param path Required borrowed held file path retaining its provider.
  * @param data_only True for data-only synchronization.
  * @return Zero or negative provider errno. An immediately committed proc
  * diagnostic needs no second flush; explicit fsync keeps its own semantics.
  * Execution ownership required; no namespace replay or graph lock across I/O. */
-int vfs_path_sync_after_write(const struct path *path, bool data_only);
+int vfs_path_sync_after_write(const struct vfs_path *path, bool data_only);
 /** @brief Flush every attached filesystem in the shared namespace.
  * @param ns Borrowed initialized namespace under exclusive execution ownership.
  * @return First provider error after attempting all mounts, or zero. Backend
  * callbacks must not mutate the mount graph; no graph/module spinlock spans
  * synchronous I/O. Each callback is protected by a temporary root path pin.
  */
-int vfs_namespace_sync(struct mnt_namespace *ns);
+int vfs_namespace_sync(struct vfs_namespace *ns);
 /** @brief Set timestamps on an authorized retained inode.
  * @param path Borrowed path retaining its provider across metadata I/O.
  * @param atime Normalized access time, or NULL to leave it unchanged.
@@ -492,7 +518,7 @@ int vfs_namespace_sync(struct mnt_namespace *ns);
  * Caller applies owner/write/capability checks under execution ownership;
  * neither namespace lookup nor a graph lock participates in the update.
  */
-int vfs_path_utimens(const struct path *path,const struct linux_timespec *atime,
+int vfs_path_utimens(const struct vfs_path *path,const struct linux_timespec *atime,
                      const struct linux_timespec *mtime);
 /** @brief Read an actual retained symlink without following it.
  * @param path Borrowed retained symlink.
@@ -502,7 +528,7 @@ int vfs_path_utimens(const struct path *path,const struct linux_timespec *atime,
  * @return Zero or negative errno. Provider ownership lasts through I/O and
  * removed links remain addressable while the caller holds their inode path.
  */
-int vfs_path_readlink(const struct path *path,char *buffer,size_t capacity,size_t *length);
+int vfs_path_readlink(const struct vfs_path *path,char *buffer,size_t capacity,size_t *length);
 #define VFS_LOOKUP_FOLLOW 1u
 #define VFS_LOOKUP_PARENT 2u
 /* Return the checked parent/name if only the final resolved member is absent.
@@ -533,16 +559,16 @@ struct vfs_lookup_policy {
     unsigned flags;
     /* Check search access on each actual directory before consuming a
      * component, including . and ... NULL is trusted kernel traversal. */
-    int (*search)(void *context,const struct path *directory);
+    int (*search)(void *context,const struct vfs_path *directory);
     void *context;
 };
 struct vfs_lookup_result {
-    struct path path;
+    struct vfs_path path;
     char last[VFS_NAME_MAX+1];
     bool trailing;
     bool missing;
     bool has_stat;
-    struct kstat stat;
+    struct linux_stat_abi stat;
 };
 /** @brief Resolve a path or its creation parent with per-directory authorization.
  * @param ns Shared namespace under execution ownership.
@@ -558,8 +584,8 @@ struct vfs_lookup_result {
  * @return Zero or negative errno, releasing all temporaries on error. Search
  * callbacks run on held objects before backend lookup; no graph lock spans I/O.
  */
-int vfs_path_resolve(struct mnt_namespace *ns,const struct path *root,
-                       const struct path *start,const char *name,
+int vfs_path_resolve(struct vfs_namespace *ns,const struct vfs_path *root,
+                       const struct vfs_path *start,const char *name,
                        const struct vfs_lookup_policy *policy,struct vfs_lookup_result *out);
 /** @brief Resolve or resume the same component walk across pre-I/O EAGAIN.
  * @param ns Initial namespace, borrowed and retained by a new walk.
@@ -578,8 +604,8 @@ int vfs_path_resolve(struct mnt_namespace *ns,const struct path *root,
  * components or release in-flight provider code. Other results consume/clear
  * state. Caller must cancel on signals/exit/replacement; no graph lock spans I/O.
  */
-int vfs_path_resolve_resume(struct mnt_namespace *ns,const struct path *root,
-                              const struct path *start,const char *name,
+int vfs_path_resolve_resume(struct vfs_namespace *ns,const struct vfs_path *root,
+                              const struct vfs_path *start,const char *name,
                               const struct vfs_lookup_policy *policy,struct vfs_walk **state,
                               struct vfs_lookup_result *out);
 /** @brief Cancel one pending walk and release its graph, paths and buffers.
@@ -600,7 +626,7 @@ void vfs_walk_cancel(struct vfs_walk **state);
  * Task context under execution ownership; no module lock spans callbacks.
  */
 int vfs_mount_new(const struct vfs_backend_ops *ops,void *context,struct module *owner,
-                   const struct storage_node *root,struct mount **out);
+                   const struct storage_node *root,struct vfs_mount **out);
 /** @brief Retain a filesystem's authority scope before exposing its first root.
  * @param mount Privately owned new backend mount, required; never a bind clone.
  * @param owner Borrowed user scope, NULL for the initial namespace.
@@ -608,13 +634,13 @@ int vfs_mount_new(const struct vfs_backend_ops *ops,void *context,struct module 
  * Execution ownership required. Bind views retain this immutable owner and
  * final backend retirement releases it after successful provider teardown.
  */
-int vfs_mount_set_user_namespace(struct mount *mount,struct user_namespace *owner);
+int vfs_mount_set_user_namespace(struct vfs_mount *mount,struct user_namespace *owner);
 /** @brief Drop an owned mount handle; retire its root before final teardown.
  * @param mount Owned reference or NULL; task context under execution ownership.
  * Lazy detach or a failed finish retains context/code in the retirement queue.
  * No allocation or graph/module lock spans finish/destroy callbacks.
  */
-void vfs_mount_put(struct mount *mount);
+void vfs_mount_put(struct vfs_mount *mount);
 /** @brief Retry a bounded batch of detached filesystem backend retirements.
  * @param budget Maximum attempts; zero performs no callbacks.
  * @return Number reclaimed. Each object pending at entry is attempted at most
@@ -636,14 +662,14 @@ bool vfs_reclaim_pending(void);
  * Execution ownership required; pure field publication, no callbacks, I/O,
  * allocation or ownership transfer. Shared readonly state remains effective.
  */
-int vfs_mount_set_flags(struct mount *mount,uint64_t flags);
+int vfs_mount_set_flags(struct vfs_mount *mount,uint64_t flags);
 /** @brief Initialize an empty namespace, retaining its initial root mount.
  * @param ns Zero-initialized namespace owned by the caller.
  * @param root Unpublished mount, borrowed and retained; caller keeps its handle.
  * An explicitly exposed root and its held paths become namespace members.
  * @return Zero or negative errno, no change on failure. Serialized task context.
  */
-int vfs_namespace_init(struct mnt_namespace *ns,struct mount *root);
+int vfs_namespace_init(struct vfs_namespace *ns,struct vfs_mount *root);
 /** @brief Publish a separate snapshot of a live namespace, sharing backends.
  * @param dest Caller-owned empty namespace at its final address.
  * @param source Live namespace, borrowed under exclusive VFS execution.
@@ -657,8 +683,8 @@ int vfs_namespace_init(struct mnt_namespace *ns,struct mount *root);
  * are independent; shared copies join the same peer groups and slaves keep
  * their upstream groups. No filesystem lookup or backend creation is needed.
  */
-int vfs_namespace_snapshot(struct mnt_namespace *dest,const struct mnt_namespace *source,
-                           struct path *root,struct path *cwd);
+int vfs_namespace_snapshot(struct vfs_namespace *dest,const struct vfs_namespace *source,
+                           struct vfs_path *root,struct vfs_path *cwd);
 /** @brief Allocate and snapshot a graph whose lifetime is reference-counted.
  * @param source Borrowed live source, serialized under VFS execution ownership.
  * @param root Optional owned root to rebind by attachment/dentry identity.
@@ -666,10 +692,10 @@ int vfs_namespace_snapshot(struct mnt_namespace *dest,const struct mnt_namespace
  * @param out Receives one owned namespace reference, NULL on failure.
  * @return Zero or negative errno with both path slots unchanged on error.
  * Retains the source user owner and inherited locks. Release the result with
- * put_mnt_ns(), not retire or destroy.
+ * vfs_namespace_put(), not retire or destroy.
  */
-int vfs_namespace_clone(const struct mnt_namespace *source,struct path *root,
-                        struct path *cwd,struct mnt_namespace **out);
+int vfs_namespace_clone(const struct vfs_namespace *source,struct vfs_path *root,
+                        struct vfs_path *cwd,struct vfs_namespace **out);
 /** @brief Snapshot a mount graph for an explicitly selected authority scope.
  * @param source Borrowed live graph under execution ownership.
  * @param owner Borrowed user namespace retained on success, NULL for initial.
@@ -680,8 +706,8 @@ int vfs_namespace_clone(const struct mnt_namespace *source,struct path *root,
  * A different owner converts shared mounts to slaves and locks inherited
  * restrictions, atime selection and mount coverage. No backend is created.
  */
-int vfs_namespace_clone_owned(const struct mnt_namespace *source,struct user_namespace *owner,
-                              struct path *root,struct path *cwd,struct mnt_namespace **out);
+int vfs_namespace_clone_owned(const struct vfs_namespace *source,struct user_namespace *owner,
+                              struct vfs_path *root,struct vfs_path *cwd,struct vfs_namespace **out);
 /** @brief Disconnect all mounts for last-owner namespace teardown.
  * @param ns Caller-owned namespace with no remaining graph users, or NULL.
  * Serialized VFS execution. Repairs weak propagation links in surviving
@@ -689,20 +715,20 @@ int vfs_namespace_clone_owned(const struct mnt_namespace *source,struct user_nam
  * backends. Held paths survive; final backend cleanup is deferred. The caller
  * owns the namespace storage. Releases the graph's user-owner reference.
  */
-void vfs_namespace_retire(struct mnt_namespace *ns);
+void vfs_namespace_retire(struct vfs_namespace *ns);
 /** @brief Destroy a namespace only when every external path/handle has gone.
  * @param ns Namespace to clear; NULL is invalid.
  * @return Zero or -EBUSY without partial detach on an external reference.
  * Serialized task context; final backend callbacks can perform I/O. Successful
  * destruction releases the graph's user-owner reference.
  */
-int vfs_namespace_destroy(struct mnt_namespace *ns);
+int vfs_namespace_destroy(struct vfs_namespace *ns);
 /** @brief Get the currently visible namespace root for a new task FS state.
  * @param ns Live namespace, borrowed.
  * @param out Receives one owned path. Existing held task roots never redirect.
  * @return Zero or negative errno. Serialized task context.
  */
-int vfs_namespace_root(const struct mnt_namespace *ns,struct path *out);
+int vfs_namespace_root(const struct vfs_namespace *ns,struct vfs_path *out);
 /** @brief Retain and expose the root of an unpublished mount.
  * @param mount Caller-owned mount that has never been attached.
  * @param out Receives an owned root path, cleared on failure.
@@ -711,14 +737,14 @@ int vfs_namespace_root(const struct mnt_namespace *ns,struct path *out);
  * Direct attachment policy and diagnostic identity setters are then closed.
  * Execution ownership is required; no allocation or I/O is performed.
  */
-int vfs_mount_detached_root(struct mount *mount,struct path *out);
+int vfs_mount_detached_root(struct vfs_mount *mount,struct vfs_path *out);
 /** @brief Clone a held filesystem root into an unpublished attachment.
  * @param root Retained root of the source filesystem.
  * @param out Receives one owned detached mount, or NULL on failure.
  * @return Zero or negative allocation/provider/type errno. The clone pins the
  * original filesystem and may acquire an independent attachment policy.
  */
-int vfs_mount_clone_root(const struct path *root,struct mount **out);
+int vfs_mount_clone_root(const struct vfs_path *root,struct vfs_mount **out);
 /** @brief Attach an unpublished held root or move an attached mount root.
  * @param ns Execution-owned destination namespace.
  * @param source Retained source root, attached or exposed and unpublished.
@@ -726,8 +752,8 @@ int vfs_mount_clone_root(const struct path *root,struct mount **out);
  * @return Zero or negative type/state/topology/provider errno; failure leaves
  * both graphs unchanged. Interior dentries are rejected.
  */
-int vfs_mount_attach_path(struct mnt_namespace *ns,const struct path *source,
-                          const struct path *target);
+int vfs_mount_attach_path(struct vfs_namespace *ns,const struct vfs_path *source,
+                          const struct vfs_path *target);
 /** @brief Attach an unpublished mount and propagate to eligible peers and slaves.
  * @param ns Origin namespace under execution ownership.
  * @param mount Unpublished mount; caller retains its own handle.
@@ -736,8 +762,8 @@ int vfs_mount_attach_path(struct mnt_namespace *ns,const struct path *source,
  * failure anywhere in the propagation graph. Existing receiver covers remain
  * visible above the copies. Task context.
  */
-int vfs_mount_attach(struct mnt_namespace *ns,struct mount *mount,
-                      const struct path *target);
+int vfs_mount_attach(struct vfs_namespace *ns,struct vfs_mount *mount,
+                      const struct vfs_path *target);
 /** @brief Change the propagation type of a mount or its visible subtree.
  * @param ns Borrowed execution-owned namespace.
  * @param path Held root of an attached mount in ns, not an interior dentry.
@@ -749,7 +775,7 @@ int vfs_mount_attach(struct mnt_namespace *ns,struct mount *mount,
  * across namespace boundaries.
  * No backend or access policy changes.
  */
-int vfs_mount_set_propagation(struct mnt_namespace *ns,const struct path *path,uint64_t flags);
+int vfs_mount_set_propagation(struct vfs_namespace *ns,const struct vfs_path *path,uint64_t flags);
 /** @brief Bind one inode into a separate nonrecursive attachment.
  * @param ns Execution-owned namespace containing both retained paths.
  * @param source Path whose actual dentry/backend remain pinned.
@@ -764,8 +790,8 @@ int vfs_mount_set_propagation(struct mnt_namespace *ns,const struct path *path,u
  * Omitting locked inherited children returns EINVAL. The new root may detach
  * independently while its policy locks remain inherited.
  */
-int vfs_mount_bind(struct mnt_namespace *ns,const struct path *source,
-                    const struct path *target);
+int vfs_mount_bind(struct vfs_namespace *ns,const struct vfs_path *source,
+                    const struct vfs_path *target);
 /** @brief Bind an inode and its bindable subtrees in one transaction.
  * @param ns Execution-owned namespace containing both retained paths.
  * @param source Path that bounds the original mount subtree.
@@ -779,8 +805,8 @@ int vfs_mount_bind(struct mnt_namespace *ns,const struct path *source,
  * Pruning a locked unbindable child returns EPERM. The new root is detachable,
  * and copied descendants retain their inherited coverage and policy locks.
  */
-int vfs_mount_bind_recursive(struct mnt_namespace *ns,const struct path *source,
-                              const struct path *target);
+int vfs_mount_bind_recursive(struct vfs_namespace *ns,const struct vfs_path *source,
+                              const struct vfs_path *target);
 /** @brief Atomically move an attached subtree, preserving held paths and IDs.
  * @param ns Namespace under execution ownership.
  * @param source Held root of an attached mount, never the namespace base root.
@@ -793,8 +819,8 @@ int vfs_mount_bind_recursive(struct mnt_namespace *ns,const struct path *source,
  * finish before commit.
  * A locked inherited source root returns EINVAL before mutation.
  */
-int vfs_mount_move(struct mnt_namespace *ns,const struct path *source,
-                    const struct path *target);
+int vfs_mount_move(struct vfs_namespace *ns,const struct vfs_path *source,
+                    const struct vfs_path *target);
 /** @brief Unmount one root and its removable peer and slave counterparts.
  * @param ns Namespace under execution ownership.
  * @param path The caller's sole external path to the mounted root.
@@ -804,7 +830,7 @@ int vfs_mount_move(struct mnt_namespace *ns,const struct path *source,
  * entire operation busy. Success does not consume the caller's path.
  * A locked inherited root returns EINVAL before provider preflight.
  */
-int vfs_mount_unmount(struct mnt_namespace *ns,const struct path *path);
+int vfs_mount_unmount(struct vfs_namespace *ns,const struct vfs_path *path);
 /** @brief Lazily disconnect a subtree and eligible propagated attachments.
  * @param ns Borrowed namespace under execution ownership.
  * @param path Retained visible root of a mount, not the namespace anchor.
@@ -815,13 +841,13 @@ int vfs_mount_unmount(struct mnt_namespace *ns,const struct path *path);
  * A locked inherited root returns EINVAL. An unlocked root may detach its
  * whole tree, retaining locked descendant coverage within that tree.
  */
-int vfs_mount_unmount_lazy(struct mnt_namespace *ns,const struct path *path);
+int vfs_mount_unmount_lazy(struct vfs_namespace *ns,const struct vfs_path *path);
 /** @brief Query whether inherited coverage prevents direct mount removal.
  * @param path Borrowed retained path, nullable, under execution ownership.
  * @return True for an attachment locked by a cross-owner snapshot or replay.
  * No allocation, I/O or ownership change. Allows rejection before a sync.
  */
-bool vfs_path_mount_locked(const struct path *path);
+bool vfs_path_mount_locked(const struct vfs_path *path);
 /** @brief Prepare retained directory-name changes before a backend rename.
  * @param ns Shared namespace, serialized by the execution transaction.
  * @param source Held source dentry, excluding a mount root or covered point.
@@ -834,8 +860,8 @@ bool vfs_path_mount_locked(const struct path *path);
  * including EAGAIN, or commit after backend success, without letting another
  * namespace mutation intervene. Backend permission/type checks remain required.
  */
-int vfs_rename_prepare(struct mnt_namespace *ns,const struct path *source,
-                         const struct path *parent,const char *name,bool exchange,
+int vfs_rename_prepare(struct vfs_namespace *ns,const struct vfs_path *source,
+                         const struct vfs_path *parent,const char *name,bool exchange,
                          struct vfs_rename **out);
 /** @brief Discard a prepared rename without changing any dentry identity.
  * @param change Owned transaction or NULL; execution transaction required.
@@ -852,60 +878,60 @@ void vfs_rename_commit(struct vfs_rename *change);
  * Execution transaction required; no I/O/allocation. Relative directory lookup
  * and dot-dot still use the held inode/parent; path formatting returns ENOENT.
  */
-void vfs_path_unlinked(const struct path *path);
+void vfs_path_unlinked(const struct vfs_path *path);
 /** @brief Copy and retain a held mount/dentry path, with NULL as an empty path.
  * @param source Borrowed path under execution ownership.
  * @param out Empty destination receiving its own path; may equal source.
  */
-void vfs_path_get(const struct path *source,struct path *out);
+void vfs_path_get(const struct vfs_path *source,struct vfs_path *out);
 /** @brief Release one path and clear its handle, dropping unreachable dentries.
  * @param path Owned path or NULL, under execution ownership.
  */
-void vfs_path_put(struct path *path);
+void vfs_path_put(struct vfs_path *path);
 /** @brief Compare actual mount/dentry identity, independent of formatted names.
  * @param left Borrowed path, nullable.
  * @param right Borrowed path, nullable.
  * @return True for the same valid object pair. Caller keeps both stable.
  */
-bool vfs_path_equal(const struct path *left,const struct path *right);
+bool vfs_path_equal(const struct vfs_path *left,const struct vfs_path *right);
 /** @brief Check ancestry through actual dentry and mount attachment edges.
  * @param root Retained boundary. @param path Retained candidate.
  * @return True for the root itself or a descendant, under execution ownership.
  */
-bool vfs_path_within(const struct path *root,const struct path *path);
+bool vfs_path_within(const struct vfs_path *root,const struct vfs_path *path);
 /** @brief Test whether the held dentry is the root of its own attachment.
  * @param path Borrowed path under execution ownership, nullable.
  * @return True for a mount root, including bind roots and retained detached roots.
  */
-bool vfs_path_is_mount_root(const struct path *path);
+bool vfs_path_is_mount_root(const struct vfs_path *path);
 /** @brief Borrow the backend node held by a valid path.
  * @param path Held path, nullable.
  * @return Borrowed node or NULL, valid only through the held path lifetime.
  */
-const struct storage_node *vfs_path_node(const struct path *path);
+const struct storage_node *vfs_path_node(const struct vfs_path *path);
 /** @brief Borrow the retained final component for display or name policy.
  * @param path Borrowed path, nullable; caller keeps it stable.
  * @return Borrowed name, possibly empty for a root, or NULL if absent. It
  * remains available for disconnected dentries and never routes a namespace.
  */
-const char *vfs_path_name(const struct path *path);
+const char *vfs_path_name(const struct vfs_path *path);
 /** @brief Borrow the backend state belonging to a held mount.
  * @param path Held path, nullable.
  * @return Backend context or NULL. No ownership transfer.
  */
-void *vfs_path_context(const struct path *path);
+void *vfs_path_context(const struct vfs_path *path);
 /** @brief Borrow a backend context only when its operations match the provider.
  * @param path Retained path under execution ownership, nullable.
  * @param ops Expected immutable backend operations, required.
  * @return Borrowed context, or NULL for an invalid path or different provider.
  */
-void *vfs_path_backend_context(const struct path *path,const struct vfs_backend_ops *ops);
+void *vfs_path_backend_context(const struct vfs_path *path,const struct vfs_backend_ops *ops);
 /** @brief Borrow the immutable filesystem authority retained by a path.
  * @param path Retained path, nullable, under execution ownership.
  * @return Borrowed user namespace; NULL represents the initial scope or an
  * invalid path. The caller retains its path throughout authorization.
  */
-struct user_namespace *vfs_path_user_namespace(const struct path *path);
+struct user_namespace *vfs_path_user_namespace(const struct vfs_path *path);
 /** @brief Read a retained backend file without replaying a namespace pathname.
  * @param path Borrowed held file under execution ownership.
  * @param offset Positional byte offset; no OFD cursor is changed.
@@ -916,7 +942,7 @@ struct user_namespace *vfs_path_user_namespace(const struct path *path);
  * remain pinned by path; no graph spinlock spans I/O. Partial counts survive a
  * backend error, but an invalid count above capacity is rejected as EIO.
  */
-int vfs_path_read(const struct path *path,uint64_t offset,void *buffer,
+int vfs_path_read(const struct vfs_path *path,uint64_t offset,void *buffer,
                     uint32_t capacity,uint32_t *read);
 /** @brief Read a retained inode while preserving its provider's OFD optimization.
  * @param path Borrowed actual file path retaining the provider.
@@ -930,7 +956,7 @@ int vfs_path_read(const struct path *path,uint64_t offset,void *buffer,
  * impossible counts fail EIO. Execution ownership without graph/module locks
  * across callbacks. No lookup, name replay or additional reference allocation.
  */
-int vfs_path_read_cursor(const struct path *path,uint64_t offset,void *buffer,
+int vfs_path_read_cursor(const struct vfs_path *path,uint64_t offset,void *buffer,
                             uint32_t capacity,uint32_t *read,struct storage_read_cursor *cursor);
 /** @brief Enumerate the next native filename from a retained directory.
  * @param path Borrowed held directory under execution ownership.
@@ -938,7 +964,7 @@ int vfs_path_read_cursor(const struct path *path,uint64_t offset,void *buffer,
  * @param name Writable buffer for a NUL-terminated name, up to VFS_NAME_MAX bytes.
  * @return One for an entry, zero for EOF, or negative errno.
  */
-int vfs_path_readdir_name(const struct path *path,uint64_t *cursor,char name[VFS_NAME_MAX+1]);
+int vfs_path_readdir_name(const struct vfs_path *path,uint64_t *cursor,char name[VFS_NAME_MAX+1]);
 /** @brief Enumerate a retained directory into the legacy fixed-size entry ABI.
  * @param path Borrowed held directory under execution ownership.
  * @param cursor Required backend cursor, updated by the provider.
@@ -946,7 +972,7 @@ int vfs_path_readdir_name(const struct path *path,uint64_t *cursor,char name[VFS
  * @return One for an entry, zero for EOF, or negative errno. Provider remains
  * pinned; no graph spinlock spans enumeration. Other types return ENOTDIR.
  */
-int vfs_path_readdir(const struct path *path,uint64_t *cursor,struct reliefos_dir_entry *entry);
+int vfs_path_readdir(const struct vfs_path *path,uint64_t *cursor,struct reliefos_dir_entry *entry);
 /** @brief Read an extended attribute from a retained path.
  * @param path Borrowed retained object, with traversal and attribute access authorized.
  * @param name Borrowed NUL-terminated attribute name including its namespace.
@@ -955,7 +981,7 @@ int vfs_path_readdir(const struct path *path,uint64_t *cursor,struct reliefos_di
  * @param length Required output for the value size in bytes on success.
  * @return Zero or negative errno. The provider stays pinned across I/O.
  */
-int vfs_path_getxattr(const struct path *path,const char *name,void *value,
+int vfs_path_getxattr(const struct vfs_path *path,const char *name,void *value,
                      uint32_t capacity,uint32_t *length);
 /** @brief List extended attributes of a retained path as NUL-terminated names.
  * @param path Borrowed retained object with traversal authorized.
@@ -965,7 +991,7 @@ int vfs_path_getxattr(const struct path *path,const char *name,void *value,
  * @param include_trusted True when the caller is authorized to enumerate trusted attributes.
  * @return Zero or negative errno. The provider stays pinned across I/O.
  */
-int vfs_path_listxattr(const struct path *path,void *names,uint32_t capacity,
+int vfs_path_listxattr(const struct vfs_path *path,void *names,uint32_t capacity,
                       uint32_t *length,bool include_trusted);
 /** @brief Set a Linux ACL using authorized, namespace-translated xattr bytes.
  * @param path Held actual inode. @param name Borrowed Linux ACL attribute.
@@ -974,7 +1000,7 @@ int vfs_path_listxattr(const struct path *path,void *names,uint32_t capacity,
  * @param clear_setgid Clear setgid when setting a new access ACL.
  * @return Zero or negative errno. Readonly mounts reject changes.
  */
-int vfs_path_set_acl(const struct path *path,const char *name,const void *value,
+int vfs_path_set_acl(const struct vfs_path *path,const char *name,const void *value,
                      uint32_t length,bool clear_setgid);
 /** @brief Set or remove a non-ACL Linux extended attribute on a writable path.
  * @param path Borrowed authorized inode. @param name Qualified attribute name.
@@ -982,7 +1008,7 @@ int vfs_path_set_acl(const struct path *path,const char *name,const void *value,
  * @param length Value length. @param flags Linux XATTR_CREATE/XATTR_REPLACE.
  * @param remove True to remove the named attribute.
  * @return Zero or negative provider, retry or mount-policy error. */
-int vfs_path_setxattr(const struct path *path,const char *name,const void *value,
+int vfs_path_setxattr(const struct vfs_path *path,const char *name,const void *value,
                      uint32_t length,uint32_t flags,bool remove);
 /** @brief Query or update metadata through an owned filesystem object.
  * @param path Borrowed retained path; its provider stays pinned.
@@ -991,7 +1017,7 @@ int vfs_path_setxattr(const struct path *path,const char *name,const void *value
  * @return Zero or negative errno. Serialized task context, no graph spinlock
  * spans backend I/O. A filesystem lacking metadata support returns EOPNOTSUPP.
  */
-int vfs_path_permissions(const struct path *path,struct reliefos_permissions *value,bool write);
+int vfs_path_permissions(const struct vfs_path *path,struct reliefos_permissions *value,bool write);
 /** @brief Query optional inode-specific DAC through an authentic held path.
  * @param path Borrowed retained inode and provider.
  * @param task Borrowed authorization credentials, nullable for kernel callers.
@@ -999,14 +1025,14 @@ int vfs_path_permissions(const struct path *path,struct reliefos_permissions *va
  * @return Zero, a negative access error, or -EOPNOTSUPP for ordinary DAC.
  * Execution-owned nonblocking query, without a graph lock or new references.
  */
-int vfs_path_access(const struct path *path,const struct task_struct *task,uint32_t access);
+int vfs_path_access(const struct vfs_path *path,const struct task *task,uint32_t access);
 /** @brief Read the policy of the actual mount containing a held object.
  * @param path Borrowed valid path under execution ownership.
  * @return Attachment MS bits plus current shared readonly/sync policy, or zero
  * for invalid input. Intrinsic backend readonly remains effective on all mounts.
  * No I/O or ownership transfer; caller retains provider code via path.
  */
-uint64_t vfs_path_mount_flags(const struct path *path);
+uint64_t vfs_path_mount_flags(const struct vfs_path *path);
 /** @brief Create a regular file in the actual retained parent directory.
  * @param parent Borrowed directory under execution ownership.
  * @param name Single nonempty component, excluding dot and dot-dot.
@@ -1018,8 +1044,8 @@ uint64_t vfs_path_mount_flags(const struct path *path);
  * open failure after creation may; errors return no path ownership. The held
  * parent/provider stays pinned and no graph lock spans filesystem I/O.
  */
-int vfs_path_new_file(const struct path *parent,const char *name,
-                         const struct reliefos_permissions *value,struct path *out);
+int vfs_path_new_file(const struct vfs_path *parent,const char *name,
+                         const struct reliefos_permissions *value,struct vfs_path *out);
 /** @brief Create a member in one actual retained directory.
  * @param parent Borrowed directory retaining the filesystem provider.
  * @param name Single non-special member component.
@@ -1034,8 +1060,8 @@ int vfs_path_new_file(const struct path *parent,const char *name,
  * returns its native pin in the same operation or rolls back the new member.
  * No allocation or inode read follows successful creation.
  */
-int vfs_path_create_node(const struct path *parent,const char *name,uint32_t type,
-                            const struct reliefos_permissions *value,const char *target,struct path *out);
+int vfs_path_create_node(const struct vfs_path *parent,const char *name,uint32_t type,
+                            const struct reliefos_permissions *value,const char *target,struct vfs_path *out);
 /** @brief Create a character or block inode through its retained parent.
  * @param parent Held directory and attachment.
  * @param name Literal child name.
@@ -1046,8 +1072,8 @@ int vfs_path_create_node(const struct path *parent,const char *name,uint32_t typ
  * @return Zero or negative errno. Readonly and unsupported providers reject
  * creation; allocation and provider failures leave no published member.
  */
-int vfs_path_create_device(const struct path *parent,const char *name,uint32_t type,
-                              const struct reliefos_permissions *value,uint32_t device,struct path *out);
+int vfs_path_create_device(const struct vfs_path *parent,const char *name,uint32_t type,
+                              const struct reliefos_permissions *value,uint32_t device,struct vfs_path *out);
 /** @brief Create and retain a regular inode without publishing a directory name.
  * @param parent Held actual directory and filesystem attachment.
  * @param value Final permission bits and owner/group after credential checks.
@@ -1057,9 +1083,9 @@ int vfs_path_create_device(const struct path *parent,const char *name,uint32_t t
  * @return Zero or negative readonly, unsupported, allocation or provider errno.
  * The backend owns the inode until final path/OFD release.
  */
-int vfs_path_create_tmpfile(const struct path *parent,
+int vfs_path_create_tmpfile(const struct vfs_path *parent,
                                const struct reliefos_permissions *value,uint32_t umask,
-                               bool linkable,struct path *out);
+                               bool linkable,struct vfs_path *out);
 /** @brief Create an authorized member with its umask and parent ACL policy.
  * @param parent Held actual directory. @param name Literal child component.
  * @param type Linux inode type. @param value Requested mode and authorized IDs.
@@ -1068,9 +1094,9 @@ int vfs_path_create_tmpfile(const struct path *parent,
  * @param out Optional retained created path.
  * @return Zero on publication or negative errno on failure.
  */
-int vfs_path_create_masked(const struct path *parent,const char *name,uint32_t type,
+int vfs_path_create_masked(const struct vfs_path *parent,const char *name,uint32_t type,
                           const struct reliefos_permissions *value,const char *target,
-                          uint32_t device,uint32_t umask,struct path *out);
+                          uint32_t device,uint32_t umask,struct vfs_path *out);
 /** @brief Unlink/rmdir the exact retained directory member.
  * @param ns Borrowed shared namespace under execution ownership.
  * @param path Borrowed victim path retaining its parent, inode and provider.
@@ -1081,7 +1107,7 @@ int vfs_path_create_masked(const struct path *parent,const char *name,uint32_t t
  * and disconnects the dentry only after successful backend commit. Open paths
  * remain valid inode references; no graph lock spans provider callbacks.
  */
-int vfs_path_remove(struct mnt_namespace *ns,const struct path *path,bool directory);
+int vfs_path_remove(struct vfs_namespace *ns,const struct vfs_path *path,bool directory);
 /** @brief Rename an actual inode and its held path graph as one operation.
  * @param ns Borrowed shared namespace under execution ownership.
  * @param source Held directory member, retaining its provider through I/O.
@@ -1093,15 +1119,15 @@ int vfs_path_remove(struct mnt_namespace *ns,const struct path *path,bool direct
  * committed rename, and EAGAIN is never returned for a completed side effect.
  * Caller performs parent/sticky DAC; no graph/module lock spans callbacks.
  */
-int vfs_path_rename(struct mnt_namespace *ns,const struct path *source,
-                       const struct path *parent,const char *name);
+int vfs_path_rename(struct vfs_namespace *ns,const struct vfs_path *source,
+                       const struct vfs_path *parent,const char *name);
 /** @brief Rename an actual inode using the requested Linux rename policy.
  * @param ns Borrowed execution-owned namespace. @param source Retained member.
  * @param parent Retained destination directory. @param name Destination basename.
  * @param flags Zero or Linux renameat2 flags checked by the caller.
  * @return Zero or negative errno, with the path graph updated on commit. */
-int vfs_path_rename2(struct mnt_namespace *ns,const struct path *source,
-                      const struct path *parent,const char *name,uint32_t flags);
+int vfs_path_rename2(struct vfs_namespace *ns,const struct vfs_path *source,
+                      const struct vfs_path *parent,const char *name,uint32_t flags);
 /** @brief Add a hardlink to a still-linked held inode in the same mount.
  * @param ns Borrowed shared namespace under execution ownership.
  * @param source Held non-directory inode, retaining its provider through I/O.
@@ -1113,8 +1139,8 @@ int vfs_path_rename2(struct mnt_namespace *ns,const struct path *source,
  * are shared, no dentry allocation follows creation. Caller applies DAC;
  * no graph/module lock spans provider callbacks.
  */
-int vfs_path_link(struct mnt_namespace *ns,const struct path *source,
-                     const struct path *parent,const char *name);
+int vfs_path_link(struct vfs_namespace *ns,const struct vfs_path *source,
+                     const struct vfs_path *parent,const char *name);
 /** @brief Retain an anonymous regular or FIFO inode without inventing a directory name.
  * @param mount Held backend mount, detached or attached; borrowed.
  * @param node Existing regular-file or FIFO inode metadata, borrowed and retained on success.
@@ -1124,7 +1150,7 @@ int vfs_path_link(struct mnt_namespace *ns,const struct path *source,
  * The result cannot be renamed or formatted as a visible pathname, but may be
  * retained by an OFD and returned by an authorized proc-style magic link.
  */
-int vfs_path_anonymous(struct mount *mount,const struct storage_node *node,struct path *out);
+int vfs_path_anonymous(struct vfs_mount *mount,const struct storage_node *node,struct vfs_path *out);
 /** @brief Walk components from actual task root/cwd/dirfd paths.
  * @param ns Namespace under execution ownership.
  * @param root Held task root, used for absolute symlinks and the .. boundary.
@@ -1135,9 +1161,9 @@ int vfs_path_anonymous(struct mount *mount,const struct storage_node *node,struc
  * @return Zero or negative errno. Backends may return EAGAIN before commit;
  * all temporary paths/buffers are released on failure. No mount lock spans I/O.
  */
-int vfs_path_lookup(struct mnt_namespace *ns,const struct path *root,
-                     const struct path *start,const char *name,unsigned flags,
-                     struct path *out);
+int vfs_path_lookup(struct vfs_namespace *ns,const struct vfs_path *root,
+                     const struct vfs_path *start,const char *name,unsigned flags,
+                     struct vfs_path *out);
 /** @brief Format a held path relative to a held root through actual attachments.
  * @param ns Namespace under execution ownership.
  * @param root Held formatting root, e.g. the calling task's chroot.
@@ -1147,8 +1173,8 @@ int vfs_path_lookup(struct mnt_namespace *ns,const struct path *root,
  * @return Zero, -ENOENT outside root, or negative errno. No backend I/O;
  * formatted text is a display/adapter value and never owns a mount.
  */
-int vfs_path_format(const struct mnt_namespace *ns,const struct path *root,
-                     const struct path *path,char *buffer,size_t capacity);
+int vfs_path_format(const struct vfs_namespace *ns,const struct vfs_path *root,
+                     const struct vfs_path *path,char *buffer,size_t capacity);
 /** @brief Render a held object for proc magic-link diagnostics, like d_path.
  * @param ns Borrowed namespace, nullable for anonymous or lazily detached paths.
  * @param root Held caller root; nullable for those paths. Paths outside it
@@ -1161,8 +1187,8 @@ int vfs_path_format(const struct mnt_namespace *ns,const struct path *root,
  * Anonymous inodes use their provider label, or return EOPNOTSUPP when absent.
  * This text conveys no authority and must never be used to reopen the inode.
  */
-int vfs_path_format_link(const struct mnt_namespace *ns,const struct path *root,
-                            const struct path *path,char *buffer,size_t capacity);
+int vfs_path_format_link(const struct vfs_namespace *ns,const struct vfs_path *root,
+                            const struct vfs_path *path,char *buffer,size_t capacity);
 /** @brief Format cwd with Linux's unreachable-root diagnostic.
  * @param ns Borrowed shared namespace under execution ownership.
  * @param root Held process root, possibly changed independently by chroot.
@@ -1174,8 +1200,8 @@ int vfs_path_format_link(const struct mnt_namespace *ns,const struct path *root,
  * Detached cwd names are relative to their surviving mount root. Uses actual
  * mount attachments, never replays a cached pathname or performs I/O.
  */
-int vfs_path_getcwd(const struct mnt_namespace *ns,const struct path *root,
-                       const struct path *cwd,char *buffer,size_t capacity);
+int vfs_path_getcwd(const struct vfs_namespace *ns,const struct vfs_path *root,
+                       const struct vfs_path *cwd,char *buffer,size_t capacity);
 /** @brief Format an owned object relative to its own filesystem root.
  * @param path Held mount/dentry pair under execution ownership, required.
  * @param buffer Writable backend-relative pathname, cleared on failure.
@@ -1184,8 +1210,8 @@ int vfs_path_getcwd(const struct mnt_namespace *ns,const struct path *root,
  * Moves/overmounts do not alter this backend adapter name. It never resolves
  * a namespace prefix or substitutes for the caller's held object reference.
  */
-int vfs_path_backend_name(const struct path *path,char *buffer,size_t capacity);
+int vfs_path_backend_name(const struct vfs_path *path,char *buffer,size_t capacity);
 /** @brief Read the actual attachment ID used by mountinfo, without references.
  * @param path Borrowed retained path or NULL. @return Mount ID or zero if absent. */
-uint64_t vfs_path_mount_id(const struct path *path);
+uint64_t vfs_path_mount_id(const struct vfs_path *path);
 #endif

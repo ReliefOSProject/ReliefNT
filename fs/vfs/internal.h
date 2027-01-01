@@ -2,6 +2,7 @@
 #define RELIEFNT_FS_VFS_VFS_C_INTERNAL_H
 
 #include "../../block/core/storage_internal.h"
+#include <reliefnt/drm.h>
 #include "../devfs/internal.h"
 
 

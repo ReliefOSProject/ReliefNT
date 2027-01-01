@@ -2,19 +2,19 @@
  * ReliefOS userland launcher: prepares process images, stacks, and arguments.
  * Creates user tasks, maps executables, and enters the Ring-3 scheduler path.
  */
-#include <linux/spinlock.h>
 #include <reliefnt/arch.h>
-#include <linux/fdtable.h>
 #include <reliefnt/coredump.h>
 #include <reliefnt/console.h>
 #include <reliefnt/elf.h>
+#include <reliefnt/input.h>
 #include <reliefnt/kernel.h>
 #include <reliefnt/mm.h>
 #include <reliefnt/memory_pressure.h>
 #include <reliefnt/memcg.h>
+#include <reliefnt/pty.h>
 #include <reliefnt/random.h>
 #include <reliefnt/sched.h>
-#include <linux/futex.h>
+#include <reliefnt/futex.h>
 #include <reliefnt/proc_stats.h>
 #include <reliefnt/storage.h>
 #include <reliefnt/swap.h>
@@ -22,6 +22,7 @@
 #include <reliefnt/swap_internal.h>
 #endif
 #include <reliefnt/time.h>
+#include <reliefnt/uts.h>
 #include <reliefnt/syscall.h>
 #include <reliefnt/syscall_internal.h>
 #include <reliefnt/lock.h>
@@ -30,9 +31,11 @@
 #include <reliefnt/userland.h>
 #include <reliefnt/vdso.h>
 #include <reliefnt/permissions.h>
-#include <linux/user_namespace.h>
+#include <reliefnt/user_namespace.h>
 #include <reliefnt/net.h>
+#include <reliefnt/usb.h>
 #include <reliefnt/mount.h>
+#include <reliefnt/workqueue.h>
 #include <reliefnt/deferred.h>
 #include <reliefnt/kthread.h>
 #include "pending.h"
@@ -110,7 +113,7 @@ static void sched_pressure_maintenance(void *opaque)
  */
 static void sched_run_pressure_maintenance(struct trap_frame *frame)
 {
-    struct task_struct *current = sched_current_task();
+    struct task *current = sched_current_task();
     if (!frame || (frame->cs & 3u) != 3u || !current ||
         current->kind != TASK_KIND_USER || current->state != TASK_RUNNING ||
         !current->pid || current->pid != sched_current_pid() ||
@@ -144,7 +147,7 @@ static const char *boot_cmdline;
 /* elf.c keeps a bounded header scratch buffer and ASLR state at file scope.
  * Serialize lazy image construction so APs cannot overwrite that state while
  * the BSP (or another AP) is mapping a different executable. */
-static DEFINE_RAW_SPINLOCK(image_load_lock);
+static struct kernel_spinlock image_load_lock = KERNEL_SPINLOCK_INIT;
 
 void userland_loader_lock(uint64_t *flags)
 {
@@ -152,13 +155,13 @@ void userland_loader_lock(uint64_t *flags)
      * storage IO. Preserve interrupt delivery while waiting for the scratch
      * buffer so AP timers continue to account progress. */
     __asm__ volatile("pushfq; popq %0" : "=r"(*flags) : : "memory");
-    raw_spin_lock(&image_load_lock);
+    kernel_spin_lock(&image_load_lock);
 }
 
 void userland_loader_unlock(uint64_t flags)
 {
-    raw_spin_unlock(&image_load_lock);
-    local_irq_restore(flags);
+    kernel_spin_unlock(&image_load_lock);
+    kernel_irq_restore(flags);
 }
 
 /**
@@ -290,7 +293,7 @@ static int build_exec_launch(struct exec_launch *launch, const char *path,
  * @param vaddr User address, including its offset within the page.
  * @return Borrowed CPU alias valid while the backing page remains pinned, or NULL.
  */
-static void *user_ptr_for_phys(const struct mm_struct *as, uint64_t vaddr)
+static void *user_ptr_for_phys(const struct address_space *as, uint64_t vaddr)
 {
     uint64_t phys = address_space_user_page_phys(as, vaddr);
     uint8_t *base;
@@ -304,7 +307,7 @@ static void *user_ptr_for_phys(const struct mm_struct *as, uint64_t vaddr)
 /**
  * @brief Write value into the address space at vaddr byte by byte; returns 0, or -12 on an unmapped page.
  */
-static int write_user_u64(const struct mm_struct *as, uint64_t vaddr, uint64_t value)
+static int write_user_u64(const struct address_space *as, uint64_t vaddr, uint64_t value)
 {
     for (uint32_t i = 0; i < sizeof(value); ++i) {
         uint8_t *dst = (uint8_t *)user_ptr_for_phys(as, vaddr + i);
@@ -327,7 +330,7 @@ static int write_user_u64(const struct mm_struct *as, uint64_t vaddr, uint64_t v
  * Secure-exec decisions retain the stored global identities. The shared MM
  * retains the initial stack extent and entry SP for its procfs views.
  */
-static int prepare_user_exec_stack(struct task_struct *task, const char *execfn, uint64_t vdso_ehdr)
+static int prepare_user_exec_stack(struct task *task, const char *execfn, uint64_t vdso_ehdr)
 {
     uint64_t sp;
     uint64_t argc_base;
@@ -500,10 +503,10 @@ static int prepare_user_exec_stack(struct task_struct *task, const char *execfn,
  * Stored IDs remain global. Set-ID requires both file ownership IDs to be
  * mapped in the image's user namespace, whose UID zero defines root.
  */
-static int userland_prepare_exec_credentials(struct task_struct *next, const struct task_struct *old)
+static int userland_prepare_exec_credentials(struct task *next, const struct task *old)
 {
     struct reliefos_permissions file;
-    const struct path *image=&sched_task_mm(next)->executable_path;
+    const struct vfs_path *image=&sched_task_mm(next)->executable_path;
     int ret = vfs_path_permissions(image,&file,false);
     if (ret < 0) return ret;
     uint64_t mount_flags=vfs_path_mount_flags(image);
@@ -566,7 +569,7 @@ static int userland_prepare_exec_credentials(struct task_struct *next, const str
  * EAGAIN in an armed exec retry scope is logged at DEBUG; terminal failures
  * include their returned errno at ERROR.
  */
-static int userland_load_task_image_locked(struct task_struct *task, struct task_struct *old, const char *execfn)
+static int userland_load_task_image_locked(struct task *task, struct task *old, const char *execfn)
 {
     struct elf_image_info loaded;
 
@@ -592,7 +595,7 @@ static int userland_load_task_image_locked(struct task_struct *task, struct task
     if (task->flags & TASK_FLAG_PENDING_LOAD) {
         int script_ret=userland_resolve_pending_scripts(task,execfn ? execfn : task->path);
         if(script_ret)return script_ret;
-        const struct path *image=&sched_task_mm(task)->executable_path;
+        const struct vfs_path *image=&sched_task_mm(task)->executable_path;
         const struct storage_node *node=vfs_path_node(image);
         if(!node || node->type!=RELIEFOS_FS_TYPE_FILE)return -13;
         task->image_node=*node;
@@ -659,7 +662,7 @@ static int userland_load_task_image_locked(struct task_struct *task, struct task
     return 0;
 }
 
-static bool userland_load_task_image(struct task_struct *task)
+static bool userland_load_task_image(struct task *task)
 {
     bool result;
     uint64_t execution_flags;
@@ -694,7 +697,7 @@ static bool userland_load_task_image(struct task_struct *task)
  * @return Zero or negative DAC errno, without name replay or graph locks.
  * Caller owns execution and the resolver keeps the directory alive over I/O.
  */
-static int userland_image_search(void *context,const struct path *directory)
+static int userland_image_search(void *context,const struct vfs_path *directory)
 {return fs_permissions_check_path(context,directory,FS_ACCESS_EXEC,false);}
 
 /** @brief Bind an unpublished task to its actual authorized executable inode.
@@ -705,7 +708,7 @@ static int userland_image_search(void *context,const struct path *directory)
  * Successful publication transfers one path; no scheduler/graph/module lock
  * spans filesystem callbacks, and diagnostics are never used on later load.
  */
-static int userland_bind_pending_image(struct task_struct *task,const char *path)
+static int userland_bind_pending_image(struct task *task,const char *path)
 {
     if(!task || !path || sched_task_mm(task)->executable_inode)return -22;
     struct vfs_lookup_result found={0};const struct task_fs_paths *paths=sched_task_paths(task);
@@ -714,31 +717,12 @@ static int userland_bind_pending_image(struct task_struct *task,const char *path
     if(!rc && vfs_path_node(&found.path)->type!=RELIEFOS_FS_TYPE_FILE)rc=-13;
     if(!rc)rc=fs_permissions_check_path(task,&found.path,FS_ACCESS_EXEC,false);
     if(!rc) {
-        struct path previous=sched_task_mm(task)->executable_path;
-        sched_task_mm(task)->executable_path=found.path;found.path=(struct path){0};
+        struct vfs_path previous=sched_task_mm(task)->executable_path;
+        sched_task_mm(task)->executable_path=found.path;found.path=(struct vfs_path){0};
         sched_set_task_image_node(task->pid,vfs_path_node(&sched_task_mm(task)->executable_path));
         vfs_path_put(&previous);
     }
     vfs_path_put(&found.path);return rc;
-}
-
-/** @brief Open the initial console once and share the open file across descriptors 0-2. */
-static int console_on_rootfs(struct task_struct *task)
-{
-    const struct task_fs_paths *paths = sched_task_paths(task);
-    struct path path = {0};
-    int rc = vfs_path_lookup(paths->ns, &paths->root, &paths->root, "/dev/console",
-                             VFS_LOOKUP_FOLLOW, &path);
-    if (rc) return rc;
-    int fd = task_open_device_path(task, &path, O_RDWR | O_NOCTTY, "/dev/console");
-    vfs_path_put(&path);
-    if (fd < 0) return fd;
-    struct task_file *file = task_file_for_fd(task, fd);
-    for (int i = 1; i <= 2; ++i) {
-        rc = task_install_fd_reference(task, i, file, 0);
-        if (rc < 0) return rc;
-    }
-    return 0;
 }
 
 /**
@@ -748,6 +732,7 @@ static int console_on_rootfs(struct task_struct *task)
  * @param launch Optional borrowed argv/env/data copied before publication.
  * @param parent Parent PID; initialized filesystem paths are inherited.
  * @param flags Native task flags supplied by the authorized launcher.
+ * @param pty_id Optional terminal ID attached before the child can run.
  * @param stdin_fd Parent input descriptor, or negative to keep default setup.
  * @param stdout_fd Parent output descriptor, or negative for default setup.
  * @param stderr_fd Parent error descriptor, or negative for default setup.
@@ -759,7 +744,7 @@ static int console_on_rootfs(struct task_struct *task)
  */
 static int64_t spawn_pending_image_ex(const char *path, const char *task_name,
                                       const struct exec_launch *launch,
-                                      uint32_t parent, uint32_t flags,
+                                      uint32_t parent, uint32_t flags, uint32_t pty_id,
                                       int stdin_fd, int stdout_fd, int stderr_fd,
                                       int make_ready)
 {
@@ -777,21 +762,15 @@ static int64_t spawn_pending_image_ex(const char *path, const char *task_name,
                                             launch->data, launch->data_len);
         if (ret < 0) { sched_exit(pid, 127); return ret; }
     }
-    if (!parent) {
-        int rc = console_on_rootfs(sched_find(pid));
-        if (rc) console_warn("[boot] unable to open /dev/console (%d)\n", rc);
-    } else if (stdin_fd < 0 && stdout_fd < 0 && stderr_fd < 0) {
-        struct task_struct *source = sched_find(parent);
-        for (int fd = 0; fd < 3; ++fd) {
-            struct task_file *file = task_file_for_fd(source, fd);
-            if (!file) continue;
-            int rc = task_install_fd_reference(sched_find(pid), fd, file, 0);
-            if (rc < 0) { sched_exit(pid, 127); return rc; }
+    if (pty_id) {
+        struct task *task = sched_find(pid);
+        if (task) {
+            task->pty_id = pty_id;
         }
     }
     if (stdin_fd >= 0 || stdout_fd >= 0 || stderr_fd >= 0) {
-        struct task_struct *child = sched_find(pid);
-        struct task_struct *parent_task = sched_find(parent);
+        struct task *child = sched_find(pid);
+        struct task *parent_task = sched_find(parent);
         if (!child || syscall_inherit_task_fds(parent_task, child,
                                                stdin_fd, stdout_fd, stderr_fd) < 0) {
             sched_exit(pid, 127);
@@ -814,6 +793,7 @@ static int64_t spawn_pending_image_ex(const char *path, const char *task_name,
  * @param launch Optional copied launch vectors/data.
  * @param parent Parent PID for filesystem/credential inheritance.
  * @param flags Authorized internal task flags.
+ * @param pty_id Optional terminal identity.
  * @param stdin_fd Parent stdin descriptor or negative for defaults.
  * @param stdout_fd Parent stdout descriptor or negative for defaults.
  * @param stderr_fd Parent stderr descriptor or negative for defaults.
@@ -824,28 +804,28 @@ static int64_t spawn_pending_image_ex(const char *path, const char *task_name,
  */
 static int64_t spawn_path_internal_ex(const char *path,const char *task_name,
                                       const struct exec_launch *launch,uint32_t parent,
-                                      uint32_t flags,int stdin_fd,
+                                      uint32_t flags,uint32_t pty_id,int stdin_fd,
                                       int stdout_fd,int stderr_fd,int make_ready)
 {
-    return spawn_pending_image_ex(path,task_name,launch,parent,flags,
+    return spawn_pending_image_ex(path,task_name,launch,parent,flags,pty_id,
         stdin_fd,stdout_fd,stderr_fd,make_ready);
 }
 
 static int64_t spawn_path_internal(const char *path, const char *task_name,
                                    const struct exec_launch *launch,
-                                   uint32_t parent, uint32_t flags,
+                                   uint32_t parent, uint32_t flags, uint32_t pty_id,
                                    int stdin_fd, int stdout_fd, int stderr_fd)
 {
-    return spawn_path_internal_ex(path, task_name, launch, parent, flags,
+    return spawn_path_internal_ex(path, task_name, launch, parent, flags, pty_id,
                                   stdin_fd, stdout_fd, stderr_fd, 1);
 }
 
 static int64_t spawn_path_internal_deferred(const char *path, const char *task_name,
                                             const struct exec_launch *launch,
-                                            uint32_t parent, uint32_t flags,
+                                            uint32_t parent, uint32_t flags, uint32_t pty_id,
                                             int stdin_fd, int stdout_fd, int stderr_fd)
 {
-    return spawn_path_internal_ex(path, task_name, launch, parent, flags,
+    return spawn_path_internal_ex(path, task_name, launch, parent, flags, pty_id,
                                   stdin_fd, stdout_fd, stderr_fd, 0);
 }
 
@@ -855,10 +835,11 @@ static int64_t spawn_path_internal_deferred(const char *path, const char *task_n
  * updated when it is reacquired after idle. Caller must not hold other locks.
  * @return A task reserved by the current CPU, with the transaction held.
  */
-static struct task_struct *wait_for_runnable_task(uint64_t *execution_flags)
+static struct task *wait_for_runnable_task(uint64_t *execution_flags)
 {
-    struct task_struct *next;
+    struct task *next;
     for (;;) {
+        input_process_pending();
         sched_cleanup_poll(8);
         if ((next = sched_select_next_user())) break;
         /* Selection retired the previous CR3 and task reservation. Run the
@@ -885,7 +866,7 @@ static struct task_struct *wait_for_runnable_task(uint64_t *execution_flags)
  * without a live frame only consume saved state, never overwrite it.
  * @return A CPU-reserved task ready for user entry, or NULL for an invalid frame.
  */
-static struct task_struct *userland_schedule_entry(struct trap_frame *frame, bool timer)
+static struct task *userland_schedule_entry(struct trap_frame *frame, bool timer)
 {
     uint64_t execution_flags;
     sched_account_schedule();
@@ -894,8 +875,9 @@ static struct task_struct *userland_schedule_entry(struct trap_frame *frame, boo
     if (timer) sched_run_pressure_maintenance(frame);
     /* Pure-CPU user tasks reach this scheduler boundary from timer return. */
     sched_run_deferred_maintenance();
-    struct task_struct *current;
-    struct task_struct *next;
+    input_process_pending();
+    struct task *current;
+    struct task *next;
     int live_fpu_saved;
 retry:
     live_fpu_saved = 0;
@@ -1078,7 +1060,7 @@ retry:
  * @return CPU-reserved next task, or NULL for invalid input. IRQs are disabled;
  * the caller must not hold the execution writer or transfer frame ownership.
  */
-struct task_struct *userland_schedule_from_frame(struct trap_frame *frame)
+struct task *userland_schedule_from_frame(struct trap_frame *frame)
 { return userland_schedule_entry(frame, false); }
 
 /** @brief Schedule after the acknowledged PIT/AP user timer return.
@@ -1086,15 +1068,15 @@ struct task_struct *userland_schedule_from_frame(struct trap_frame *frame)
  * next task or NULL. IRQs are disabled; bounded pressure maintenance returns
  * on its service stack before scheduling and no frame ownership transfers.
  */
-struct task_struct *userland_schedule_from_timer(struct trap_frame *frame)
+struct task *userland_schedule_from_timer(struct trap_frame *frame)
 { return userland_schedule_entry(frame, true); }
 
-static void userland_enter_task(struct task_struct *task) __attribute__((noreturn));
+static void userland_enter_task(struct task *task) __attribute__((noreturn));
 
 /**
  * @brief Log and enter the task's user frame at its CR3; falls into the idle loop if none.
  */
-static void userland_enter_task(struct task_struct *task)
+static void userland_enter_task(struct task *task)
 {
     if (!task) {
         console_fatal("[reliefnt] no runnable Ring-3 task, entering idle\n");
@@ -1141,7 +1123,7 @@ void userland_init(const struct boot_info *boot)
         kernel_idle_loop();
     }
 
-    struct mnt_namespace *namespace=vfs_system_namespace();
+    struct vfs_namespace *namespace=vfs_system_namespace();
     if(!namespace) {
         console_fatal("[reliefnt] initial mount namespace is unavailable\n");
         kernel_idle_loop();
@@ -1160,7 +1142,7 @@ void userland_init(const struct boot_info *boot)
         console_fatal("[reliefnt] cannot prepare PID 1 arguments\n");
         kernel_idle_loop();
     }
-    pid = spawn_path_internal_deferred(init_path, "init", &launch, 0, 0, -1, -1, -1);
+    pid = spawn_path_internal_deferred(init_path, "init", &launch, 0, 0, 0, -1, -1, -1);
     if (pid != 1) {
         console_fatal("[reliefnt] cannot execute PID 1 path=%s ret=%lld; boot stopped\n",
                        init_path, (long long)pid);
@@ -1180,7 +1162,7 @@ void userland_init(const struct boot_info *boot)
  */
 void userland_enter_first(void)
 {
-    struct task_struct *first;
+    struct task *first;
     if (!init_pid) {
         console_fatal("[reliefnt] no Ring-3 userland loaded\n");
         kernel_idle_loop();
@@ -1206,7 +1188,7 @@ void userland_process_exit(uint64_t code)
 /** @brief Release one unpublished prepared image and all of its owned state.
  * @param prepared Detached prepared task, nullable; no graph/loader lock held.
  */
-static void userland_discard_prepared(struct task_struct *prepared)
+static void userland_discard_prepared(struct task *prepared)
 {
     if (!prepared) return;
     kernel_free(prepared->exec_argv); kernel_free(prepared->exec_envp); kernel_free(prepared->exec_data);
@@ -1220,7 +1202,7 @@ static void userland_discard_prepared(struct task_struct *prepared)
  * @return Zero; all resources move exactly once or retire after publication.
  * The user namespace reference remains owned by the live task across the credential copy.
  */
-static int userland_commit_prepared(struct task_struct *task, struct task_struct *prepared)
+static int userland_commit_prepared(struct task *task, struct task *prepared)
 {
     sched_exec_replace_mm(task, sched_task_as(prepared));
     task->address_space = prepared->address_space;
@@ -1244,11 +1226,11 @@ static int userland_commit_prepared(struct task_struct *task, struct task_struct
 #ifdef CONFIG_SWAP
     *sched_futex_exit_cursor(task) = (struct futex_exit_cursor){0};
 #endif
-    do_close_on_exec(task->files);
+    syscall_close_cloexec_files(task);
     arch_fpu_task_init(sched_task_fpu_state(task));
     arch_fpu_restore(sched_task_fpu_state(task));
-    console_debug("[reliefnt] exec pid=%u path=%s committed cr3=0x%llx\n",
-                   task->pid, prepared->path,
+    console_debug("[reliefnt] exec pid=%u path=%s pty=%u committed cr3=0x%llx\n",
+                   task->pid, prepared->path, task->pty_id,
                    (unsigned long long)(*sched_task_as(task)).cr3);
     sched_task_fs_release(prepared);kernel_free(prepared);
     return 0;
@@ -1257,7 +1239,7 @@ static int userland_commit_prepared(struct task_struct *task, struct task_struct
 /** @brief Detach and release an uninstalled committed exec image once.
  * @param task Execution-owned task; a missing continuation is a no-op.
  */
-void userland_exec_cancel(struct task_struct *task)
+void userland_exec_cancel(struct task *task)
 {
 #ifdef CONFIG_SWAP
     userland_discard_prepared(sched_exec_take(task));
@@ -1271,10 +1253,10 @@ void userland_exec_cancel(struct task_struct *task)
  * @return Zero on installation, private wait while siblings clean up, or a
  * private fatal result after unrecoverable failure terminates the old image.
  */
-int userland_exec_continue(struct task_struct *task)
+int userland_exec_continue(struct task *task)
 {
 #ifdef CONFIG_SWAP
-    struct task_struct *prepared = sched_exec_staged(task);
+    struct task *prepared = sched_exec_staged(task);
     if (!prepared) return -EINVAL;
     int ret = sched_prepare_exec_current(task);
     if (ret == -EAGAIN) return KERNEL_SYSCALL_EXEC_COMMIT_WAIT;
@@ -1304,14 +1286,14 @@ int userland_exec_continue(struct task_struct *task)
  * old image intact. The prepared task owns an independent filesystem state;
  * interpreter lookup uses the caller's graph and active retry scope.
  */
-int userland_exec_current_path(const struct path *image,const char *execfn,
+int userland_exec_current_path(const struct vfs_path *image,const char *execfn,
                                uint32_t argc, char *const argv[],
                                uint32_t envc, char *const envp[],
                                const char *data, uint32_t data_len)
 {
-    struct task_struct *task = sched_current_task();
+    struct task *task = sched_current_task();
     struct storage_node node;
-    struct task_struct *prepared = NULL;
+    struct task *prepared = NULL;
     char task_name[SCHED_TASK_NAME_LEN];
     int ret;
     const struct storage_node *held=vfs_path_node(image);
@@ -1391,7 +1373,8 @@ failed:
  */
 int64_t userland_spawn_path_argv(const char *path,
                                  const char *const argv[],
-                                 const char *const envp[])
+                                 const char *const envp[],
+                                 uint32_t pty_id)
 {
     char task_name[SCHED_TASK_NAME_LEN];
     struct exec_launch launch;
@@ -1412,7 +1395,7 @@ int64_t userland_spawn_path_argv(const char *path,
         return ret;
     }
 
-    pid = spawn_path_internal(path, task_name, &launch, parent, 0, -1, -1, -1);
+    pid = spawn_path_internal(path, task_name, &launch, parent, 0, pty_id, -1, -1, -1);
     if (pid > 0) {
         console_debug("[reliefnt] spawn path=%s pid=%u parent=%u\n",
                        path,
@@ -1427,6 +1410,7 @@ int64_t userland_spawn_path_argv(const char *path,
  * @param path NUL-terminated executable path in ReliefOS Unix syntax.
  * @param argv Optional NUL-terminated argument vector copied into the child.
  * @param envp Optional NUL-terminated environment vector copied into the child.
+ * @param pty_id Active PTY inherited by the child; it must belong to the caller.
  * @param stdin_fd Caller file descriptor used as the child's standard input.
  * @param stdout_fd Caller file descriptor used as the child's standard output.
  * @param stderr_fd Caller file descriptor used as the child's standard error.
@@ -1435,6 +1419,7 @@ int64_t userland_spawn_path_argv(const char *path,
 int64_t userland_spawn_path_argv_with_fds(const char *path,
                                           const char *const argv[],
                                           const char *const envp[],
+                                          uint32_t pty_id,
                                           int stdin_fd, int stdout_fd,
                                           int stderr_fd)
 {
@@ -1447,7 +1432,7 @@ int64_t userland_spawn_path_argv_with_fds(const char *path,
     task_name_from_path(path, task_name, sizeof(task_name));
     ret = build_exec_launch(&launch, path, argv, envp);
     if (ret < 0) return ret;
-    pid = spawn_path_internal(path, task_name, &launch, parent, 0,
+    pid = spawn_path_internal(path, task_name, &launch, parent, 0, pty_id,
                               stdin_fd, stdout_fd, stderr_fd);
     if (pid > 0) {
         console_debug("[reliefnt] spawn path=%s pid=%u parent=%u fds=%d,%d,%d\n",
@@ -1483,7 +1468,7 @@ int64_t userland_spawn_path_argv_for_user(const char *path,
     if (ret < 0) {
         return ret;
     }
-    pid = spawn_path_internal_ex(path, task_name, &launch, parent_pid, 0, -1, -1, -1, 0);
+    pid = spawn_path_internal_ex(path, task_name, &launch, parent_pid, 0, 0, -1, -1, -1, 0);
     if (pid > 0) {
         sched_set_task_identity((uint32_t)pid, user, session_id);
         ret=userland_bind_pending_image(sched_find((uint32_t)pid),path);
@@ -1497,9 +1482,17 @@ int64_t userland_spawn_path_argv_for_user(const char *path,
 }
 
 /**
- * @brief Spawn path with no argv/envp.
+ * @brief Spawn path attached to pty_id with no argv/envp.
+ */
+int64_t userland_spawn_path_with_pty(const char *path, uint32_t pty_id)
+{
+    return userland_spawn_path_argv(path, 0, 0, pty_id);
+}
+
+/**
+ * @brief Spawn path with no argv/envp or PTY.
  */
 int64_t userland_spawn_path(const char *path)
 {
-    return userland_spawn_path_argv(path, 0, 0);
+    return userland_spawn_path_with_pty(path, 0);
 }

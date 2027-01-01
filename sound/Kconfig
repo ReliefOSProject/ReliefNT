@@ -13,6 +13,4 @@ config SND
       With M, build snd.ko for this exact ReliefNT kernel. Native hardware
       driver dependencies load it first. Open files, mapped PCM backing,
       registered cards and deferred disconnect work prevent unsafe unload.
-
-source "sound/pci/Kconfig"
 endif

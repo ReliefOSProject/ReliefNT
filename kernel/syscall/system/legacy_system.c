@@ -2,7 +2,7 @@
 #include "../internal.h"
 #include <reliefnt/kmsg.h>
 #include <reliefnt/swap.h>
-#include <linux/user_namespace.h>
+#include <reliefnt/user_namespace.h>
 #include <linux/capability.h>
 
 /** @brief Dispatch Linux syslog(2) with initial-namespace capability checks.
@@ -13,7 +13,7 @@
  */
 static int64_t syscall_syslog(int action, uint64_t address, int length)
 {
-    struct task_struct *task = sched_current_task();
+    struct task *task = sched_current_task();
     if ((printk_dmesg_restricted() ||
          (action != SYSLOG_ACTION_READ_ALL && action != SYSLOG_ACTION_SIZE_BUFFER)) &&
         !task_ns_capable(task, NULL, CAP_SYSLOG)) return -LINUX_EPERM;
@@ -141,7 +141,7 @@ int64_t syscall_legacy_system(uint64_t number, uint64_t a0, uint64_t a1, uint64_
     }
 
     if (number == LINUX_SYS_ALARM) {
-        struct task_struct *task = sched_current_task();
+        struct task *task = sched_current_task();
         return task ? (int64_t)sched_alarm_task(task, (uint32_t)a0) : -LINUX_ESRCH;
     }
 

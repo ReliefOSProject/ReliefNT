@@ -1,9 +1,0 @@
-# SPDX-License-Identifier: Apache-2.0
-obj-$(CONFIG_R8169) += r8169.o
-r8169-y := r8169_main.o r8169_hardware.o r8169_io.o r8169_rings.o r8169_rtl8168.o r8169_rtl8125.o r8169_firmware_8125.o \
-	r8169_firmware_8168h_2.o r8169_interrupt.o
-
-obj-$(CONFIG_8139TOO) += 8139too.o
-8139too-y := 8139too_main.o 8139too_hardware.o 8139too_rings.o 8139too_io.o
-
-include $(srctree)/scripts/Makefile.module

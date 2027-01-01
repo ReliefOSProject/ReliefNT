@@ -3,6 +3,3 @@ obj-y := codec.o lzo.o xz/ lz4/ lzma/
 
 # Use the kernel string interface in the vendored freestanding decoders.
 ccflags-y := -I$(srctree)/lib/decompress/freestanding
-
-# XZ Embedded uses its standalone CRC32/CRC64 backend here.
-CFLAGS_codec.o += -U__KERNEL__

@@ -11,8 +11,8 @@
  * spans provider callbacks; diagnostic names are never used for authority.
  * Bypassing the sticky-directory rule requires initial user namespace CAP_FOWNER.
  */
-int syscall_mutation_parent(struct task_struct *task,const struct path *parent,
-                               const struct path *member)
+int syscall_mutation_parent(struct task *task,const struct vfs_path *parent,
+                               const struct vfs_path *member)
 {
     int rc=fs_permissions_check_path(task,parent,FS_ACCESS_WRITE|FS_ACCESS_EXEC,false);
     if(rc || !member || (task_initial_capabilities(task)&(1ULL<<CAP_FOWNER)))return rc;
@@ -33,11 +33,11 @@ int syscall_mutation_parent(struct task_struct *task,const struct path *parent,
  * trailing slash errors; root/dot/dot-dot and mountpoints retain Linux errors.
  * Open inode lifetimes outlive successful removal. No graph lock spans I/O.
  */
-int64_t syscall_remove_object(struct mnt_namespace *ns,struct task_struct *task,int32_t dirfd,
+int64_t syscall_remove_object(struct vfs_namespace *ns,struct task *task,int32_t dirfd,
                                  uint64_t pathname,bool directory)
 {
     if(!task)return -RELIEFOS_ESRCH;
-    struct vfs_lookup_result parent={0};struct path member={0};
+    struct vfs_lookup_result parent={0};struct vfs_path member={0};
     int rc=resolve_user_object_at_flags(ns,task,dirfd,pathname,false,false,VFS_LOOKUP_PARENT,&parent);
     if(rc)return rc;
     if(!parent.last[0] || !__builtin_strcmp(parent.last,".") || !__builtin_strcmp(parent.last,"..")) {
@@ -65,13 +65,13 @@ int64_t syscall_remove_object(struct mnt_namespace *ns,struct task_struct *task,
  * followed; trailing/type, parent/sticky DAC, mountpoint and cycle gates apply
  * before mutation. Both original parents survive retries. No locks span I/O.
  */
-int64_t syscall_rename_object(struct mnt_namespace *ns,struct task_struct *task,int32_t oldfd,uint64_t oldname,
+int64_t syscall_rename_object(struct vfs_namespace *ns,struct task *task,int32_t oldfd,uint64_t oldname,
                                  int32_t newfd,uint64_t newname,uint32_t flags)
 {
     if((flags&~(RENAME_NOREPLACE|RENAME_EXCHANGE|RENAME_WHITEOUT)) ||
        ((flags&RENAME_EXCHANGE) && flags!=RENAME_EXCHANGE))return -RELIEFOS_EINVAL;
     if(!task)return -RELIEFOS_ESRCH;
-    struct vfs_lookup_result old_parent={0},new_parent={0};struct path source={0},target={0};
+    struct vfs_lookup_result old_parent={0},new_parent={0};struct vfs_path source={0},target={0};
     int rc=resolve_user_object_at_flags(ns,task,oldfd,oldname,false,false,VFS_LOOKUP_PARENT,&old_parent);
     if(!rc && (!old_parent.last[0] || !__builtin_strcmp(old_parent.last,".") ||
        !__builtin_strcmp(old_parent.last,"..")))rc=-RELIEFOS_EBUSY;
@@ -108,7 +108,7 @@ int64_t syscall_rename_object(struct mnt_namespace *ns,struct task_struct *task,
  * Allows a first link to a linkable O_TMPFILE inode. No name replay, creation
  * metadata duplication, post-publication allocation or lock across I/O occurs.
  */
-int64_t syscall_link_object(struct mnt_namespace *ns,struct task_struct *task,int32_t oldfd,uint64_t oldname,
+int64_t syscall_link_object(struct vfs_namespace *ns,struct task *task,int32_t oldfd,uint64_t oldname,
                                int32_t newfd,uint64_t newname,uint32_t flags)
 {
     if(flags&~(LINUX_AT_EMPTY_PATH|LINUX_AT_SYMLINK_FOLLOW))return -RELIEFOS_EINVAL;
@@ -117,7 +117,7 @@ int64_t syscall_link_object(struct mnt_namespace *ns,struct task_struct *task,in
     int rc=task_lookup_user_text(task,oldname,VFS_PATH_MAX,false,&text);if(rc)return rc;
     if(!text.text[0] && (flags&LINUX_AT_EMPTY_PATH) && !(task_initial_capabilities(task)&(1ULL<<CAP_DAC_READ_SEARCH)))
         rc=-RELIEFOS_ENOENT;
-    struct vfs_lookup_result source={0},parent={0};struct path existing={0};
+    struct vfs_lookup_result source={0},parent={0};struct vfs_path existing={0};
     if(!rc)rc=resolve_kernel_object_at_flags(ns,task,oldfd,text.text,flags&LINUX_AT_EMPTY_PATH,false,
         flags&LINUX_AT_SYMLINK_FOLLOW ? VFS_LOOKUP_FOLLOW : 0,&source);
     kernel_free(text.allocation);
@@ -133,7 +133,7 @@ int64_t syscall_link_object(struct mnt_namespace *ns,struct task_struct *task,in
     if(!rc && vfs_path_node(&source.path)->type==RELIEFOS_FS_TYPE_DIR)rc=-RELIEFOS_EPERM;
     if(!rc)rc=syscall_mutation_parent(task,&parent.path,NULL);
     if (!rc) {
-        struct path old_parent = source.path;
+        struct vfs_path old_parent = source.path;
         (void)vfs_path_next_ancestor(&source.path, &old_parent);
         rc = landlock_check_refer(task, &old_parent, &source.path, &parent.path, NULL, false, 0);
     }

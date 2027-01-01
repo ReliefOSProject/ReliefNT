@@ -1,11 +1,8 @@
-/* SPDX-License-Identifier: Apache-2.0 */
 #ifndef RELIEFOS_UAPI_LINUX_FB_H
 #define RELIEFOS_UAPI_LINUX_FB_H
 
 #include <stddef.h>
 #include <stdint.h>
-
-#define FB_MAX 32
 
 struct fb_bitfield {
     uint32_t offset;
@@ -63,13 +60,15 @@ struct fb_fix_screeninfo {
     uint16_t reserved[2];
 };
 
+/* Linux fbdev colour-map ABI.  The four pointers are user addresses and
+ * therefore remain 64-bit in the x86-64 ioctl wire layout. */
 struct fb_cmap {
     uint32_t start;
     uint32_t len;
-    uint16_t *red;
-    uint16_t *green;
-    uint16_t *blue;
-    uint16_t *transp;
+    uint64_t red;
+    uint64_t green;
+    uint64_t blue;
+    uint64_t transp;
 };
 
 /* Keep the x86-64 userspace wire layout in lockstep with Linux.  Xorg's

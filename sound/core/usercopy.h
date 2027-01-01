@@ -9,6 +9,15 @@
 #include <reliefnt/syscall_internal.h>
 #include <reliefnt/usercopy.h>
 
+struct audio_control_file;
+/** @brief Copy at most one pending control event after bounded preparation.
+ * @param task User caller or NULL for a kernel buffer. @param file Live OFD.
+ * @param buffer Destination. @param count Capacity in bytes.
+ * @return Event bytes, normal errno, or prerequisite-contention marker.
+ */
+int audio_control_read_user(struct task *task, struct audio_control_file *file,
+                            void *buffer, uint32_t count);
+
 /** @brief Prepare one actual sound operand outside device and wait-queue locks.
  * @param task Execution-owned caller; NULL or a kernel task uses kernel bytes.
  * @param address First operand byte. @param length At most 32768 bytes.
@@ -17,7 +26,7 @@
  * A successful result remains valid only while the caller retains the outer
  * execution writer; callers must not retain user addresses across a retry.
  */
-static inline int audio_user_prepare(struct task_struct *task, uint64_t address,
+static inline int audio_user_prepare(struct task *task, uint64_t address,
                                      uint64_t length, bool output)
 {
 #ifdef CONFIG_SWAP
@@ -51,7 +60,7 @@ static inline bool audio_user_span_valid(uint64_t address, uint64_t length)
  * syscall scope owns the snapshot until common cancellation; no pointer into
  * user memory or borrowed module object survives a scheduling boundary.
  */
-static inline int audio_user_import(struct task_struct *task, uint64_t address,
+static inline int audio_user_import(struct task *task, uint64_t address,
                                     uint32_t length, void *output)
 {
 #ifdef CONFIG_SWAP

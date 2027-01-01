@@ -5,7 +5,7 @@
 #include <reliefnt/sched.h>
 #include <linux/errno.h>
 
-static struct task_struct current;
+static struct task current;
 static uint64_t flags[3];
 static unsigned cow_copies;
 static unsigned readable_page_checks;
@@ -13,9 +13,9 @@ static unsigned writable_page_checks;
 static int lazy_result;
 static bool lazy_maps;
 static bool cow_leaves_readonly;
-struct task_struct *sched_current_task(void) { return &current; }
+struct task *sched_current_task(void) { return &current; }
 static unsigned index_for(uint64_t address) { return (address - RELIEFNT_USER_BASE) / 4096; }
-bool address_space_user_page_readable(const struct mm_struct *as, uint64_t address)
+bool address_space_user_page_readable(const struct address_space *as, uint64_t address)
 {
     (void)as;
     ++readable_page_checks;
@@ -23,7 +23,7 @@ bool address_space_user_page_readable(const struct mm_struct *as, uint64_t addre
     uint64_t required = RELIEFNT_PAGE_PRESENT | RELIEFNT_PAGE_USER;
     return index < 3 && (flags[index] & required) == required;
 }
-bool address_space_user_page_writable(const struct mm_struct *as, uint64_t address)
+bool address_space_user_page_writable(const struct address_space *as, uint64_t address)
 {
     (void)as;
     ++writable_page_checks;
@@ -41,7 +41,7 @@ static void reset_page_table_checks(void)
     readable_page_checks = 0;
     writable_page_checks = 0;
 }
-bool address_space_handle_cow_fault(struct mm_struct *as, uint64_t address)
+bool address_space_handle_cow_fault(struct address_space *as, uint64_t address)
 {
     (void)as;
     unsigned index = index_for(address);

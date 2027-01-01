@@ -31,135 +31,6 @@ Third-party components in this repository
   adc218676eef25575469234709c2d87185ca223a under its BSD-3-Clause option.
   Copyright Stephan Mueller, 2015–2023. The source contains the complete
   license. ReliefNT supplies the SHA3-256 conditioning and kernel adapter.
-* Linux v6.12 interface definitions are referenced at torvalds/linux
-  adc218676eef25575469234709c2d87185ca223a. Individual headers retain
-  their own terms. include/uapi/linux/rtc.h, random.h and memfd.h retain
-  GPL-2.0 WITH Linux-syscall-note and their upstream copyright notices.
-  include/uapi/linux/dm-ioctl.h is licensed under LGPL-2.0+
-  WITH Linux-syscall-note. See LICENSES/preferred/LGPL-2.0 and
-  LICENSES/exceptions/Linux-syscall-note. The original grants in drm.h,
-  drm_mode.h, fuse.h and the other headers with inline license terms are
-  reproduced in LICENSES/THIRD-PARTY.txt in the SDK and kernel installation.
-  The kernel installation also includes the VMware protocol, host messaging,
-  statistics and jitterentropy notices in that file. uACPI and Unifont
-  license texts are installed as LICENSES/uacpi.txt and LICENSES/unifont.txt.
-* The Bochs PCI driver, TTM memory managers and GEM VRAM helpers in
-  drivers/gpu/drm/ and include/drm/ are ReliefNT implementations under
-  Apache-2.0. Linux v6.12 supplies the reference driver interfaces,
-  observable behaviour and hardware register definitions. The TTM and
-  VRAM helpers are built into ReliefNT because some of their dependencies
-  are restricted to GPL-compatible loadable modules.
-* The CVT mode generator in drivers/gpu/drm/drm_cvt.c, timing tables in
-  drivers/gpu/drm/drm_edid.c and wire layouts in include/drm/drm_edid.h
-  derive from Linux v6.12 drm_modes.c, drm_edid.c and drm_edid.h at the
-  revision above. Each retains its original copyright and permission notice.
-  LICENSES/THIRD-PARTY.txt includes the header grant and, for kernel
-  installations, the two implementation grants.
-* Linux v6.12 audio UAPI in include/uapi/:
-  sound/asound.h and sound/tlv.h (GPL-2.0+ WITH Linux-syscall-note),
-  linux/patchkey.h (GPL-2.0 WITH Linux-syscall-note), and linux/soundcard.h
-  (Hannu Savolainen's redistribution notice in the header). The installed
-  ALSA headers use ReliefNT's standalone include and time types.
-* Linux v6.12 include/uapi/linux/pci_regs.h is unchanged from Linux.
-  Copyright 1994 Drew Eckhardt and 1997-1999 Martin Mares. Distributed under
-  GPL-2.0 WITH Linux-syscall-note. See LICENSES/preferred/GPL-2.0 and
-  LICENSES/exceptions/Linux-syscall-note.
-* Linux v6.12 include/uapi/linux/dma-buf.h is unchanged from Linux.
-  Copyright(C) 2015 Intel Ltd. Distributed under GPL-2.0 WITH Linux-syscall-note.
-  See LICENSES/preferred/GPL-2.0 and LICENSES/exceptions/Linux-syscall-note.
-* Linux v6.12 input.h, input-event-codes.h and major.h under
-  include/uapi/linux/ retain their GPL-2.0 or GPL-2.0-only terms WITH
-  Linux-syscall-note and the Vojtech Pavlik and Hans de Goede notices.
-  input.h omits the sparse annotation and selects freestanding types
-  without host libc when needed. The other two headers use headers_install.sh,
-  with trailing whitespace removed.
-* Linux v6.12 include/uapi/linux/hid.h is distributed under GPL-2.0+ WITH
-  Linux-syscall-note. It retains the copyright notices for Andreas Gal,
-  Vojtech Pavlik and Jiri Kosina. The export uses headers_install.sh with
-  normalized trailing whitespace.
-* Linux v6.12 include/uapi/linux/stat.h, include/uapi/asm-generic/statfs.h
-  and arch/x86/include/uapi/asm/{stat,statfs}.h retain their upstream
-  definitions. The x86 headers are installed under include/uapi/asm.
-  Trailing whitespace was normalized in asm-generic/statfs.h and
-  linux/{random,serial,serial_reg}.h. The stat and statfs headers use GPL-2.0
-  WITH Linux-syscall-note. See LICENSES/preferred/GPL-2.0 and
-  LICENSES/exceptions/Linux-syscall-note.
-* Linux v6.12 include/uapi/linux/nsfs.h is unchanged from Linux.
-  Distributed under GPL-2.0 WITH Linux-syscall-note.
-  See LICENSES/preferred/GPL-2.0 and LICENSES/exceptions/Linux-syscall-note.
-* Linux v6.12 include/uapi/linux/utsname.h is unchanged from Linux.
-  Distributed under GPL-2.0 WITH Linux-syscall-note.
-  See LICENSES/preferred/GPL-2.0 and LICENSES/exceptions/Linux-syscall-note.
-* Linux v6.12 include/uapi/linux/futex.h is unchanged from Linux.
-  Distributed under GPL-2.0 WITH Linux-syscall-note.
-  See LICENSES/preferred/GPL-2.0 and LICENSES/exceptions/Linux-syscall-note.
-* Linux v6.12 include/uapi/linux/sched.h and include/uapi/linux/sched/types.h
-  are unchanged from Linux. Distributed under GPL-2.0 WITH Linux-syscall-note.
-  See LICENSES/preferred/GPL-2.0 and LICENSES/exceptions/Linux-syscall-note.
-* Linux v6.12 include/uapi/linux/gpio.h is unchanged from Linux.
-  Copyright (C) 2016 Linus Walleij. Distributed under GPL-2.0-only WITH
-  Linux-syscall-note. See LICENSES/preferred/GPL-2.0 and
-  LICENSES/exceptions/Linux-syscall-note.
-* Linux v6.12 include/uapi/linux/hidraw.h is unchanged from Linux.
-  Copyright (c) 2007 Jiri Kosina. GPL-2.0 WITH Linux-syscall-note.
-  See LICENSES/preferred/GPL-2.0 and LICENSES/exceptions/Linux-syscall-note.
-* Linux v6.12 include/uapi/linux/lp.h retains the James Wiegand, Michael
-  K. Johnson, Nigel Gamble and Marcelo Tosatti notices and is exported using
-  headers_install.sh with normalized trailing whitespace under GPL-2.0
-  WITH Linux-syscall-note.
-* Linux v6.12 include/uapi/linux/usb/{ch9,ch11}.h, linux/swab.h,
-  linux/byteorder/little_endian.h and arch/x86/include/uapi/asm/{byteorder,swab}.h
-  are exported with the upstream headers_install.sh transformations and
-  normalized trailing whitespace. All retain GPL-2.0 WITH Linux-syscall-note.
-* Linux v6.12 include/uapi/linux/serial.h and serial_reg.h retain
-  Copyright (C) 1992 and 1994 by Theodore Ts'o. Distributed under GPL-1.0+
-  WITH Linux-syscall-note. Linux v6.12 include/uapi/linux/serio.h
-  (Copyright (C) 1999-2002 Vojtech Pavlik) and include/uapi/linux/const.h
-  are unchanged and distributed under GPL-2.0 WITH Linux-syscall-note.
-  Linux v6.12 linux/kd.h and linux/vt.h use the upstream headers_install.sh
-  transformations with trailing whitespace removed.
-  The terminal definitions in linux/{kd,vt,tty,tty_flags,termios}.h and
-  asm-generic/{termbits,termbits-common,termios,ioctls}.h retain GPL-2.0
-  WITH Linux-syscall-note. linux/serial_core.h retains GPL-2.0+ WITH
-  Linux-syscall-note. The asm/ forwarding headers are original.
-  See LICENSES/preferred/GPL-2.0 and LICENSES/exceptions/Linux-syscall-note.
-* Linux v6.12 include/uapi/linux/if_ether.h and netdevice.h retain their
-  authorship and GPL-2.0+ WITH Linux-syscall-note notices. Only trailing
-  whitespace was normalized. See LICENSES/preferred/GPL-2.0 and
-  LICENSES/exceptions/Linux-syscall-note.
-* Linux v6.12 include/uapi/linux/netlink.h and genetlink.h carry
-  GPL-2.0 WITH Linux-syscall-note. Only whitespace was normalized.
-  See LICENSES/preferred/GPL-2.0 and LICENSES/exceptions/Linux-syscall-note.
-* Linux v6.12 include/uapi/linux/nl80211.h is unchanged from Linux.
-  Copyright 2006–2024 Johannes Berg, Michael Wu, Luis Carlos Cobo,
-  Michael Buesch, Luis R. Rodriguez, Jouni Malinen, Colin McCabe and Intel.
-  The complete permissive license and copyright notices are in the header.
-* Linux v6.12 include/uapi/linux/reboot.h is unchanged from Linux.
-  Distributed under GPL-2.0 WITH Linux-syscall-note. See LICENSES/preferred/GPL-2.0
-  and LICENSES/exceptions/Linux-syscall-note.
-
-* Linux v6.12 include/uapi/linux/spi/spi.h and spi/spidev.h are unchanged.
-  spidev.h Copyright (C) 2006 SWAPP, Andrea Paterniani.
-  Distributed under GPL-2.0+ WITH Linux-syscall-note. See LICENSES/preferred/GPL-2.0
-  and LICENSES/exceptions/Linux-syscall-note.
-* Linux v6.12 include/uapi/linux/i2c-dev.h is unchanged from Linux.
-  Copyright (C) 1995-97 Simon G. Vogl and (C) 1998-99 Frodo Looijaard.
-  Distributed under GPL-2.0+ WITH Linux-syscall-note. See LICENSES/preferred/GPL-2.0
-  and LICENSES/exceptions/Linux-syscall-note.
-* Linux v6.12 include/uapi/linux/i2c.h is unchanged from Linux.
-  Copyright (C) 1995-2000 Simon G. Vogl, with changes by Kyösti Mälkki
-  and Frodo Looijaard. Distributed under GPL-2.0+ WITH Linux-syscall-note.
-  See LICENSES/preferred/GPL-2.0 and LICENSES/exceptions/Linux-syscall-note.
-* Linux v6.12 DRM pixel formats and modifiers in include/uapi/drm/drm_fourcc.h,
-  taken unchanged from torvalds/linux commit adc218676eef25575469234709c2d87185ca223a.
-  Copyright 2011 Intel Corporation. The header retains the complete MIT-style
-  permission notice and disclaimer.
-* The VirtIO configuration, IDs, ring, scalar types, PCI and block UAPI
-  headers in include/uapi/linux/virtio_{config,ids,ring,types,pci,blk}.h
-  are generated by headers_install from Linux v6.12 (adc218676eef25575469234709c2d87185ca223a).
-  The complete BSD notices, including those of IBM Corp., Rusty Russell
-  and Red Hat, remain in the headers. Binary packages carry these notices
-  in THIRD-PARTY.txt. Kernel-only Linux implementations are excluded.
 * Linux v6.12 VirtIO-GPU and sync_file userspace headers, taken unchanged
   from torvalds/linux commit adc218676eef25575469234709c2d87185ca223a:
   include/uapi/linux/virtio_gpu.h retains Red Hat's 2013-2014 BSD notice;
@@ -169,17 +40,17 @@ Third-party components in this repository
   version; see LICENSES/preferred/GPL-2.0 and
   LICENSES/exceptions/Linux-syscall-note. The first two headers contain
   their complete license texts. The independent implementation in
-  drivers/virtio/ and drivers/gpu/drm/virtio/ is Apache-2.0; no Linux
+  drivers/virtio/ and drivers/video/drm/virtio/ is Apache-2.0; no Linux
   DRM driver implementation is imported or relicensed.
 * VMware SVGA II protocol and ioctl definitions from torvalds/linux commit
   aebb7274476403040d582c61478df8f4a7bf9cd3. The files in
-  drivers/gpu/drm/vmwgfx/protocol/ come from
+  drivers/video/drm/svga/protocol/ come from
   drivers/gpu/drm/vmwgfx/device_include/ under the MIT option of GPL-2.0 OR
   MIT. vm_basic_types.h retains a subset of the upstream types and macros.
   include/uapi/drm/vmwgfx_drm.h is unchanged and is used under its MIT option.
-  drivers/gpu/drm/vmwgfx/host.c and mksstat.c adapt vmwgfx_msg.c under MIT.
+  drivers/video/drm/svga/host.c and mksstat.c adapt vmwgfx_msg.c under MIT.
   The corresponding sources retain VMware's copyright and license notices.
-* The Intel HD 520 backend in drivers/gpu/drm/i915/ adapts the PCI/GT,
+* The Intel HD 520 backend in drivers/video/drm/intel/ adapts the PCI/GT,
   GGTT, Skylake display and BCS paths from xingji-studio/XJ380m-gpu commit
   339e78b55823877ccdb09ba9485a512e64ab715c under Apache-2.0 (root LICENSE).
   ReliefNT supplies the DRM/KMS interface, memory ownership and work scheduling.
@@ -228,21 +99,21 @@ Third-party components in this repository
   at db2df1fcbebc2ed06c10f727f72567d40f06a2be (MIT, lzokay.LICENSE).
 * Zstandard 1.5.7 for SquashFS, initramfs and external firmware (BSD-3-Clause option,
   lib/decompress/zstd/LICENSE).
-* Intel AC 9462 CNVi support in drivers/net/wireless/intel/iwlwifi/ follows the register,
+* Intel AC 9462 CNVi support in drivers/net/iwl9000/ follows the register,
   firmware command and initialization interfaces in OpenBSD if_iwm.c,
   if_iwmreg.h and if_iwmvar.h at commit
   0efabb066d34187a404f31d303b3b97103df1117, under ISC and the BSD-3-Clause
   option of the Intel dual license. NVM layout and 9000 CNVi configuration
   also follow Linux v6.12 iwlwifi at commit
   adc218676eef25575469234709c2d87185ca223a under BSD-3-Clause.
-  The complete notices and conditions are in drivers/net/wireless/intel/iwlwifi/LICENSE.iwm
+  The complete notices and conditions are in drivers/net/iwl9000/LICENSE.iwm
   and the retained register header. ReliefNT supplies PCI/resource ownership,
   bounded firmware loading and its independent driver bindings.
   External Intel microcode has its own firmware redistribution license,
   supplied with the firmware package.
 * The AC 9462 BIP-CMAC-128 path uses the constant-time AES implementation from
   BearSSL 0.6, copyright (c) 2016 Thomas Pornin, under the MIT License in
-  drivers/net/wireless/intel/iwlwifi/LICENSE.bearssl. The source archive is
+  drivers/net/iwl9000/LICENSE.bearssl. The source archive is
   https://www.bearssl.org/bearssl-0.6.tar.gz with SHA-256
   6705bba1714961b41a728dfc5debbe348d2966c117649392f8c8139efc83ff14.
   The imported subset contains aes_ct.c, aes_ct_enc.c, aes_ct_cbcenc.c and
@@ -250,7 +121,7 @@ Third-party components in this repository
   this directory. Trailing whitespace is normalized and temporary expanded
   key schedules are erased. bearssl_port.h supplies freestanding declarations
   and endian accessors. ReliefNT supplies the CMAC and 802.11 PMF integration.
-* Realtek PCIe Ethernet hardware support in drivers/net/ethernet/realtek/:
+* Realtek PCIe Ethernet hardware support in drivers/net/r8169/:
   RTL8111/8168 register/PHY sequences are adapted from OpenBSD re.c,
   rtl81x9reg.h and rgephy.c under Bill Paul's BSD-4-Clause terms.
   This product includes software developed by Bill Paul.
@@ -263,9 +134,6 @@ Third-party components in this repository
   sys/dev/microcode/rge/rgemcode.h at that revision, copyright (c) 2026
   Realtek Semiconductor Corporation, under its accompanying firmware
   redistribution permission. See LICENSES/realtek/Realtek-firmware.txt.
-  The embedded RTL8168H-2 PHY firmware is unchanged data from linux-firmware,
-  copyright (c) 2010 Realtek Semiconductor Corporation, under its
-  redistribution permission. See LICENSES/realtek/Realtek-r8169-firmware.txt.
   The firmware data and derived files retain their respective terms.
 * Linux kernel 6.12 build and configuration infrastructure (selected files in
   scripts/basic/, scripts/include/, scripts/kconfig/, scripts/Makefile.*,

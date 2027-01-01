@@ -1,10 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
-#include <linux/spinlock.h>
 #include "internal.h"
-#include <linux/io.h>
-#include <reliefnt/export.h>
 #include <reliefnt/paging.h>
-#include <reliefnt/pat.h>
 #include <reliefnt/heap.h>
 #include <reliefnt/lock.h>
 #include <reliefnt/module_memory.h>
@@ -25,11 +21,10 @@ struct io_mapping {
     struct paging_cache_claim cache;
 };
 static struct io_mapping *mappings;
-static DEFINE_RAW_SPINLOCK(mapping_lock);
+static struct kernel_spinlock mapping_lock = KERNEL_SPINLOCK_INIT;
 
 /** @brief Claim a distinct supervisor mapping with the requested cache policy.
- * @param physical Page-aligned physical base.
- * @param bar Allow compatible permanent device aliases inside a PCI range.
+ * @param physical Page-aligned physical base outside the direct map.
  * @param bytes Nonzero page-aligned length; full physical extent must fit a PTE.
  * @param cache_bits Admitted PWT/PCD/PAT bits for every mapped leaf.
  * @return Owned supervisor pointer or NULL on invalid, incompatible or failed
@@ -37,19 +32,19 @@ static DEFINE_RAW_SPINLOCK(mapping_lock);
  * MMIO policy lock, and neither spans hardware/provider I/O. The physical
  * policy is retained until unmap; rollback releases its tables and claim only.
  */
-static void *paging_ioremap_owned(uint64_t physical, uint64_t bytes, uint64_t cache_bits, bool bar)
+static void *paging_ioremap_owned(uint64_t physical,uint64_t bytes,uint64_t cache_bits)
 {
     if ((physical & 4095u) || !bytes || (bytes & 4095u) ||
         !physical || !paging_phys_addressable(physical, bytes) ||
         bytes > RELIEFNT_IOREMAP_END - RELIEFNT_IOREMAP_BASE) return NULL;
+    uint64_t first, last;
+    if (paging_kernel_direct_map_next(physical, physical + bytes, &first, &last)) return NULL;
     struct io_mapping *mapping = kernel_malloc(sizeof(*mapping));
     if (!mapping) return NULL;
     *mapping = (struct io_mapping){0};
-    raw_spin_lock(&mapping_lock);
-    bool claimed = bar ? paging_cache_claim_bar(&mapping->cache, physical, bytes, cache_bits) :
-                         paging_cache_claim_exact(&mapping->cache, physical, bytes, cache_bits);
-    if (!claimed) {
-        raw_spin_unlock(&mapping_lock);
+    kernel_spin_lock(&mapping_lock);
+    if (!paging_cache_claim_exact(&mapping->cache,physical,bytes,cache_bits)) {
+        kernel_spin_unlock(&mapping_lock);
         kernel_free(mapping);
         return NULL;
     }
@@ -68,7 +63,7 @@ static void *paging_ioremap_owned(uint64_t physical, uint64_t bytes, uint64_t ca
     if (mapped != bytes) {
         if (mapped) (void)paging_io_unmap_range(address, mapped);
         paging_cache_claim_release(&mapping->cache);
-        raw_spin_unlock(&mapping_lock);
+        kernel_spin_unlock(&mapping_lock);
         kernel_free(mapping);
         return NULL;
     }
@@ -77,7 +72,7 @@ static void *paging_ioremap_owned(uint64_t physical, uint64_t bytes, uint64_t ca
     mapping->bytes = bytes;
     smp_flush_user_tlb(); /* Publish the entire BAR in one shared-map transaction. */
     *link = mapping;
-    raw_spin_unlock(&mapping_lock);
+    kernel_spin_unlock(&mapping_lock);
     return (void *)(uintptr_t)address;
 }
 
@@ -93,7 +88,7 @@ void *paging_ioremap_uc(uint64_t physical,uint64_t bytes)
     /* BARs may not manufacture an uncoordinated alias of any known RAM. */
     for(uint64_t offset=0;offset<bytes;offset+=4096)
         if(mm_phys_is_ram(physical+offset,4096))return NULL;
-    return paging_ioremap_owned(physical, bytes, RELIEFNT_PAGE_PWT | RELIEFNT_PAGE_PCD, true);
+    return paging_ioremap_owned(physical,bytes,RELIEFNT_PAGE_PWT|RELIEFNT_PAGE_PCD);
 }
 
 /** @brief Map one retained device page using the existing user cache policy.
@@ -105,7 +100,7 @@ void *paging_ioremap_device_page(uint64_t physical,uint64_t cache_bits)
 {
     const uint64_t mask=RELIEFNT_PAGE_PWT|RELIEFNT_PAGE_PCD|RELIEFNT_PAGE_PAT;
     if(cache_bits&~mask)return NULL;
-    return paging_ioremap_owned(physical, 4096, cache_bits, false);
+    return paging_ioremap_owned(physical,4096,cache_bits);
 }
 
 /** @brief Retire one exact high device mapping after hardware/users quiesce.
@@ -117,147 +112,21 @@ void *paging_ioremap_device_page(uint64_t physical,uint64_t cache_bits)
  */
 bool paging_iounmap(void *pointer, uint64_t bytes)
 {
-    raw_spin_lock(&mapping_lock);
+    kernel_spin_lock(&mapping_lock);
     struct io_mapping **link = &mappings;
     while (*link && (*link)->address != (uintptr_t)pointer) link = &(*link)->next;
     struct io_mapping *mapping = *link;
     if (!mapping || mapping->bytes != bytes) {
-        raw_spin_unlock(&mapping_lock);
+        kernel_spin_unlock(&mapping_lock);
         return false;
     }
     if (!paging_io_unmap_range(mapping->address, bytes)) {
-        raw_spin_unlock(&mapping_lock);
+        kernel_spin_unlock(&mapping_lock);
         return false;
     }
     *link = mapping->next;
     paging_cache_claim_release(&mapping->cache);
-    raw_spin_unlock(&mapping_lock);
+    kernel_spin_unlock(&mapping_lock);
     kernel_free(mapping);
     return true;
 }
-
-/* The direct map has exactly one virtual address per physical byte. Two
- * callers mapping different lengths at the same offset cannot be told apart
- * by iounmap(). Retain the longer UC extent until the final user leaves.
- * Execution ownership serializes this list and the direct-map transitions. */
-struct iomem_area {
-    struct iomem_area *next;
-    void __iomem *addr;
-    phys_addr_t phys;
-    unsigned long length;
-    unsigned int users;
-    bool direct, wc;
-};
-static struct iomem_area *iomem_areas;
-
-static void __iomem *ioremap_prot_range(resource_size_t phys, unsigned long size, bool wc)
-{
-    unsigned long offset = phys & 4095UL;
-    phys_addr_t start = phys - offset;
-    if (!size || size > UINT64_MAX - offset - 4095UL)
-        return NULL;
-    unsigned long length = (size + offset + 4095UL) & ~4095UL;
-    if (start > UINT64_MAX - length || !paging_phys_addressable(start, length))
-        return NULL;
-
-    uint64_t flags;
-    void *addr = NULL;
-    kernel_execution_lock_irqsave(&flags);
-    bool direct = !wc && paging_kernel_direct_map_range(start, length);
-    struct iomem_area *area;
-    for (area = iomem_areas; area; area = area->next) {
-        if (area->phys != phys || area->direct != direct || area->wc != wc)
-            continue;
-        if (!direct && length != area->length)
-            continue;
-        if (area->users == UINT32_MAX)
-            goto out;
-        if (length > area->length) {
-            if (!paging_acquire_mmio(start, length))
-                goto out;
-            paging_release_mmio(start, area->length);
-            area->length = length;
-        }
-        ++area->users;
-        addr = area->addr;
-        goto out;
-    }
-
-    area = kernel_malloc(sizeof(*area));
-    if (!area)
-        goto out;
-    if (direct) {
-        if (paging_acquire_mmio(start, length))
-            addr = paging_kernel_direct_map(start);
-    } else if (wc) {
-        bool device = true;
-        for (unsigned long i = 0; i < length; i += 4096) {
-            if (mm_phys_is_ram(start + i, 4096)) {
-                device = false;
-                break;
-            }
-        }
-        if (device) addr = paging_ioremap_owned(start, length, RELIEFNT_PAGE_PAT, true);
-    } else {
-        addr = paging_ioremap_uc(start, length);
-    }
-    if (!addr) {
-        kernel_free(area);
-        goto out;
-    }
-    addr = (u8 *)addr + offset;
-    *area = (struct iomem_area){ .next = iomem_areas, .addr = addr, .phys = phys,
-                                  .length = length, .users = 1, .direct = direct, .wc = wc };
-    iomem_areas = area;
-out:
-    kernel_execution_unlock_irqrestore(flags);
-    return addr;
-}
-
-void __iomem *ioremap(resource_size_t phys, unsigned long size)
-{
-    return ioremap_prot_range(phys, size, false);
-}
-EXPORT_SYMBOL(ioremap);
-
-/** @brief Prefer WC for graphics apertures and retain UC when the firmware
- * alias or the platform PAT configuration requires it. */
-void __iomem *ioremap_wc(resource_size_t phys, unsigned long size)
-{
-    void __iomem *addr = NULL;
-    if (arch_pat_writecombine_ready()) addr = ioremap_prot_range(phys, size, true);
-    return addr ? addr : ioremap(phys, size);
-}
-EXPORT_SYMBOL(ioremap_wc);
-
-void __iomem *ioremap_uc(resource_size_t phys, unsigned long size)
-{
-    return ioremap(phys, size);
-}
-EXPORT_SYMBOL(ioremap_uc);
-
-void iounmap(volatile void __iomem *addr)
-{
-    if (!addr)
-        return;
-    uint64_t flags;
-    kernel_execution_lock_irqsave(&flags);
-    struct iomem_area **link = &iomem_areas;
-    while (*link && (*link)->addr != addr)
-        link = &(*link)->next;
-    struct iomem_area *area = *link;
-    if (area && !--area->users) {
-        if (area->direct) {
-            paging_release_mmio(area->phys & ~4095ULL, area->length);
-        } else if (!paging_iounmap((void *)((uintptr_t)addr & ~4095UL), area->length)) {
-            /* Keep ownership if the page-table teardown failed. */
-            ++area->users;
-            goto out;
-        }
-        *link = area->next;
-        kernel_free(area);
-    }
-out:
-    kernel_execution_unlock_irqrestore(flags);
-}
-EXPORT_SYMBOL(iounmap);

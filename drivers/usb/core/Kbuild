@@ -1,4 +1,4 @@
 # SPDX-License-Identifier: Apache-2.0
-obj-y := usb.o generic.o driver.o file.o hub.o hcd.o hcd-pci.o urb.o message.o config.o
+obj-y := registry.o work.o hid.o descriptors.o
 
 include $(srctree)/scripts/Makefile.module

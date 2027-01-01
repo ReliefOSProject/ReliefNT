@@ -18,7 +18,7 @@ extern void page_cache_note_write(uint64_t) __attribute__((weak));
  * @param size Number of bytes; earlier pages remain written if a later page fails.
  * @return Zero, or -EFAULT for range, demand paging or COW failure.
  */
-int user_copy_to_task(struct task_struct *task, uint64_t address, const void *source, uint64_t size)
+int user_copy_to_task(struct task *task, uint64_t address, const void *source, uint64_t size)
 {
     if (!size) return 0;
     if (!task || address < RELIEFNT_USER_BASE || address >= RELIEFNT_USER_TOP ||
@@ -53,7 +53,7 @@ static uint64_t user_ptrace_page_flags(uint32_t protection)
 }
 
 /** @brief Locate the VMA covering one address without retaining list pointers. */
-static struct task_vma *user_ptrace_vma(struct task_struct *task, uint64_t address)
+static struct task_vma *user_ptrace_vma(struct task *task, uint64_t address)
 {
     uint32_t count = sched_task_vma_capacity(task);
     for (uint32_t index = 0; index < count; ++index) {
@@ -69,7 +69,7 @@ static struct task_vma *user_ptrace_vma(struct task_struct *task, uint64_t addre
  * made COW before the write, so debugger breakpoints never modify the backing
  * file cache. Each page regains its original VMA protection before returning.
  */
-int user_ptrace_write_task(struct task_struct *task, uint64_t address,
+int user_ptrace_write_task(struct task *task, uint64_t address,
                            const void *source, uint64_t size)
 {
     if (!size) return 0;
@@ -86,7 +86,7 @@ int user_ptrace_write_task(struct task_struct *task, uint64_t address,
                                    TASK_VMA_FLAG_VVAR))) return -LINUX_EFAULT;
         uint32_t old_protection = vma->prot;
         vma->prot |= LINUX_PROT_WRITE;
-        struct mm_struct *as = sched_task_as(task);
+        struct address_space *as = sched_task_as(task);
         if (address_space_user_page_phys(as, page) &&
             !address_space_protect_user_page(as, page,
                 user_ptrace_page_flags(vma->prot))) {
@@ -114,7 +114,7 @@ int user_ptrace_write_task(struct task_struct *task, uint64_t address,
  * @param size Number of bytes; earlier bytes remain copied if a later page fails.
  * @return Zero, or -EFAULT for range or demand-page failure.
  */
-int user_copy_from_task(struct task_struct *task, void *destination, uint64_t address,
+int user_copy_from_task(struct task *task, void *destination, uint64_t address,
                         uint64_t size)
 {
     if (!size) return 0;
@@ -150,14 +150,14 @@ int user_copy_from_task(struct task_struct *task, void *destination, uint64_t ad
  * @return Zero or EFAULT before acquiring a frame reference. External-reader
  * mode resolves existing COW and registers private frames for eager fork copies.
  */
-static int user_pin_read_page_mode(struct task_struct *task, uint64_t address,
+static int user_pin_read_page_mode(struct task *task, uint64_t address,
                                    struct paging_writable_alias *pin, bool preserve_cow)
 {
     if (!task || !pin || pin->physical || (address & 4095u) ||
         address < RELIEFNT_USER_BASE || address >= RELIEFNT_USER_TOP)
         return -LINUX_EFAULT;
 
-    struct mm_struct *as = sched_task_as(task);
+    struct address_space *as = sched_task_as(task);
     if (!address_space_user_page_phys(as, address) &&
         !syscall_handle_task_page_fault(task, address, 4))
         return -LINUX_EFAULT;
@@ -183,14 +183,14 @@ static int user_pin_read_page_mode(struct task_struct *task, uint64_t address,
 }
 
 /** @copydoc user_pin_read_page */
-int user_pin_read_page(struct task_struct *task, uint64_t address,
+int user_pin_read_page(struct task *task, uint64_t address,
                        struct paging_writable_alias *pin)
 {
     return user_pin_read_page_mode(task, address, pin, false);
 }
 
 /** @copydoc user_pin_read_page_cow */
-int user_pin_read_page_cow(struct task_struct *task, uint64_t address,
+int user_pin_read_page_cow(struct task *task, uint64_t address,
                            struct paging_writable_alias *pin)
 {
     return user_pin_read_page_mode(task, address, pin, true);

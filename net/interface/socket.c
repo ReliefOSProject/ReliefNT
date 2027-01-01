@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include <reliefnt/net_interface.h>
-#include <net/net_namespace.h>
-#include <linux/user_namespace.h>
+#include <reliefnt/net_namespace.h>
+#include <reliefnt/user_namespace.h>
 #include <reliefnt/sched.h>
 #include <reliefnt/socket_usercopy.h>
 #include <reliefnt/usercopy.h>
@@ -20,11 +20,11 @@
  * under execution ownership. Updating a bound socket requires CAP_NET_RAW in
  * the network owner user namespace. No provider pointer escapes.
  */
-int net_interface_device_option(struct net *ns, bool set, uint32_t option,
+int net_interface_device_option(struct net_namespace *ns, bool set, uint32_t option,
                                 uint64_t address, uint64_t length, uint32_t *index)
 {
     if (!index) return -LINUX_EINVAL;
-    struct task_struct *task = sched_current_task();
+    struct task *task = sched_current_task();
     char name[NET_IF_NAME_LEN] = {0};
     if (set) {
         uint32_t size = (uint32_t)length;

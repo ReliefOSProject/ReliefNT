@@ -3,6 +3,7 @@
 #include "../cluster.h"
 #include "internal.h"
 #include <reliefnt/module.h>
+#include <reliefnt/fs_type.h>
 
 /** @brief Stamp the actual exFAT root for a retained VFS attachment.
  * @param volume Borrowed parsed instance. @param out Required metadata output.
@@ -70,7 +71,7 @@ static int exfat_native_readdir(struct storage_volume *volume,const struct stora
  * @return Zero or native metadata/I/O errno. Execution ownership required;
  * no graph/module lock spans bitmap/group reads, output unspecified on error.
  */
-static int exfat_native_statfs(struct storage_volume *volume,struct kstatfs *value)
+static int exfat_native_statfs(struct storage_volume *volume,struct linux_statfs_abi *value)
 {
     int ret=0;
     value->f_type = 0x2011bab0;
@@ -276,12 +277,12 @@ static int exfat_native_create(struct storage_volume *volume,const struct storag
 {
     (void)value;(void)target;(void)umask;
     if(parent->type!=RELIEFOS_FS_TYPE_DIR)return -ENOTDIR;
-    if((mode&S_IFMT)==S_IFREG) {
+    if((mode&LINUX_S_IFMT)==LINUX_S_IFREG) {
         int rc=exfat_native_lookup(volume,parent,name,out);
         if(!rc)return -EEXIST;if(rc!=-ENOENT)return rc;
         return exfat_native_new_file(volume,parent,name,out);
     }
-    return (mode&S_IFMT)==S_IFDIR ? exfat_mkdir_child(parent,name,out) : -EOPNOTSUPP;
+    return (mode&LINUX_S_IFMT)==LINUX_S_IFDIR ? exfat_mkdir_child(parent,name,out) : -EOPNOTSUPP;
 }
 /** @brief Remove the exact verified native member, retaining open inode backing.
  * @param volume Borrowed selected/pinned instance. @param parent Actual directory.

@@ -1,5 +1,0 @@
-# SPDX-License-Identifier: Apache-2.0
-obj-$(CONFIG_DRM_SIMPLEDRM) += simpledrm.o
-obj-$(CONFIG_DRM_BOCHS) += bochs.o
-
-include $(srctree)/scripts/Makefile.module

@@ -1,5 +1,4 @@
 /* SPDX-License-Identifier: Apache-2.0 */
-#include <reliefnt/lock.h>
 #include "../user/memory_internal.h"
 #include "internal.h"
 #include <reliefnt/shmem_page.h>
@@ -29,7 +28,7 @@ int swap_drain_step(struct swap_area *area, struct swap_drain_cursor *cursor,
             cursor->pass_progress = true;
             continue;
         }
-        struct task_struct *task = sched_task_at(cursor->task_index);
+        struct task *task = sched_task_at(cursor->task_index);
         if (!task) {
             ++*work;
             int rc = swap_area_finish_drain(area);
@@ -44,7 +43,7 @@ int swap_drain_step(struct swap_area *area, struct swap_drain_cursor *cursor,
             ++*work; ++cursor->task_index; cursor->pid = 0;
             continue;
         }
-        struct mm_struct *as = sched_task_as(task);
+        struct address_space *as = sched_task_as(task);
         uint64_t generation = mm_context_generation_existing(as);
         if (cursor->pid != task->pid || cursor->cr3 != as->cr3 ||
             cursor->generation != generation) {

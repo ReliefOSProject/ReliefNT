@@ -12,7 +12,7 @@
 struct vfs_lookup_cache_entry {
     struct vfs_lookup_cache_entry *hash_next,**hash_link,*mount_next,**mount_link;
     struct vfs_lookup_cache_entry *older,*newer;
-    struct mount *mount;
+    struct vfs_mount *mount;
     struct storage_node parent,node;
     uint64_t generation;
     uint32_t bytes;
@@ -31,10 +31,10 @@ static struct vfs_lookup_cache_stats stats={.budget=LOOKUP_CACHE_BUDGET};
  * @return Bucket index. Full provider identity comparison resolves collisions;
  * size and other mutable metadata are never used in the key. No ownership/I/O.
  */
-static unsigned cache_bucket(const struct path *parent,const char *name)
+static unsigned cache_bucket(const struct vfs_path *parent,const char *name)
 {
     const struct storage_node *node=&parent->dentry->node;
-    uint64_t hash=(uintptr_t)real_mount(parent->mnt)/16u;
+    uint64_t hash=(uintptr_t)parent->mount/16u;
     hash=(hash^node->first_cluster)*1099511628211ULL;
     hash=(hash^node->volume_id)*1099511628211ULL;
     hash=(hash^node->mount_generation)*1099511628211ULL;
@@ -68,13 +68,13 @@ static void cache_drop(struct vfs_lookup_cache_entry *entry)
     cache_unqueue(entry);--stats.entries;stats.bytes-=entry->bytes;kernel_free(entry);
 }
 
-int vfs_lookup_cache_get(const struct path *parent,const char *name,uint64_t generation,
+int vfs_lookup_cache_get(const struct vfs_path *parent,const char *name,uint64_t generation,
                           struct storage_node *out)
 {
     if(!generation)return 0;
     for(struct vfs_lookup_cache_entry *entry=buckets[cache_bucket(parent,name)],*next;entry;entry=next) {
         next=entry->hash_next;
-        if(entry->mount!=real_mount(parent->mnt) || __builtin_strcmp(entry->name,name) ||
+        if(entry->mount!=parent->mount || __builtin_strcmp(entry->name,name) ||
            !entry->mount->ops->same_node(entry->mount->context,&entry->parent,&parent->dentry->node))continue;
         if(entry->generation!=generation) {
             ++stats.invalidations;cache_drop(entry);break;
@@ -86,7 +86,7 @@ int vfs_lookup_cache_get(const struct path *parent,const char *name,uint64_t gen
     ++stats.misses;return 0;
 }
 
-void vfs_lookup_cache_store(const struct path *parent,const char *name,uint64_t generation,
+void vfs_lookup_cache_store(const struct vfs_path *parent,const char *name,uint64_t generation,
                              const struct storage_node *node)
 {
     if(!generation)return;
@@ -97,7 +97,7 @@ void vfs_lookup_cache_store(const struct path *parent,const char *name,uint64_t 
     }
     struct vfs_lookup_cache_entry *entry=kernel_malloc(bytes);
     if(!entry)return; /* Cache pressure never changes a completed lookup. */
-    *entry=(struct vfs_lookup_cache_entry){.mount=real_mount(parent->mnt),.parent=parent->dentry->node,
+    *entry=(struct vfs_lookup_cache_entry){.mount=parent->mount,.parent=parent->dentry->node,
         .generation=generation,.bytes=(uint32_t)bytes,.negative=node==NULL};
     if(node)entry->node=*node;
     __builtin_memcpy(entry->name,name,__builtin_strlen(name)+1);
@@ -105,16 +105,16 @@ void vfs_lookup_cache_store(const struct path *parent,const char *name,uint64_t 
     entry->hash_next=buckets[bucket];entry->hash_link=&buckets[bucket];
     if(entry->hash_next)entry->hash_next->hash_link=&entry->hash_next;
     buckets[bucket]=entry;
-    entry->mount_next=real_mount(parent->mnt)->lookup_cache;entry->mount_link=&real_mount(parent->mnt)->lookup_cache;
+    entry->mount_next=parent->mount->lookup_cache;entry->mount_link=&parent->mount->lookup_cache;
     if(entry->mount_next)entry->mount_next->mount_link=&entry->mount_next;
-    real_mount(parent->mnt)->lookup_cache=entry;
+    parent->mount->lookup_cache=entry;
     cache_queue(entry);++stats.entries;stats.bytes+=bytes;
 }
 
 /** @brief Remove a mount's weak entries before its backend can retire.
  * @param mount Final owned mount under execution ownership. No callbacks/I/O.
  */
-void vfs_lookup_cache_purge(struct mount *mount)
+void vfs_lookup_cache_purge(struct vfs_mount *mount)
 {while(mount->lookup_cache)cache_drop(mount->lookup_cache);}
 
 uint32_t vfs_lookup_cache_reclaim(uint32_t budget)

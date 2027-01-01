@@ -27,7 +27,7 @@ int64_t syscall_mm_swapon(uint64_t user_path,uint64_t flags)
 #ifdef CONFIG_SWAP
     uint32_t value=(uint32_t)flags;
     if (value & ~0x7ffffu) return -EINVAL;
-    struct task_struct *task=sched_current_task();
+    struct task *task=sched_current_task();
     if (!task || !(task_initial_capabilities(task)&(1ULL<<CAP_SYS_ADMIN))) return -EPERM;
     return swap_activate_user(user_path,value);
 #else
@@ -43,7 +43,7 @@ int64_t syscall_mm_swapon(uint64_t user_path,uint64_t flags)
 int64_t syscall_mm_swapoff(uint64_t user_path)
 {
 #ifdef CONFIG_SWAP
-    struct task_struct *task=sched_current_task();
+    struct task *task=sched_current_task();
     if (!task || !(task_initial_capabilities(task)&(1ULL<<CAP_SYS_ADMIN))) return -EPERM;
     return swap_deactivate_user(user_path);
 #else

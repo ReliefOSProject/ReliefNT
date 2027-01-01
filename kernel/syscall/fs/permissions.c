@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include "../internal.h"
 #include <reliefnt/time.h>
-#include <linux/user_namespace.h>
+#include <reliefnt/user_namespace.h>
 
 /** @brief Translate both ownership inputs before any provider mutation.
  * @param task Borrowed calling task with stable user namespace credentials.
@@ -10,7 +10,7 @@
  * @return Zero or EINVAL for an unmapped specified ID. UINT32_MAX preserves
  * its no-change meaning. Allocation-free and leaves both inputs on failure.
  */
-static int permissions_chown_ids(const struct task_struct *task,uint32_t *uid,uint32_t *gid)
+static int permissions_chown_ids(const struct task *task,uint32_t *uid,uint32_t *gid)
 {
     uint32_t mapped_uid=user_namespace_id_to_kernel(task->user_ns,false,*uid);
     uint32_t mapped_gid=user_namespace_id_to_kernel(task->user_ns,true,*gid);
@@ -28,7 +28,7 @@ static int permissions_chown_ids(const struct task_struct *task,uint32_t *uid,ui
  * CAP_FSETID needs both IDs mapped to retain SGID on an unrelated group.
  * Exclusive kernel execution serializes updates with stat and bind.
  */
-static int permissions_chmod_socket(const struct task_struct *task, struct task_file *file, uint32_t mode)
+static int permissions_chmod_socket(const struct task *task, struct task_file *file, uint32_t mode)
 {
     struct reliefos_permissions *value = &file->socket_permissions;
     bool uid_mapped = user_namespace_id_from_kernel(task->user_ns, false, value->uid) != UINT32_MAX;
@@ -58,17 +58,30 @@ static int permissions_chmod_socket(const struct task_struct *task, struct task_
  * descriptor is validated before both ownership inputs are mapped to global
  * IDs, preserving descriptor/type error precedence.
  */
-static int permissions_fd(struct task_struct *task,int fd,bool chmod,uint32_t value,uint32_t gid)
+static int permissions_fd(struct task *task,int fd,bool chmod,uint32_t value,uint32_t gid)
 {
     struct task_file *file=task_file_for_io(task,fd);
-    if (!file || (file->flags & TASK_FILE_FLAG_PATH)) return -RELIEFOS_EBADF;
-    if (chmod && file->socket_ino) return permissions_chmod_socket(task, file, value);
-    const struct path *path = &file->filp.f_path;
-    bool held_path = vfs_path_node(path) != NULL;
-    struct storage_node node = file->node;
-    const char *intrinsic = "builtin-device";
-    if (!held_path && (!(file->flags & TASK_FILE_FLAG_DEV_NODE) ||
-        !(node.flags & STORAGE_NODE_FLAG_DEV_NODE))) return -RELIEFOS_EOPNOTSUPP;
+    const struct vfs_path *path=NULL;
+    if(file) {
+        if(file->flags&TASK_FILE_FLAG_PATH)return -RELIEFOS_EBADF;
+        if(chmod && file->socket_ino)return permissions_chmod_socket(task,file,value);
+        path=&file->path_ref;
+    } else {
+        struct task_pty_fd *endpoint=task_pty_for_io(task,fd);
+        if(endpoint && endpoint->description)path=&endpoint->description->path_ref;
+    }
+    bool held_path=path && vfs_path_node(path);
+    struct storage_node node;const char *intrinsic="builtin-device";
+    if(!held_path) {
+        if(file) {
+            if(!(file->flags&(TASK_FILE_FLAG_DEV_NODE|TASK_FILE_FLAG_DEV_NULL)) ||
+               !(file->node.flags&STORAGE_NODE_FLAG_DEV_NODE))return -RELIEFOS_EOPNOTSUPP;
+            node=file->node;
+        } else {
+            int rc=task_pty_node_for_fd(task,fd,&node,&intrinsic);
+            if(rc)return rc;
+        }
+    }
     if(!chmod) {
         if(held_path && (vfs_path_mount_flags(path)&MS_RDONLY))return -RELIEFOS_EROFS;
         int rc=permissions_chown_ids(task,&value,&gid);
@@ -97,7 +110,7 @@ static int permissions_fd(struct task_struct *task,int fd,bool chmod,uint32_t va
  * Common resolver state retains operands across I/O, with no graph/module
  * spinlock held by this dispatcher or across provider callbacks.
  */
-int64_t syscall_permissions(struct mnt_namespace *ns,struct task_struct *task,uint64_t number,
+int64_t syscall_permissions(struct vfs_namespace *ns,struct task *task,uint64_t number,
                               uint64_t a0,uint64_t a1,uint64_t a2,uint64_t a3,uint64_t a4)
 {
     if(!task)return -RELIEFOS_ESRCH;

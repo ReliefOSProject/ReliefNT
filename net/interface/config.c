@@ -1,6 +1,6 @@
 #include <reliefnt/socket_usercopy.h>
 #include <reliefnt/net_ipv6.h>
-#include <net/net_namespace.h>
+#include <reliefnt/net_namespace.h>
 #include <linux/ipv6_route.h>
 #include "../internal.h"
 
@@ -39,8 +39,8 @@ static uint32_t net_effective_dns_ip(uint32_t dhcp_dns_ip)
 void net_update_config_flags(void)
 {
     uint32_t flags = 0;
-    struct netdev_identity info;
-    netdev_get_info(netdev_next(0), &info);
+    struct e1000_info info;
+    e1000_get_info(&info);
     if (info.present) flags |= RELIEFOS_NET_CONFIG_FLAG_PRESENT;
     if (info.active && net_interface_up) flags |= RELIEFOS_NET_CONFIG_FLAG_ACTIVE;
     if (net_config.source == RELIEFOS_NET_CONFIG_SOURCE_DHCP) {
@@ -135,7 +135,7 @@ uint32_t net_route_arp_ip(uint32_t target_ip)
 uint32_t net_ensure_ipv4_config(uint32_t timeout_ms, int require_dns)
 {
     net_expire_lease();
-    if (!netdev_is_ready(netdev_next(0)) || !net_interface_up) {
+    if (!e1000_is_ready() || !net_interface_up) {
         return RELIEFOS_NET_STATUS_NO_DEVICE;
     }
     if (net_config.local_ip &&
@@ -206,6 +206,33 @@ int net_parse_ipv4_literal(const char *text, uint32_t len,
     return 0;
 }
 
+/**
+ * Net device info.
+ * @param flags Identifier or flags controlling the operation.
+ * @param mac_value Value supplied by the caller.
+ * @param local_ip Value supplied by the caller.
+ */
+void net_device_info(uint32_t *flags, uint64_t *mac_value, uint32_t *local_ip)
+{
+    struct e1000_info info;
+    uint64_t mac = 0;
+    e1000_get_info(&info);
+    for (uint32_t i = 0; i < 6; ++i) {
+        mac |= (uint64_t)info.mac[i] << (i * 8u);
+    }
+    if (flags) {
+        *flags = info.present ? RELIEFOS_DEVICE_FLAG_PRESENT : 0;
+        if (info.active) {
+            *flags |= RELIEFOS_DEVICE_FLAG_ACTIVE;
+        }
+    }
+    if (mac_value) {
+        *mac_value = mac;
+    }
+    if (local_ip) {
+        *local_ip = net_config.local_ip;
+    }
+}
 
 /** @brief Apply Linux IPv6 address and route ioctls for an IPv6 socket.
  * @param ns Borrowed socket network, NULL for the initial network.
@@ -215,9 +242,9 @@ int net_parse_ipv4_literal(const char *text, uint32_t len,
  * imported bytes are owned locally and no user reference crosses a wait.
  * Authority is checked against the creating network's user namespace.
  */
-int net_ipv6_interface_ioctl(struct net *ns, uint32_t request, uint64_t address)
+int net_ipv6_interface_ioctl(struct net_namespace *ns, uint32_t request, uint64_t address)
 {
-    struct task_struct *task = sched_current_task();
+    struct task *task = sched_current_task();
     if (request != SIOCSIFADDR && request != SIOCDIFADDR &&
         request != SIOCADDRT && request != SIOCDELRT)
         return net_interface_ioctl(ns, request, address);

@@ -1,8 +1,8 @@
 /* Private metadata follows a CR3 lifetime, never a movable inline MM address. */
-#include <linux/spinlock.h>
 #include "memory_internal.h"
 #include <reliefnt/memcg.h>
 #include <reliefnt/heap.h>
+#include <reliefnt/lock.h>
 #include <reliefnt/proc_stats.h>
 #include <reliefnt/shmem_page.h>
 #include <reliefnt/swap.h>
@@ -79,13 +79,13 @@ struct mm_context {
  * @param as Borrowed live root. @param emergency Permit reserve only in reclaim.
  * @return Zero or negative ENOMEM. No registry lock is held during allocation.
  */
-static int mm_context_ensure_internal(struct mm_struct *as, bool emergency);
+static int mm_context_ensure_internal(struct address_space *as, bool emergency);
 
 static struct mm_index_node *mm_contexts;
 /* Accessed only in execution-owned swap-record operations. */
 static struct mm_swap_emergency_chunk *mm_swap_emergency_chunks;
 static uint64_t mm_context_generation;
-static DEFINE_RAW_SPINLOCK(mm_context_lock);
+static struct kernel_spinlock mm_context_lock = KERNEL_SPINLOCK_INIT;
 
 /** @brief Get an AVL node's height. @param node Nullable node. @return Height. */
 static int mm_index_height(const struct mm_index_node *node)
@@ -251,13 +251,13 @@ static struct mm_context *mm_context_find(uint64_t cr3)
 /** @brief Borrow root metadata while the caller pins its address-space lifetime.
  * @param as Pinned live root. @return Stable record or NULL.
  */
-static struct mm_context *mm_context_borrow(struct mm_struct *as)
+static struct mm_context *mm_context_borrow(struct address_space *as)
 {
     if (!as || !as->cr3) return NULL;
     uint64_t flags;
-    raw_spin_lock_irqsave(&mm_context_lock, flags);
+    kernel_spin_lock_irqsave(&mm_context_lock, &flags);
     struct mm_context *ctx = mm_context_find(as->cr3);
-    raw_spin_unlock_irqrestore(&mm_context_lock, flags);
+    kernel_spin_unlock_irqrestore(&mm_context_lock, flags);
     return ctx;
 }
 
@@ -266,7 +266,7 @@ static struct mm_context *mm_context_borrow(struct mm_struct *as)
  * @return Fresh-page upper bound or UINT64_MAX; includes a child context when
  * either class is needed, assumes no free slab slots, and takes no references.
  */
-uint64_t mm_fork_metadata_page_bound(struct mm_struct *as, uint64_t records)
+uint64_t mm_fork_metadata_page_bound(struct address_space *as, uint64_t records)
 {
     if (!as || !as->cr3) return UINT64_MAX;
     struct mm_context *source = mm_context_borrow(as);
@@ -341,7 +341,7 @@ static void mm_swap_record_free(struct mm_swap_record *record)
  * @param emergency True only at the outer-writer reclaim boundary.
  * @return Zero on transfer or negative errno with token still owned by caller.
  */
-static int mm_swap_record_insert_internal(struct mm_struct *as, uint64_t page,
+static int mm_swap_record_insert_internal(struct address_space *as, uint64_t page,
                                           uint64_t token, bool emergency)
 {
     if (!as || !token || (page & (PAGE_SIZE - 1)) || page < RELIEFNT_USER_BASE ||
@@ -370,7 +370,7 @@ static int mm_swap_record_insert_internal(struct mm_struct *as, uint64_t page,
  * @param token Caller-owned slot token. @return Zero after ownership transfer,
  * or negative errno while the caller retains the token; no reserve is used.
  */
-int mm_swap_record_insert(struct mm_struct *as, uint64_t page, uint64_t token)
+int mm_swap_record_insert(struct address_space *as, uint64_t page, uint64_t token)
 { return mm_swap_record_insert_internal(as, page, token, false); }
 
 /** @brief Insert a slot-owning record at the audited reclaim boundary.
@@ -378,14 +378,14 @@ int mm_swap_record_insert(struct mm_struct *as, uint64_t page, uint64_t token)
  * @param token Caller-owned slot token. @return Zero after ownership transfer,
  * or negative errno with token retained; reserve metadata may be used.
  */
-int mm_swap_record_insert_reclaim(struct mm_struct *as, uint64_t page, uint64_t token)
+int mm_swap_record_insert_reclaim(struct address_space *as, uint64_t page, uint64_t token)
 { return mm_swap_record_insert_internal(as, page, token, true); }
 
 /** @brief Borrow a slot token while the caller keeps its root stable.
  * @param as Live root under the writer. @param page Aligned virtual page.
  * @return Full opaque token or zero; the record retains its reference.
  */
-uint64_t mm_swap_record_lookup(struct mm_struct *as, uint64_t page)
+uint64_t mm_swap_record_lookup(struct address_space *as, uint64_t page)
 {
     if ((page & (PAGE_SIZE - 1)) || page < RELIEFNT_USER_BASE || page >= RELIEFNT_USER_TOP) return 0;
     struct mm_context *ctx = mm_context_borrow(as);
@@ -398,7 +398,7 @@ uint64_t mm_swap_record_lookup(struct mm_struct *as, uint64_t page)
  * @param page Receives the address. @param token Receives the borrowed token.
  * @return True when found, with no allocation or reference acquisition.
  */
-bool mm_swap_record_next(struct mm_struct *as, uint64_t start,
+bool mm_swap_record_next(struct address_space *as, uint64_t start,
                          uint64_t *page, uint64_t *token)
 {
     if (!page || !token || (start & (PAGE_SIZE - 1)) ||
@@ -418,7 +418,7 @@ bool mm_swap_record_next(struct mm_struct *as, uint64_t start,
 /** @brief Release one indexed slot without allocation or I/O.
  * @param as Live root under the writer. @param page Aligned virtual page.
  */
-void mm_swap_record_remove(struct mm_struct *as, uint64_t page)
+void mm_swap_record_remove(struct address_space *as, uint64_t page)
 {
     if ((page & (PAGE_SIZE - 1)) || page < RELIEFNT_USER_BASE || page >= RELIEFNT_USER_TOP) return;
     struct mm_context *ctx = mm_context_borrow(as);
@@ -436,7 +436,7 @@ void mm_swap_record_remove(struct mm_struct *as, uint64_t page)
  * @param source_page Aligned source address. @param target_page Aligned target address.
  * @return Zero or negative errno.
  */
-int mm_swap_copy_record(struct mm_struct *source, struct mm_struct *target,
+int mm_swap_copy_record(struct address_space *source, struct address_space *target,
                         uint64_t source_page, uint64_t target_page)
 {
     uint64_t token = mm_swap_record_lookup(source, source_page);
@@ -452,7 +452,7 @@ int mm_swap_copy_record(struct mm_struct *source, struct mm_struct *target,
  * @param source Live source root. @param target New child root.
  * @param page Aligned virtual page. @return Zero or negative errno.
  */
-int mm_swap_clone_leaf(struct mm_struct *source, struct mm_struct *target,
+int mm_swap_clone_leaf(struct address_space *source, struct address_space *target,
                        uint64_t page)
 {
     return mm_swap_copy_record(source, target, page, page);
@@ -636,7 +636,7 @@ static void mm_shared_retire(struct mm_shared_object *object, uint64_t first,
  * @param as Pinned root. @param start First page. @param end Exclusive end.
  * @return Zero or negative ENOMEM, without publishing partial state.
  */
-int mm_shared_create(struct mm_struct *as, uint64_t start, uint64_t end)
+int mm_shared_create(struct address_space *as, uint64_t start, uint64_t end)
 {
     if (mm_context_ensure(as) < 0) return -RELIEFOS_ENOMEM;
     struct mm_shared_object *object = kernel_malloc(sizeof(*object));
@@ -655,7 +655,7 @@ int mm_shared_create(struct mm_struct *as, uint64_t start, uint64_t end)
  * @param as Pinned root. @param start First removed page. @param end Exclusive end.
  * @return Zero or negative ENOMEM before changes. At most one split is staged.
  */
-int mm_shared_forget(struct mm_struct *as, uint64_t start, uint64_t end)
+int mm_shared_forget(struct address_space *as, uint64_t start, uint64_t end)
 {
     struct mm_context *ctx = mm_context_borrow(as);
     if (!ctx) return 0;
@@ -705,7 +705,7 @@ int mm_shared_forget(struct mm_struct *as, uint64_t start, uint64_t end)
  * @param src Pinned source root. @param dst Newly created destination root.
  * @return Zero or negative ENOMEM; destination destruction rolls back a failure.
  */
-int mm_shared_clone(struct mm_struct *src, struct mm_struct *dst)
+int mm_shared_clone(struct address_space *src, struct address_space *dst)
 {
     struct mm_context *source = mm_context_borrow(src);
     if (!source || !source->shared) return 0;
@@ -728,21 +728,21 @@ int mm_shared_clone(struct mm_struct *src, struct mm_struct *dst)
     return 0;
 }
 
-static struct mm_shared_span *mm_shared_span_at(struct mm_struct *as, uint64_t page)
+static struct mm_shared_span *mm_shared_span_at(struct address_space *as, uint64_t page)
 {
     struct mm_context *ctx = mm_context_borrow(as);
     struct mm_index_node *found = ctx ? mm_index_overlap(ctx->shared, page, page + PAGE_SIZE) : NULL;
     return found ? found->owner : NULL;
 }
 
-struct shmem_page *mm_shared_backing_page(struct mm_struct *as, uint64_t page)
+struct shmem_page *mm_shared_backing_page(struct address_space *as, uint64_t page)
 {
     struct mm_shared_span *span = mm_shared_span_at(as, page);
     return span ? mm_page_lookup(span->object, (span->offset + page - span->start) / PAGE_SIZE) : NULL;
 }
 
 #ifdef CONFIG_SWAP
-static uint64_t mm_shared_swap_alias(const struct shmem_page *backing, struct task_struct *task,
+static uint64_t mm_shared_swap_alias(const struct shmem_page *backing, struct task *task,
                                     const struct task_vma *vma, uint64_t start)
 {
     if ((vma->flags & (TASK_VMA_FLAG_ANON | TASK_VMA_FLAG_SHARED)) !=
@@ -781,7 +781,7 @@ static const struct shmem_page_ops mm_shared_swap_ops = {0};
  * @param as Pinned root. @param page Aligned virtual address. @param flags PTE flags.
  * @return Zero, -ENOENT for a non-owned range, or -ENOMEM on allocation failure.
  */
-int mm_shared_fault(struct mm_struct *as, uint64_t page, uint64_t flags)
+int mm_shared_fault(struct address_space *as, uint64_t page, uint64_t flags)
 {
     struct mm_shared_span *span = mm_shared_span_at(as, page);
     if (!span) return -RELIEFOS_ENOENT;
@@ -819,7 +819,7 @@ int mm_shared_fault(struct mm_struct *as, uint64_t page, uint64_t flags)
 /** @brief Inspect shared-anonymous backing without allocating or taking a pin.
  * @param as Pinned root. @param page Aligned user page. @return True if resident.
  */
-bool mm_shared_resident(struct mm_struct *as, uint64_t page)
+bool mm_shared_resident(struct address_space *as, uint64_t page)
 {
     struct shmem_page *backing = mm_shared_backing_page(as, page);
     return backing && backing->physical;
@@ -830,7 +830,7 @@ bool mm_shared_resident(struct mm_struct *as, uint64_t page)
  * @param target Reserved new first page. @param length Aligned source bytes.
  * @return Zero or negative ENOMEM, leaving the original source spans intact.
  */
-int mm_shared_alias(struct mm_struct *as, uint64_t source, uint64_t target,
+int mm_shared_alias(struct address_space *as, uint64_t source, uint64_t target,
                     uint64_t length)
 {
     struct mm_context *ctx = mm_context_borrow(as);
@@ -888,13 +888,13 @@ static void mm_context_free(struct mm_context *ctx)
  * reserve allocation at the audited reclaim boundary. @return Zero or negative
  * ENOMEM; allocation happens without the registry lock, and no root pin moves.
  */
-static int mm_context_ensure_internal(struct mm_struct *as, bool emergency)
+static int mm_context_ensure_internal(struct address_space *as, bool emergency)
 {
     if (!as || !as->cr3) return -RELIEFOS_ENOMEM;
     uint64_t flags;
-    raw_spin_lock_irqsave(&mm_context_lock, flags);
+    kernel_spin_lock_irqsave(&mm_context_lock, &flags);
     bool exists = mm_context_find(as->cr3) != NULL;
-    raw_spin_unlock_irqrestore(&mm_context_lock, flags);
+    kernel_spin_unlock_irqrestore(&mm_context_lock, flags);
     if (exists) return 0;
     struct mm_context *ctx = kernel_malloc(sizeof(*ctx));
     uint64_t physical = 0;
@@ -906,14 +906,14 @@ static int mm_context_ensure_internal(struct mm_struct *as, bool emergency)
     if (!ctx) return -RELIEFOS_ENOMEM;
     *ctx = (struct mm_context){.cr3 = as->cr3, .emergency_physical = physical};
     mm_index_init(&ctx->identity_index, as->cr3, as->cr3 + PAGE_SIZE, ctx);
-    raw_spin_lock_irqsave(&mm_context_lock, flags);
+    kernel_spin_lock_irqsave(&mm_context_lock, &flags);
     if (!mm_context_find(as->cr3)) {
         ctx->generation = ++mm_context_generation;
         if (!ctx->generation) ctx->generation = ++mm_context_generation;
         mm_contexts = mm_index_insert(mm_contexts, &ctx->identity_index);
         ctx = NULL;
     }
-    raw_spin_unlock_irqrestore(&mm_context_lock, flags);
+    kernel_spin_unlock_irqrestore(&mm_context_lock, flags);
     mm_context_free(ctx);
     return 0;
 }
@@ -922,21 +922,21 @@ static int mm_context_ensure_internal(struct mm_struct *as, bool emergency)
  * @param as Caller-pinned live address space. @return Zero or negative ENOMEM;
  * the root is not retained and allocation is outside the registry lock.
  */
-int mm_context_ensure(struct mm_struct *as)
+int mm_context_ensure(struct address_space *as)
 { return mm_context_ensure_internal(as, false); }
 
 /** @brief Acquire a root plus generation identity for private MM services.
  * @param as Pinned address space. @param out Required identity output.
  * @return Zero or negative ENOMEM; no pointer to movable task state escapes.
  */
-int mm_context_identity(struct mm_struct *as, struct mm_identity *out)
+int mm_context_identity(struct address_space *as, struct mm_identity *out)
 {
     if (!out || mm_context_ensure(as) < 0) return -RELIEFOS_ENOMEM;
     uint64_t flags;
-    raw_spin_lock_irqsave(&mm_context_lock, flags);
+    kernel_spin_lock_irqsave(&mm_context_lock, &flags);
     struct mm_context *ctx = mm_context_find(as->cr3);
     *out = (struct mm_identity){.cr3 = ctx->cr3, .generation = ctx->generation};
-    raw_spin_unlock_irqrestore(&mm_context_lock, flags);
+    kernel_spin_unlock_irqrestore(&mm_context_lock, flags);
     return 0;
 }
 
@@ -945,7 +945,7 @@ int mm_context_identity(struct mm_struct *as, struct mm_identity *out)
  * Receives its nonzero generation. @return Zero or ENOMEM/EINVAL.
  * The returned identity is not an asynchronous address-space reference.
  */
-int mm_context_ensure_generation(struct mm_struct *as,uint64_t *generation)
+int mm_context_ensure_generation(struct address_space *as,uint64_t *generation)
 {
     if(!generation)return -RELIEFOS_EINVAL;
     struct mm_identity identity;int ret=mm_context_identity(as,&identity);
@@ -958,7 +958,7 @@ int mm_context_ensure_generation(struct mm_struct *as,uint64_t *generation)
  * output receiving a nonzero incarnation. @return Zero or negative errno; an
  * emergency context remains owned until the corresponding root is destroyed.
  */
-int mm_context_ensure_reclaim_generation(struct mm_struct *as, uint64_t *generation)
+int mm_context_ensure_reclaim_generation(struct address_space *as, uint64_t *generation)
 {
     if (!generation) return -RELIEFOS_EINVAL;
     int rc = mm_context_ensure_internal(as, true);
@@ -970,14 +970,14 @@ int mm_context_ensure_reclaim_generation(struct mm_struct *as, uint64_t *generat
 /** @brief Observe an existing root incarnation without allocating a context.
  * @param as Live root held by its caller. @return Generation, or zero if absent.
  */
-uint64_t mm_context_generation_existing(const struct mm_struct *as)
+uint64_t mm_context_generation_existing(const struct address_space *as)
 {
     if (!as || !as->cr3) return 0;
     uint64_t flags;
-    raw_spin_lock_irqsave(&mm_context_lock, flags);
+    kernel_spin_lock_irqsave(&mm_context_lock, &flags);
     struct mm_context *ctx = mm_context_find(as->cr3);
     uint64_t generation = ctx ? ctx->generation : 0;
-    raw_spin_unlock_irqrestore(&mm_context_lock, flags);
+    kernel_spin_unlock_irqrestore(&mm_context_lock, flags);
     return generation;
 }
 
@@ -985,14 +985,14 @@ uint64_t mm_context_generation_existing(const struct mm_struct *as)
  * @param as Live root pinned by the caller, nullable. @return The revision,
  * or zero when no private root context exists. The registry lock is IRQ-safe.
  */
-uint64_t mm_context_device_revision(const struct mm_struct *as)
+uint64_t mm_context_device_revision(const struct address_space *as)
 {
     if (!as || !as->cr3) return 0;
     uint64_t flags;
-    raw_spin_lock_irqsave(&mm_context_lock, flags);
+    kernel_spin_lock_irqsave(&mm_context_lock, &flags);
     struct mm_context *ctx = mm_context_find(as->cr3);
     uint64_t revision = ctx ? ctx->device_revision : 0;
-    raw_spin_unlock_irqrestore(&mm_context_lock, flags);
+    kernel_spin_unlock_irqrestore(&mm_context_lock, flags);
     return revision;
 }
 
@@ -1000,23 +1000,23 @@ uint64_t mm_context_device_revision(const struct mm_struct *as)
  * @param as Execution-pinned root, nullable. The caller serializes its PTE
  * mutation; no context is allocated and no reference leaves this call.
  */
-void mm_context_device_changed(const struct mm_struct *as)
+void mm_context_device_changed(const struct address_space *as)
 {
     if (!as || !as->cr3) return;
     uint64_t flags;
-    raw_spin_lock_irqsave(&mm_context_lock, flags);
+    kernel_spin_lock_irqsave(&mm_context_lock, &flags);
     struct mm_context *ctx = mm_context_find(as->cr3);
     if (ctx) ++ctx->device_revision;
-    raw_spin_unlock_irqrestore(&mm_context_lock, flags);
+    kernel_spin_unlock_irqrestore(&mm_context_lock, flags);
 }
 
 /** @brief Snapshot indexed nonresident leaves while the caller pins the root.
  * @param as Borrowed execution-pinned root, nullable. @return Slot-owning leaf
  * count or zero without context; no slot or root reference changes hands.
  */
-uint64_t mm_swap_count_existing(const struct mm_struct *as)
+uint64_t mm_swap_count_existing(const struct address_space *as)
 {
-    struct mm_context *ctx = mm_context_borrow((struct mm_struct *)as);
+    struct mm_context *ctx = mm_context_borrow((struct address_space *)as);
     return ctx ? ctx->swap_count : 0;
 }
 
@@ -1025,18 +1025,18 @@ uint64_t mm_swap_count_existing(const struct mm_struct *as)
  * @param end Exclusive end. @param intent Caller-owned stable stack record.
  * @return Zero or negative ENOMEM. It neither changes nor reserves lock quota.
  */
-int mm_context_lock_intent_begin(struct mm_struct *as, uint64_t start,
+int mm_context_lock_intent_begin(struct address_space *as, uint64_t start,
                                  uint64_t end, struct mm_lock_intent *intent)
 {
     if (!intent || start >= end || mm_context_ensure(as) < 0) return -RELIEFOS_ENOMEM;
     uint64_t flags;
-    raw_spin_lock_irqsave(&mm_context_lock, flags);
+    kernel_spin_lock_irqsave(&mm_context_lock, &flags);
     struct mm_context *ctx = mm_context_find(as->cr3);
     *intent = (struct mm_lock_intent){.next = ctx->lock_intents,
         .identity = {.cr3 = ctx->cr3, .generation = ctx->generation},
         .start = start, .end = end};
     ctx->lock_intents = intent;
-    raw_spin_unlock_irqrestore(&mm_context_lock, flags);
+    kernel_spin_unlock_irqrestore(&mm_context_lock, flags);
     return 0;
 }
 
@@ -1047,7 +1047,7 @@ void mm_context_lock_intent_end(struct mm_lock_intent *intent)
 {
     if (!intent || !intent->identity.generation) return;
     uint64_t flags;
-    raw_spin_lock_irqsave(&mm_context_lock, flags);
+    kernel_spin_lock_irqsave(&mm_context_lock, &flags);
     struct mm_context *ctx = mm_context_find(intent->identity.cr3);
     if (ctx && ctx->generation == intent->identity.generation) {
         struct mm_lock_intent **link = &ctx->lock_intents;
@@ -1055,24 +1055,24 @@ void mm_context_lock_intent_end(struct mm_lock_intent *intent)
         if (*link) *link = intent->next;
     }
     *intent = (struct mm_lock_intent){0};
-    raw_spin_unlock_irqrestore(&mm_context_lock, flags);
+    kernel_spin_unlock_irqrestore(&mm_context_lock, flags);
 }
 
 /** @brief Query the eviction exclusions belonging to the current root.
  * @param as Execution-owned root. @param start Inclusive first address.
  * @param end Exclusive last address. @return True if any intent intersects.
  */
-bool mm_context_lock_intent_intersects(struct mm_struct *as, uint64_t start,
+bool mm_context_lock_intent_intersects(struct address_space *as, uint64_t start,
                                        uint64_t end)
 {
     if (!as || !as->cr3 || start >= end) return false;
     uint64_t flags;
     bool found = false;
-    raw_spin_lock_irqsave(&mm_context_lock, flags);
+    kernel_spin_lock_irqsave(&mm_context_lock, &flags);
     struct mm_context *ctx = mm_context_find(as->cr3);
     for (struct mm_lock_intent *it = ctx ? ctx->lock_intents : NULL; it; it = it->next)
         if (it->start < end && start < it->end) { found = true; break; }
-    raw_spin_unlock_irqrestore(&mm_context_lock, flags);
+    kernel_spin_unlock_irqrestore(&mm_context_lock, flags);
     return found;
 }
 
@@ -1080,14 +1080,14 @@ bool mm_context_lock_intent_intersects(struct mm_struct *as, uint64_t start,
  * @param as Execution-owned live address space. @return Current revision, or
  * zero when no context exists. A walker ensures the context before sampling.
  */
-uint64_t mm_context_vma_revision(struct mm_struct *as)
+uint64_t mm_context_vma_revision(struct address_space *as)
 {
     if (!as || !as->cr3) return 0;
     uint64_t flags;
-    raw_spin_lock_irqsave(&mm_context_lock, flags);
+    kernel_spin_lock_irqsave(&mm_context_lock, &flags);
     struct mm_context *ctx = mm_context_find(as->cr3);
     uint64_t revision = ctx ? ctx->vma_revision : 0;
-    raw_spin_unlock_irqrestore(&mm_context_lock, flags);
+    kernel_spin_unlock_irqrestore(&mm_context_lock, flags);
     return revision;
 }
 
@@ -1100,54 +1100,54 @@ uint64_t mm_context_vma_revision(struct mm_struct *as)
  * A transaction may coalesce multiple changes into one increment.
  * The registry lock is released before any execution suspension or callback.
  */
-void mm_context_vma_changed(struct mm_struct *as)
+void mm_context_vma_changed(struct address_space *as)
 {
     if (!as || !as->cr3) return;
     uint64_t flags;
-    raw_spin_lock_irqsave(&mm_context_lock, flags);
+    kernel_spin_lock_irqsave(&mm_context_lock, &flags);
     struct mm_context *ctx = mm_context_find(as->cr3);
     if (ctx) ++ctx->vma_revision;
-    raw_spin_unlock_irqrestore(&mm_context_lock, flags);
+    kernel_spin_unlock_irqrestore(&mm_context_lock, flags);
 }
 
 /** @brief Snapshot the future-lock policy of one live root.
  * @param as Borrowed pinned address space. @return MCL policy bits or zero.
  */
-uint32_t mm_lock_flags(struct mm_struct *as)
+uint32_t mm_lock_flags(struct address_space *as)
 {
     if (!as || !as->cr3) return 0;
     uint64_t flags;
-    raw_spin_lock_irqsave(&mm_context_lock, flags);
+    kernel_spin_lock_irqsave(&mm_context_lock, &flags);
     struct mm_context *ctx = mm_context_find(as->cr3);
     uint32_t result = ctx ? ctx->lock_flags : 0;
-    raw_spin_unlock_irqrestore(&mm_context_lock, flags);
+    kernel_spin_unlock_irqrestore(&mm_context_lock, flags);
     return result;
 }
 
 /** @brief Store future-lock bits on an ensured CR3 identity.
  * @param as Borrowed pinned address space. @param value Policy bits to publish.
  */
-void mm_context_set_lock_flags(struct mm_struct *as, uint32_t value)
+void mm_context_set_lock_flags(struct address_space *as, uint32_t value)
 {
     if (!as || !as->cr3) return;
     uint64_t flags;
-    raw_spin_lock_irqsave(&mm_context_lock, flags);
+    kernel_spin_lock_irqsave(&mm_context_lock, &flags);
     struct mm_context *ctx = mm_context_find(as->cr3);
     if (ctx) ctx->lock_flags = value;
-    raw_spin_unlock_irqrestore(&mm_context_lock, flags);
+    kernel_spin_unlock_irqrestore(&mm_context_lock, flags);
 }
 
 /** @brief Detach metadata before a CR3 frame becomes reusable.
  * @param as Root whose final owner is destroying it; NULL is ignored.
  */
-void mm_context_destroy(struct mm_struct *as)
+void mm_context_destroy(struct address_space *as)
 {
     if (!as || !as->cr3) return;
     uint64_t flags;
-    raw_spin_lock_irqsave(&mm_context_lock, flags);
+    kernel_spin_lock_irqsave(&mm_context_lock, &flags);
     struct mm_context *ctx = mm_context_find(as->cr3);
     if (ctx) mm_contexts = mm_index_remove(mm_contexts, &ctx->identity_index);
-    raw_spin_unlock_irqrestore(&mm_context_lock, flags);
+    kernel_spin_unlock_irqrestore(&mm_context_lock, flags);
     while (ctx && ctx->swap) {
         struct mm_swap_record *record = ctx->swap->owner;
         ctx->swap = mm_index_remove(ctx->swap, &record->index);

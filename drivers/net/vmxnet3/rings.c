@@ -1,7 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include "internal.h"
-#include <linux/dma-mapping.h>
-#include <linux/pci.h>
 
 /** @brief Store one aligned x86 little-endian word in coherent DMA memory.
  * @param p Allocation base. @param offset Byte offset. @param value Value to store.
@@ -23,16 +21,18 @@ static void put64(uint8_t *p, unsigned offset, uint64_t value)
  */
 int vmx_allocate(struct vmx_device *d)
 {
-    struct device *dev = &d->pdev->dev;
-    d->shared = dma_alloc_coherent(dev, PAGE_SIZE, &d->shared_pa, GFP_KERNEL);
-    if (!d->shared) return -ENOMEM;
-    d->rings = dma_alloc_coherent(dev, VMX_RING_PAGES * PAGE_SIZE, &d->rings_pa, GFP_KERNEL);
-    if (!d->rings) return -ENOMEM;
-    d->tx_data = dma_alloc_coherent(dev, VMX_TX_DATA_PAGES * PAGE_SIZE, &d->tx_data_pa, GFP_KERNEL);
-    if (!d->tx_data) return -ENOMEM;
-    d->rx_data = dma_alloc_coherent(dev, VMX_RX_DATA_PAGES * PAGE_SIZE, &d->rx_data_pa, GFP_KERNEL);
-    if (!d->rx_data) return -ENOMEM;
-    uint8_t *rings = d->rings;
+    d->shared_pa = d->api->alloc_dma(1, UINT64_MAX);
+    d->rings_pa = d->api->alloc_dma(VMX_RING_PAGES, UINT64_MAX);
+    d->tx_data_pa = d->api->alloc_dma(VMX_TX_DATA_PAGES, UINT64_MAX);
+    d->rx_data_pa = d->api->alloc_dma(VMX_RX_DATA_PAGES, UINT64_MAX);
+    if (!d->shared_pa || !d->rings_pa || !d->tx_data_pa || !d->rx_data_pa)
+        return -12;
+    d->shared = d->api->phys_to_virt(d->shared_pa);
+    uint8_t *rings = d->api->phys_to_virt(d->rings_pa);
+    d->tx_data = d->api->phys_to_virt(d->tx_data_pa);
+    d->rx_data = d->api->phys_to_virt(d->rx_data_pa);
+    if (!d->shared || !rings || !d->tx_data || !d->rx_data)
+        return -12;
     d->tx = (volatile struct vmx_desc *)(rings + VMX_TX_OFFSET);
     d->txc = (volatile struct vmx_desc *)(rings + VMX_TXC_OFFSET);
     d->rx = (volatile struct vmx_desc *)(rings + VMX_RX_OFFSET);
@@ -87,8 +87,9 @@ int vmx_activate(struct vmx_device *d)
     put32(q, 60, VMX_RX_BODY_COUNT);
     put32(q, 64, VMX_RXC_COUNT);
     __atomic_thread_fence(__ATOMIC_RELEASE);
-    pci_set_master(d->pdev);
-    if (!d->pdev->is_busmaster) return -EIO;
+    const struct reliefos_driver_pci_device *p = &d->pci;
+    uint16_t pci_cmd = d->api->pci_read16(p->bus, p->slot, p->function, 4);
+    d->api->pci_write16(p->bus, p->slot, p->function, 4, pci_cmd | 6u);
     vmx_io_write(d->bar[1], VMX_DS_LOW, (uint32_t)d->shared_pa);
     vmx_io_write(d->bar[1], VMX_DS_HIGH, (uint32_t)(d->shared_pa >> 32));
     d->exposed = true;
@@ -106,12 +107,14 @@ int vmx_activate(struct vmx_device *d)
  */
 void vmx_free(struct vmx_device *d)
 {
-    struct device *dev = &d->pdev->dev;
-    if (d->shared) dma_free_coherent(dev, PAGE_SIZE, (void *)d->shared, d->shared_pa);
-    if (d->rings) dma_free_coherent(dev, VMX_RING_PAGES * PAGE_SIZE, (void *)d->rings, d->rings_pa);
-    if (d->tx_data) dma_free_coherent(dev, VMX_TX_DATA_PAGES * PAGE_SIZE, (void *)d->tx_data, d->tx_data_pa);
-    if (d->rx_data) dma_free_coherent(dev, VMX_RX_DATA_PAGES * PAGE_SIZE, (void *)d->rx_data, d->rx_data_pa);
-    d->shared = d->rings = d->tx_data = d->rx_data = NULL;
+    if (d->shared_pa)
+        d->api->free_dma(d->shared_pa, 1);
+    if (d->rings_pa)
+        d->api->free_dma(d->rings_pa, VMX_RING_PAGES);
+    if (d->tx_data_pa)
+        d->api->free_dma(d->tx_data_pa, VMX_TX_DATA_PAGES);
+    if (d->rx_data_pa)
+        d->api->free_dma(d->rx_data_pa, VMX_RX_DATA_PAGES);
     d->shared_pa = d->rings_pa = d->tx_data_pa = d->rx_data_pa = 0;
 }
 
@@ -155,9 +158,9 @@ static int reclaim_tx_locked(struct vmx_device *d)
 int vmx_reclaim_tx(struct vmx_device *d)
 {
     uint64_t flags;
-    spin_lock_irqsave(&d->tx_lock,flags);
+    kernel_spin_lock_irqsave(&d->tx_lock,&flags);
     int result=reclaim_tx_locked(d);
-    spin_unlock_irqrestore(&d->tx_lock,flags);
+    kernel_spin_unlock_irqrestore(&d->tx_lock,flags);
     return result;
 }
 
@@ -172,12 +175,12 @@ int vmx_send(struct vmx_device *d, const void *frame, uint32_t length)
     if (__atomic_load_n(&d->broken,__ATOMIC_RELAXED)) return -5;
     if (!vmx_link(d)) return -100;
     uint64_t flags;
-    spin_lock_irqsave(&d->tx_lock,flags);
+    kernel_spin_lock_irqsave(&d->tx_lock,&flags);
     int result=reclaim_tx_locked(d);
-    if (result) { spin_unlock_irqrestore(&d->tx_lock,flags); return result; }
+    if (result) { kernel_spin_unlock_irqrestore(&d->tx_lock,flags); return result; }
     unsigned index = d->tx_next, next = (index + 1) % VMX_TX_COUNT;
     if (next == d->tx_clean) {
-        spin_unlock_irqrestore(&d->tx_lock, flags);
+        kernel_spin_unlock_irqrestore(&d->tx_lock, flags);
         return -11;
     }
     uint8_t *buffer = d->tx_data + index * VMX_BUFFER_BYTES;
@@ -191,7 +194,7 @@ int vmx_send(struct vmx_device *d, const void *frame, uint32_t length)
         d->tx_gen ^= 1;
     __atomic_thread_fence(__ATOMIC_RELEASE);
     vmx_io_write(d->bar[0], VMX_TX_PROD, next);
-    spin_unlock_irqrestore(&d->tx_lock, flags);
+    kernel_spin_unlock_irqrestore(&d->tx_lock, flags);
     return 0;
 }
 
@@ -211,11 +214,12 @@ int vmx_receive(struct vmx_device *d, void *frame, uint32_t capacity, uint32_t *
         return -19;
     if (vmx_interrupt_events(d) || vmx_reclaim_tx(d)) return -5;
     uint64_t flags;
-    spin_lock_irqsave(&d->rx_lock, flags);
+    kernel_spin_lock_irqsave(&d->rx_lock, &flags);
     volatile struct vmx_desc *c = &d->rxc[d->rxc_next];
     uint32_t last = c->b;
     if ((last >> 31) != d->rxc_gen) {
-        spin_unlock_irqrestore(&d->rx_lock, flags);
+        vmx_interrupt_complete(d);
+        kernel_spin_unlock_irqrestore(&d->rx_lock, flags);
         return 0;
     }
     __atomic_thread_fence(__ATOMIC_ACQUIRE);
@@ -224,7 +228,7 @@ int vmx_receive(struct vmx_device *d, void *frame, uint32_t capacity, uint32_t *
     /* QEMU's legacy model leaves type zero; native revision 1 uses type 3. */
     if (queue || index != d->rx_next || (type != 0 && type != 3)) {
         int rc = broken(d);
-        spin_unlock_irqrestore(&d->rx_lock, flags);
+        kernel_spin_unlock_irqrestore(&d->rx_lock, flags);
         return rc;
     }
     uint32_t bytes = info & 0x3fffu;
@@ -256,6 +260,6 @@ int vmx_receive(struct vmx_device *d, void *frame, uint32_t capacity, uint32_t *
     /* Device-owned updateRxProd requests doorbells only when it needs them. */
     if (*(volatile uint8_t *)(d->shared+VMX_QUEUE_OFFSET+256))
         vmx_io_write(d->bar[0], VMX_RX_PROD, d->rx_fill);
-    spin_unlock_irqrestore(&d->rx_lock, flags);
+    kernel_spin_unlock_irqrestore(&d->rx_lock, flags);
     return rc;
 }

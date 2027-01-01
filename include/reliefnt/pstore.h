@@ -9,7 +9,7 @@ struct ramoops_config {
     uint32_t record_size;
 };
 
-struct mount;
+struct vfs_mount;
 
 #ifdef CONFIG_PSTORE
 /** @brief Parse early ramoops options. An empty configuration disables storage. */
@@ -24,7 +24,7 @@ void pstore_panic_line(const char *line, size_t length);
 void pstore_panic_commit(void);
 /** @brief Build a detached pstore mount backed by the global recovered records. */
 int pstore_create_mount(const char *source, uint64_t flags, const char *options,
-                        struct mount **out);
+                        struct vfs_mount **out);
 #else
 static inline void pstore_configure(const char *cmdline, struct ramoops_config *config)
 { (void)cmdline; *config = (struct ramoops_config){0}; }

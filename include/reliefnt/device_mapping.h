@@ -12,35 +12,46 @@ struct device_mapping_operations {
     void (*release)(void *context);
     void (*destroy)(void *context);
     uint64_t (*physical)(void *context,uint64_t offset);
+    /* Prepare the backing for a demand fault. Optional with info.access. */
+    int (*prepare_cpu)(void *context, uint64_t offset, bool writable);
 };
 
+/* Shared by every demand-mapped view of one backing, including PRIME.
+ * The provider owns storage for as long as any view can retain it. All
+ * members are serialized by the execution writer. A writable admission
+ * advances write_epoch once between revocations, including kernel aliases. */
+struct device_mapping_access {
+    uint64_t write_epoch;
+    uint32_t aliases;
+    bool exposed, writable;
+};
 struct device_mapping_info {
     uint64_t length;
     uint32_t max_prot;
     /* Splits share the backing; moves preserve offsets and never expand it. */
     bool can_split,can_move;
-    /* Non-null for drivers using the Linux mmap and fault callbacks. */
-    struct vm_area_struct *linux_vma;
-    bool faultable;
+    struct device_mapping_access *access;
 };
 struct device_mapping;
-struct task_struct;
-struct task_vma;
+struct task;
 
-/** @brief Finish or discard pages staged by a file_operations mmap callback. */
-int device_mmap_finish(struct vm_area_struct *vma, int result);
-/** @brief Transfer the initial driver state to the first installed VMA. */
-void device_vma_install(struct task_vma *vma);
-/** @brief Start or retire a VMA slice while the mapping pins the driver. */
-void device_vma_open(struct task_vma *vma);
-void device_vma_close(struct task_vma *vma);
-/** @brief Resolve one missing page in the actual VMA, without prefaulting peers. */
-int device_vma_fault(struct task_vma *vma, uint64_t address, bool write);
-
+/** @brief Admit CPU access before installing pages for a demand-backed VMA.
+ * @param mapping Retained view with a demand-access provider.
+ * @param offset Page-aligned byte position in the view.
+ * @param writable True if the VMA can later be made writable by mprotect.
+ * @return Zero on admission, or negative errno with the epoch unchanged.
+ * Requires the execution writer. The callback must not drop this ownership.
+ */
+int device_mapping_prepare_cpu(struct device_mapping *mapping, uint64_t offset, bool writable);
+/** @brief Revoke every demand-mapped PTE for this backing and flush the TLB.
+ * @param access Live backing access state. VMAs and cache claims remain owned.
+ * @return Zero, or EBUSY while I/O retains a supervisor alias.
+ * Requires the execution writer. The epoch persists across revocation.
+ */
+int device_mapping_revoke_cpu(struct device_mapping_access *access);
 /** A retained DEVICE page and cache-compatible supervisor alias. */
 struct device_user_page {
     struct device_mapping *mapping;
-    struct vm_area_struct *alias_vma;
     void *alias;
     uint64_t offset;
     bool temporary;
@@ -54,9 +65,10 @@ struct device_user_page {
  * @return Zero, EFAULT for an unowned/changed leaf, EIO for an existing
  * conflicting direct policy, EOVERFLOW for a saturated provider reference,
  * or ENOMEM when an owned high alias cannot be made.
- * The VMA retains its mapping and provider. No user VA or VMA pointer survives return.
+ * A typed VMA retains its mapping/provider/code; the builtin FB0 VMA has a
+ * permanent backing. No user VA or VMA pointer survives return.
  */
-int device_user_page_get(struct task_struct *task,uint64_t address,uint64_t physical,
+int device_user_page_get(struct task *task,uint64_t address,uint64_t physical,
                          uint64_t flags,struct device_user_page *out);
 /** @brief Retire a device alias before dropping its original backing reference.
  * @param page Owned page, cleared before its final provider callback.

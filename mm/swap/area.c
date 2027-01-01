@@ -142,7 +142,7 @@ int swap_file_check_in_use(struct storage_inode_ref *inode,const struct storage_
     page_cache_invalidate_node(node);
     if (page_cache_has_inode(node)) return -EBUSY;
     for (uint32_t i=0;;++i) {
-        struct task_struct *task=sched_task_at(i);if (!task) break;
+        struct task *task=sched_task_at(i);if (!task) break;
         if (task->syscall_file && task->syscall_file->inode==inode &&
             swap_write_syscall(task->syscall_file_number)) return -EBUSY;
         for (uint32_t j=0; j<sched_task_vma_capacity(task); ++j) {

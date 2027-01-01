@@ -1,5 +1,4 @@
 /* SPDX-License-Identifier: Apache-2.0 */
-#include <linux/spinlock.h>
 #include "internal.h"
 #include <reliefnt/cgroup.h>
 #include <reliefnt/memcg.h>
@@ -8,7 +7,7 @@
 
 extern void memory_event_add(enum memory_event, uint64_t) __attribute__((weak));
 
-static DEFINE_RAW_SPINLOCK(swap_lock);
+static struct kernel_spinlock swap_lock=KERNEL_SPINLOCK_INIT;
 static struct swap_area *areas;
 static uint32_t next_serial;
 static uint64_t allocation_clock;
@@ -33,9 +32,9 @@ static struct swap_area *find_area(uint64_t token)
 struct swap_area *swap_area_for_token(uint64_t token)
 {
     uint64_t flags;
-    raw_spin_lock_irqsave(&swap_lock, flags);
+    kernel_spin_lock_irqsave(&swap_lock, &flags);
     struct swap_area *area = find_area(token);
-    raw_spin_unlock_irqrestore(&swap_lock, flags);
+    kernel_spin_unlock_irqrestore(&swap_lock, flags);
     return area;
 }
 
@@ -45,7 +44,7 @@ struct swap_area *swap_area_for_token(uint64_t token)
 int swap_area_publish(struct swap_area *area)
 {
     if (!area || !area->blocks || area->published) return -EINVAL;
-    uint64_t flags;raw_spin_lock_irqsave(&swap_lock, flags);
+    uint64_t flags;kernel_spin_lock_irqsave(&swap_lock,&flags);
     int rc=0;
     if (area->published) rc=-EBUSY;
     else if (next_serial==UINT32_MAX) rc=-EOVERFLOW;
@@ -53,7 +52,7 @@ int swap_area_publish(struct swap_area *area)
         area->serial=++next_serial;area->published=true;
         struct swap_area **end=&areas;while (*end) end=&(*end)->next;*end=area;
     }
-    raw_spin_unlock_irqrestore(&swap_lock,flags);return rc;
+    kernel_spin_unlock_irqrestore(&swap_lock,flags);return rc;
 }
 
 /** @brief Retire an area only after every allocated/in-flight slot is released.
@@ -62,11 +61,11 @@ int swap_area_publish(struct swap_area *area)
 int swap_area_unpublish(struct swap_area *area)
 {
     if (!area) return -EINVAL;
-    uint64_t flags;raw_spin_lock_irqsave(&swap_lock, flags);
+    uint64_t flags;kernel_spin_lock_irqsave(&swap_lock,&flags);
     struct swap_area **link=&areas;while (*link && *link!=area) link=&(*link)->next;
     int rc=!*link ? -EINVAL : area->draining || area->free!=area->total ? -EBUSY : 0;
     if (!rc) {*link=area->next;area->next=NULL;area->published=false;}
-    raw_spin_unlock_irqrestore(&swap_lock,flags);return rc;
+    kernel_spin_unlock_irqrestore(&swap_lock,flags);return rc;
 }
 
 /** @brief Disable allocations without detaching a referenced area.
@@ -76,11 +75,11 @@ int swap_area_unpublish(struct swap_area *area)
 int swap_area_begin_drain(struct swap_area *area)
 {
     if (!area) return -EINVAL;
-    uint64_t flags;raw_spin_lock_irqsave(&swap_lock, flags);
+    uint64_t flags;kernel_spin_lock_irqsave(&swap_lock,&flags);
     struct swap_area *item=areas;while (item && item!=area) item=item->next;
     int rc=!item ? -EINVAL : area->draining ? -EBUSY : 0;
     if (!rc) area->draining=true;
-    raw_spin_unlock_irqrestore(&swap_lock,flags);return rc;
+    kernel_spin_unlock_irqrestore(&swap_lock,flags);return rc;
 }
 
 /** @brief Re-enable allocations after an unsuccessful evacuation.
@@ -89,10 +88,10 @@ int swap_area_begin_drain(struct swap_area *area)
 void swap_area_abort_drain(struct swap_area *area)
 {
     if (!area) return;
-    uint64_t flags;raw_spin_lock_irqsave(&swap_lock, flags);
+    uint64_t flags;kernel_spin_lock_irqsave(&swap_lock,&flags);
     struct swap_area *item=areas;while (item && item!=area) item=item->next;
     if (item) area->draining=false;
-    raw_spin_unlock_irqrestore(&swap_lock,flags);
+    kernel_spin_unlock_irqrestore(&swap_lock,flags);
 }
 
 /** @brief Remove a draining area only when all slot references are gone.
@@ -101,11 +100,11 @@ void swap_area_abort_drain(struct swap_area *area)
 int swap_area_finish_drain(struct swap_area *area)
 {
     if (!area) return -EINVAL;
-    uint64_t flags;raw_spin_lock_irqsave(&swap_lock, flags);
+    uint64_t flags;kernel_spin_lock_irqsave(&swap_lock,&flags);
     struct swap_area **link=&areas;while (*link && *link!=area) link=&(*link)->next;
     int rc=!*link || !area->draining ? -EINVAL : area->free!=area->total ? -EBUSY : 0;
     if (!rc) {*link=area->next;area->next=NULL;area->published=false;area->draining=false;}
-    raw_spin_unlock_irqrestore(&swap_lock,flags);return rc;
+    kernel_spin_unlock_irqrestore(&swap_lock,flags);return rc;
 }
 
 /** @copydoc swap_slot_alloc_page */
@@ -113,7 +112,7 @@ int swap_slot_alloc_page(uint64_t physical, uint64_t *token)
 {
     *token = 0;
     uintptr_t resident = physical && mm_page_charge ? mm_page_charge(physical) : 0;
-    uint64_t flags;raw_spin_lock_irqsave(&swap_lock, flags);
+    uint64_t flags;kernel_spin_lock_irqsave(&swap_lock,&flags);
     struct swap_area *best=NULL;
     for (struct swap_area *a=areas; a; a=a->next)
         if (!a->draining && a->free && (!best || a->priority>best->priority ||
@@ -135,7 +134,7 @@ int swap_slot_alloc_page(uint64_t physical, uint64_t *token)
             result = 0;
         }
     }
-    raw_spin_unlock_irqrestore(&swap_lock,flags);
+    kernel_spin_unlock_irqrestore(&swap_lock,flags);
     if (resident && result) {
         if (result == -ENOSPC && cgroup2_swap_report_full) cgroup2_swap_report_full(resident);
         if (cgroup2_kick) cgroup2_kick();
@@ -156,12 +155,12 @@ uint64_t swap_slot_alloc(void)
  */
 int swap_slot_get(uint64_t token)
 {
-    uint64_t flags;raw_spin_lock_irqsave(&swap_lock, flags);
+    uint64_t flags;kernel_spin_lock_irqsave(&swap_lock,&flags);
     struct swap_area *area=find_area(token);uint32_t page=(uint32_t)token;
     struct swap_slot *slot=area && page && page<=area->last_page ? slot_at(area,page) : NULL;
     int rc=!slot || !slot->refs ? -EINVAL : slot->refs==UINT32_MAX ? -EOVERFLOW : 0;
     if (!rc) ++slot->refs;
-    raw_spin_unlock_irqrestore(&swap_lock,flags);return rc;
+    kernel_spin_unlock_irqrestore(&swap_lock,flags);return rc;
 }
 
 /** @brief Return an unreferenced slot to its area's intrusive free list.
@@ -182,22 +181,22 @@ static void release_slot(struct swap_area *area,struct swap_slot *slot,uint32_t 
  */
 void swap_slot_put(uint64_t token)
 {
-    uint64_t flags;raw_spin_lock_irqsave(&swap_lock, flags);
+    uint64_t flags;kernel_spin_lock_irqsave(&swap_lock,&flags);
     struct swap_area *area=find_area(token);uint32_t page=(uint32_t)token;
     struct swap_slot *slot=area && page && page<=area->last_page ? slot_at(area,page) : NULL;
     if (slot && slot->refs && !--slot->refs) release_slot(area,slot,page);
-    raw_spin_unlock_irqrestore(&swap_lock,flags);
+    kernel_spin_unlock_irqrestore(&swap_lock,flags);
 }
 
-uint64_t swap_slot_alloc_resident(uint64_t token, struct task_struct *task, bool force)
+uint64_t swap_slot_alloc_resident(uint64_t token, struct task *task, bool force)
 {
     uint64_t flags;
-    raw_spin_lock_irqsave(&swap_lock, flags);
+    kernel_spin_lock_irqsave(&swap_lock, &flags);
     struct swap_area *area = find_area(token);
     uint32_t page = (uint32_t)token;
     struct swap_slot *slot = area && page && page <= area->last_page ? slot_at(area, page) : NULL;
     uintptr_t charge = slot && slot->refs ? slot->charge : 0;
-    raw_spin_unlock_irqrestore(&swap_lock, flags);
+    kernel_spin_unlock_irqrestore(&swap_lock, flags);
     return mm_alloc_swapin_page ? mm_alloc_swapin_page(task, charge, force) : mm_alloc_page();
 }
 
@@ -209,7 +208,7 @@ uint64_t swap_slot_alloc_resident(uint64_t token, struct task_struct *task, bool
 static int submit(uint64_t token,uint64_t physical,bool write)
 {
     if (!physical || (physical&4095u)) return -EINVAL;
-    uint64_t flags;raw_spin_lock_irqsave(&swap_lock, flags);
+    uint64_t flags;kernel_spin_lock_irqsave(&swap_lock,&flags);
     struct swap_area *area=find_area(token);uint32_t page=(uint32_t)token;
     struct swap_slot *slot=area && page && page<=area->last_page ? slot_at(area,page) : NULL;
     int rc=!slot || !slot->refs ? -EINVAL : slot->refs==UINT32_MAX ? -EOVERFLOW :
@@ -218,14 +217,14 @@ static int submit(uint64_t token,uint64_t physical,bool write)
         ++slot->refs;
         slot->state = write ? SWAP_SLOT_WRITING : SWAP_SLOT_READING;
     }
-    raw_spin_unlock_irqrestore(&swap_lock,flags);if (rc) return rc;
+    kernel_spin_unlock_irqrestore(&swap_lock,flags);if (rc) return rc;
     rc=swap_backend_page_io(area,page,physical,write);
     /* This backend has no queued request; no EAGAIN may masquerade as pending. */
     if (rc==-EAGAIN) rc=-EIO;
-    raw_spin_lock_irqsave(&swap_lock, flags);
+    kernel_spin_lock_irqsave(&swap_lock,&flags);
     slot->state=write && rc ? SWAP_SLOT_RESERVED : SWAP_SLOT_VALID;
     if (!--slot->refs) release_slot(area,slot,page);
-    raw_spin_unlock_irqrestore(&swap_lock,flags);
+    kernel_spin_unlock_irqrestore(&swap_lock,flags);
     if (!rc && memory_event_add) memory_event_add(write ? MEMORY_EVENT_PSWPOUT : MEMORY_EVENT_PSWPIN, 1);
     return rc;
 }
@@ -249,11 +248,11 @@ int swap_area_report(struct swap_area *area, uint64_t *total, uint64_t *used,
                      int32_t *priority)
 {
     if (!area || !total || !used || !priority) return -EINVAL;
-    uint64_t flags; raw_spin_lock_irqsave(&swap_lock, flags);
+    uint64_t flags; kernel_spin_lock_irqsave(&swap_lock, &flags);
     struct swap_area *a = areas; while (a && a != area) a = a->next;
-    if (!a) { raw_spin_unlock_irqrestore(&swap_lock, flags); return -EINVAL; }
+    if (!a) { kernel_spin_unlock_irqrestore(&swap_lock, flags); return -EINVAL; }
     *total = a->total; *used = a->total - a->free; *priority = a->priority;
-    raw_spin_unlock_irqrestore(&swap_lock, flags); return 0;
+    kernel_spin_unlock_irqrestore(&swap_lock, flags); return 0;
 }
 
 /** @brief Snapshot usable system totals across all published areas.
@@ -263,7 +262,7 @@ int swap_area_report(struct swap_area *area, uint64_t *total, uint64_t *used,
 void swap_get_stats(struct swap_stats *out)
 {
     if (!out) return;
-    struct swap_stats stats={0};uint64_t flags;raw_spin_lock_irqsave(&swap_lock, flags);
+    struct swap_stats stats={0};uint64_t flags;kernel_spin_lock_irqsave(&swap_lock,&flags);
     for (struct swap_area *a=areas; a; a=a->next) {
         uint64_t used=a->total-a->free, total=a->draining ? used : a->total;
         uint64_t free=a->draining ? 0 : a->free;
@@ -271,7 +270,7 @@ void swap_get_stats(struct swap_stats *out)
         stats.free=free>UINT64_MAX-stats.free ? UINT64_MAX : stats.free+free;
         stats.used=used>UINT64_MAX-stats.used ? UINT64_MAX : stats.used+used;
     }
-    raw_spin_unlock_irqrestore(&swap_lock,flags);*out=stats;
+    kernel_spin_unlock_irqrestore(&swap_lock,flags);*out=stats;
 }
 /** @brief No requests are queued by the synchronous backend.
  * @param budget Ignored bounded request budget.

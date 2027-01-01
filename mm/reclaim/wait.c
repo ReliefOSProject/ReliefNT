@@ -1,5 +1,4 @@
 /* SPDX-License-Identifier: Apache-2.0 */
-#include <linux/spinlock.h>
 #include "internal.h"
 #include <reliefnt/lock.h>
 #include <reliefnt/memory_pressure.h>
@@ -11,7 +10,7 @@
 #include <linux/errno.h>
 
 /* Task links are intrusive and require no memory allocation under pressure. */
-static struct kernel_wait_queue pressure_waiters = { .lock = __RAW_SPIN_LOCK_UNLOCKED(lock) };
+static struct kernel_wait_queue pressure_waiters = { .lock = KERNEL_SPINLOCK_INIT };
 static bool release_notify_installed;
 /* Distinct-tick observations, not hardware transfer or wall-clock deadlines. */
 /* One leaf may need a data frame, staged root and three staged children.
@@ -30,7 +29,7 @@ void memory_pressure_notify(void)
  * @param task Execution-owned task, nullable. A different queue is untouched.
  * Any headroom/fault ownership of the removed link is forgotten as well.
  */
-void memory_wait_cancel(struct task_struct *task)
+void memory_wait_cancel(struct task *task)
 {
     if (!task) return;
     storage_wait_cancel(task);
@@ -50,7 +49,7 @@ void memory_wait_cancel(struct task_struct *task)
  * task's old registration before publishing the fault's own wait. The saved
  * syscall continuation and any accepted provider request remain owned.
  */
-static int memory_fault_wait_admit(struct task_struct *task)
+static int memory_fault_wait_admit(struct task *task)
 {
     if (!kernel_execution_is_outermost()) return -EDEADLK;
     if (!task || task != sched_current_task() || !task->pid ||
@@ -71,7 +70,7 @@ static int memory_fault_wait_admit(struct task_struct *task)
  * A new generic wait supersedes any prior headroom/fault ownership of the link;
  * the private fault dispatcher reclaims ownership after a successful park.
  */
-static int memory_fault_wait_defer(struct task_struct *task, uint64_t address,
+static int memory_fault_wait_defer(struct task *task, uint64_t address,
                                    enum pressure_stall_cause cause)
 {
 #ifdef CONFIG_SWAP
@@ -108,7 +107,7 @@ static int memory_fault_wait_defer(struct task_struct *task, uint64_t address,
  * accepted storage operation is never cancelled. Whole victim scans count as
  * stalls only once per completed scan, not once per bounded cursor batch.
  */
-int memory_fault_oom(struct task_struct *task, uint64_t address)
+int memory_fault_oom(struct task *task, uint64_t address)
 {
     int rc = memory_fault_wait_admit(task);
     if (rc) return rc;
@@ -131,7 +130,7 @@ int memory_fault_oom(struct task_struct *task, uint64_t address)
  * @return -EAGAIN for a retry, or a negative admission error. A competing
  * request's wait duration does not determine the outcome of this read.
  */
-int memory_fault_storage_wait(struct task_struct *task, uint64_t observed)
+int memory_fault_storage_wait(struct task *task, uint64_t observed)
 {
     int rc = memory_fault_wait_admit(task);
     if (rc) return rc;
@@ -145,7 +144,7 @@ int memory_fault_storage_wait(struct task_struct *task, uint64_t observed)
  * @param task Execution-owned task, nullable. No allocation or scheduling;
  * unrelated pressure and other queues remain linked.
  */
-void memory_headroom_unlink(struct task_struct *task)
+void memory_headroom_unlink(struct task *task)
 {
     if(!task)return;
     struct pressure_headroom_state *state=sched_pressure_headroom_state(task);
@@ -159,7 +158,7 @@ void memory_headroom_unlink(struct task_struct *task)
  * @return -EAGAIN after timed blocking or a terminal optional-refill error.
  * A successfully published link belongs to this task's optional refill.
  */
-int memory_headroom_wait(struct task_struct *task)
+int memory_headroom_wait(struct task *task)
 {
     int rc=memory_fault_wait_admit(task);if(rc)return rc;
     struct pressure_headroom_state *state=sched_pressure_headroom_state(task);

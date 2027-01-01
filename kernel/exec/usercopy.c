@@ -32,10 +32,10 @@ int user_range_readable(uint64_t ptr, uint64_t len)
     if (ptr < RELIEFNT_USER_BASE || ptr >= RELIEFNT_USER_TOP ||
         len > RELIEFNT_USER_TOP - ptr) return -EFAULT;
 
-    struct task_struct *task = sched_current_task();
+    struct task *task = sched_current_task();
     if (!task || task->kind != TASK_KIND_USER) return 0;
 
-    struct mm_struct *as = sched_task_as(task);
+    struct address_space *as = sched_task_as(task);
     uint64_t end = ptr + len;
     for (uint64_t page = align_down_page(ptr); page < end; page += PAGE_SIZE) {
         if (address_space_user_page_readable(as, page)) continue;
@@ -60,7 +60,7 @@ bool user_range_ok(uint64_t ptr, uint64_t len)
  */
 bool user_range_writable(uint64_t ptr, uint64_t len)
 {
-    struct task_struct *task = sched_current_task();
+    struct task *task = sched_current_task();
     if (!task || task->kind != TASK_KIND_USER) return false;
     if (!len) return true;
 

@@ -107,7 +107,7 @@ int fuse_file_flush(struct task_file *file,uint64_t owner)
 {
     const struct vfs_open_file *opened=file->provider_file;
     const struct fuse_handle *handle=opened->state;
-    struct fuse_connection *connection=vfs_path_backend_context(&file->filp.f_path,&fuse_backend);
+    struct fuse_connection *connection=vfs_path_backend_context(&file->path_ref,&fuse_backend);
     struct fuse_inode *inode=fuse_inode_get(connection,file->node.entry_id);
     if (!inode) return -ESTALE;
     int rc=0;
@@ -136,14 +136,14 @@ void fuse_file_flush_implicit(struct task_file *file,uint64_t owner)
 {
     if (!file->notify_open || !file->provider_file || file->node.type!=RELIEFOS_FS_TYPE_FILE ||
         !(file->node.flags&STORAGE_NODE_FLAG_FUSE)) return;
-    struct fuse_connection *connection=vfs_path_backend_context(&file->filp.f_path,&fuse_backend);
+    struct fuse_connection *connection=vfs_path_backend_context(&file->path_ref,&fuse_backend);
     const struct fuse_handle *handle=file->provider_file->state;
     const struct fuse_flush_in input={.fh=handle->id,.lock_owner=owner};
     if (connection && connection->initialized) fuse_send_flush(connection,file,&input,fuse_dispose_flush);
 }
 
 /** @copydoc fuse_file_io_limit */
-uint32_t fuse_file_io_limit(const struct path *path,bool writing)
+uint32_t fuse_file_io_limit(const struct vfs_path *path,bool writing)
 {
     const struct fuse_connection *connection=vfs_path_backend_context(path,&fuse_backend);
     if (!connection) return 0;
@@ -168,7 +168,7 @@ int fuse_file_read(void *context,const struct storage_node *node,void *state,uin
     *read=request->reply_size;
     __builtin_memcpy(buffer,fuse_reply(request),*read);
     page_cache_read_overlay(node,offset,buffer,*read);
-    const struct task_struct *task=sched_current_task();
+    const struct task *task=sched_current_task();
     if (!task->lookup_scope.armed || (task->lookup_scope.number!=LINUX_SYS_EXECVE &&
                                       task->lookup_scope.number!=LINUX_SYS_EXECVEAT))
         fuse_drop(request);
@@ -248,7 +248,7 @@ static int fuse_fill_dir(struct fuse_connection *connection,const struct storage
 
 /** @copydoc fuse_file_readdir */
 int fuse_file_readdir(void *context,const struct storage_node *node,void *state,
-                      uint64_t *cursor,char *name,struct kstat *attributes)
+                      uint64_t *cursor,char *name,struct linux_stat_abi *attributes)
 {
     struct fuse_handle *handle=state;
     if (!handle->directory) return -ENOTDIR;
@@ -265,7 +265,7 @@ int fuse_file_readdir(void *context,const struct storage_node *node,void *state,
         if (!entry->name[i] || entry->name[i]=='/') return -EIO;
     __builtin_memcpy(name,entry->name,entry->namelen);
     name[entry->namelen]=0;
-    *attributes=(struct kstat){.ino=entry->ino,.mode=entry->type<<12};
+    *attributes=(struct linux_stat_abi){.st_ino=entry->ino,.st_mode=entry->type<<12};
     *cursor=entry->off;
     handle->directory_cursor=entry->off;
     handle->directory_position+=FUSE_DIRENT_SIZE(entry);
@@ -281,7 +281,7 @@ int fuse_readdir_name(void *context,const struct storage_node *node,uint64_t *cu
     int rc=fuse_open_handle(context,node,LINUX_O_RDONLY,&handle);
     if (rc) return rc;
     char component[VFS_NAME_MAX+1];
-    struct kstat attributes;
+    struct linux_stat_abi attributes;
     uint64_t next=*cursor;
     rc=fuse_file_readdir(context,node,handle,&next,component,&attributes);
     if (rc<=0) return rc;
@@ -354,7 +354,7 @@ int fuse_file_sync(void *context,const struct storage_node *node,void *state,boo
 int fuse_mmap_sync(const struct task_file *file,uint64_t start,uint64_t end)
 {
     if (!file || !file->provider_file) return -EBADF;
-    struct fuse_connection *connection=vfs_path_backend_context(&file->filp.f_path,&fuse_backend);
+    struct fuse_connection *connection=vfs_path_backend_context(&file->path_ref,&fuse_backend);
     return connection ? fuse_sync_range(connection,&file->node,file->provider_file->state,start,end,false)
         : -ESTALE;
 }

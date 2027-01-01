@@ -7,7 +7,7 @@
 #include <reliefnt/usercopy.h>
 #include <reliefnt/socket_usercopy.h>
 #include <linux/errno.h>
-#include <linux/termios.h>
+#include <linux/tty.h>
 #include <linux/if.h>
 
 /** @brief Dispatch network socket ioctls against the pinned open description.
@@ -20,7 +20,7 @@
 int task_net_control(struct task_file *file, uint32_t request, uint64_t address)
 {
     if (!file || !(file->flags & TASK_FILE_FLAG_SOCKET_INET)) return -LINUX_ENOTTY;
-    struct task_struct *task = sched_current_task();
+    struct task *task = sched_current_task();
     if (request == FIONBIO) {
         int value;int rc=socket_user_import(task,address,&value,sizeof(value));if(rc)return rc;
         if (value) file->flags |= RELIEFOS_O_NONBLOCK;
@@ -38,7 +38,7 @@ int task_net_control(struct task_file *file, uint32_t request, uint64_t address)
         *(int *)(uintptr_t)address = bytes;
         return 0;
     }
-    struct net *ns = NULL;
+    struct net_namespace *ns = NULL;
     if (file->kind == TASK_FILE_KIND_UDP) ns = task_udp_namespace(file);
     else if (file->kind == TASK_FILE_KIND_PACKET) ns = task_packet_namespace(file);
     else if (file->kind != TASK_FILE_KIND_PACKET && file->kind != TASK_FILE_KIND_NETLINK)

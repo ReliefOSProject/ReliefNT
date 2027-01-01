@@ -2,6 +2,14 @@
 #ifndef RELIEFNT_DEVFS_H
 #define RELIEFNT_DEVFS_H
 #include <reliefnt/mount.h>
+/** @brief Create a referenced device filesystem independently of its attachment.
+ * @param out Empty output receiving a detached mount, empty on failure.
+ * @return Zero or negative errno with balanced key/context rollback.
+ * Requires execution ownership. Device operations keep their existing native
+ * ABI; this mount supplies directory/node identities. Its shm directory is a
+ * mountpoint for a separately owned writable memory filesystem.
+ */
+int devfs_create_vfs_mount(struct vfs_mount **out);
 /** @brief Apply Linux device identities to generated nodes after inode getattr.
  * @param out Required stat with actual type set, updated device/PTY fields.
  * @param node Borrowed held node, nullable for anonymous objects. Native RDEV
@@ -9,7 +17,7 @@
  * No lookup/allocation/I/O/ownership transfer. Execution ownership stabilizes
  * admitted audio/card identities; no registry lock spans this query.
  */
-void devfs_stat_identity(struct kstat *out,const struct storage_node *node);
+void devfs_stat_identity(struct linux_stat_abi *out,const struct storage_node *node);
 /** @brief Find an admitted native device by Linux type and st_rdev.
  * @param type S_IFCHR or S_IFBLK, required.
  * @param device Linux stat-encoded device number, not an inode or pathname.
@@ -21,23 +29,13 @@ void devfs_stat_identity(struct kstat *out,const struct storage_node *node);
  * references transfer and no graph/module lock spans provider metadata I/O.
  */
 int devfs_lookup_rdev(uint32_t type,uint64_t device,struct storage_node *out);
-/** @brief Resolve a device-model path relative to the devtmpfs root. */
-int devtmpfs_lookup_node(const char *path, struct storage_node *out);
-/** @brief Resolve a special inode in the corresponding character or block number space. */
-int devtmpfs_lookup_devt(uint32_t type, uint64_t rdev, struct storage_node *out);
-struct block_device;
-/** @brief Describe the registered disk or partition without scanning media. */
-int storage_bdev_node(struct block_device *bdev, struct storage_node *out);
-uint32_t devtmpfs_node_mode(const struct storage_node *node);
-/** @brief Enumerate children of an intrinsic device directory, zero for root. */
-int devtmpfs_readdir_node(uint32_t parent, uint64_t *cursor, struct reliefos_dir_entry *entry);
 /** @brief Create a shared writable device filesystem mount.
  * @param source Diagnostic mount source. @param flags Linux mount flags.
  * @param options Optional tmpfs mount data. @param out Owned detached mount.
  * @return Zero or negative errno. Requires execution ownership.
  */
 int devtmpfs_create_vfs_mount(const char *source,uint64_t flags,const char *options,
-                              struct mount **out);
+                              struct vfs_mount **out);
 /** @brief Mark the device inventory dirty without allocation or hardware I/O.
  * IRQ/task safe. Standalone device fixtures may omit devtmpfs entirely.
  */

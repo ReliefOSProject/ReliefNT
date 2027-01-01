@@ -1,0 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+ccflags-y += -I$(srctree)/drivers/acpi/uacpi/include
+obj-y := acpi.o cnl_gpio.o designware.o hid_i2c.o report.o
+
+include $(srctree)/scripts/Makefile.module

@@ -1,6 +1,6 @@
-#include <linux/irqflags.h>
 #include <reliefnt/export.h>
 #include "internal.h"
+#include <reliefnt/lock.h>
 #include <reliefnt/mm.h>
 #include <reliefnt/paging.h>
 
@@ -10,6 +10,12 @@ static void framebuffer_capture_gop_impl(uint64_t system_table_addr);
 
 struct framebuffer fb;
 static struct framebuffer gop_framebuffer;
+
+int framebuffer_range_valid(uint64_t start, uint64_t bytes)
+{
+    return start != 0 && bytes != 0 && start < FRAMEBUFFER_PHYS_LIMIT &&
+           bytes <= FRAMEBUFFER_PHYS_LIMIT - start;
+}
 
 uint64_t framebuffer_current_bytes(void)
 {
@@ -23,11 +29,16 @@ static void framebuffer_set_boot_limits(void)
 {
     uint64_t bytes = framebuffer_current_bytes();
 
+    fb.max_width = fb.width;
+    fb.max_height = fb.height;
+    fb.max_bytes = bytes <= UINT32_MAX ? (uint32_t)bytes : 0;
+    fb.backend = FRAMEBUFFER_BACKEND_BOOT;
+    fb.capabilities = 0;
     uint64_t address = (uintptr_t)fb.pixels;
     fb.reservation_start = fb.available && address >= RELIEFNT_KERNEL_DIRECT_MAP_BASE &&
         address - RELIEFNT_KERNEL_DIRECT_MAP_BASE < RELIEFNT_KERNEL_DIRECT_MAP_SIZE ?
         address - RELIEFNT_KERNEL_DIRECT_MAP_BASE : 0;
-    fb.reservation_bytes = fb.reservation_start && bytes <= UINT32_MAX ? (u32)bytes : 0;
+    fb.reservation_bytes = fb.reservation_start ? fb.max_bytes : 0;
 }
 
 /** @brief Copy the active GOP mode while firmware virtual mappings still work.
@@ -154,16 +165,15 @@ static void framebuffer_capture_gop_impl(uint64_t system_table_addr)
  */
 void framebuffer_capture_gop(uint64_t system_table_addr)
 {
-    unsigned long irq_flags;
-    local_irq_save(irq_flags);
+    uint64_t irq_flags = kernel_irq_save();
     framebuffer_capture_gop_impl(system_table_addr);
-    local_irq_restore(irq_flags);
+    kernel_irq_restore(irq_flags);
 }
 
 /** @brief Select the boot display and its native userspace framebuffer format.
  * @param boot Borrowed boot description; construction of the shared map follows.
  * Captured physical display ranges are mapped before the pixels are accessed.
- * Leave hardware programming to the native DRM driver.
+ * A programmable VBE backend adopts XRGB8888 before clients inspect fbdev.
  * Fixed firmware surfaces retain their original packed pixel format.
  */
 void framebuffer_init(const struct boot_info *boot)
@@ -202,6 +212,12 @@ void framebuffer_init(const struct boot_info *boot)
         fb = gop_framebuffer;
     }
     framebuffer_set_boot_limits();
+    (void)framebuffer_vbe_probe();
+    /* fbdev clients choose their shadow conversion from the first advertised
+     * format. Establish VBE's native storage before exposing the device so
+     * their initial layout also matches later mode-setting requests. */
+    if (fb.bpp == 24u && (fb.capabilities & FRAMEBUFFER_CAP_MODE_SET))
+        (void)framebuffer_set_mode(fb.width, fb.height);
 
     if (fb.available) {
         console_info("[reliefnt] framebuffer %ux%u pitch=%u bpp=%u bytespp=%u type=%u "
@@ -210,6 +226,11 @@ void framebuffer_init(const struct boot_info *boot)
                        fb.red_field_position, fb.red_mask_size,
                        fb.green_field_position, fb.green_mask_size,
                        fb.blue_field_position, fb.blue_mask_size);
+        if (fb.capabilities & FRAMEBUFFER_CAP_MODE_SET) {
+            console_info("[reliefnt] dynamic framebuffer backend=%u max=%ux%u vram=%u KiB\n",
+                           fb.backend, fb.max_width, fb.max_height,
+                           fb.max_bytes / 1024u);
+        }
     } else {
         console_warn("[reliefnt] framebuffer unavailable, VGA fallback active\n");
     }
@@ -223,6 +244,34 @@ void framebuffer_init(const struct boot_info *boot)
 const struct framebuffer *framebuffer_get(void)
 {
     return &fb;
+}
+
+int framebuffer_set_mode(uint32_t width, uint32_t height)
+{
+    struct framebuffer previous;
+    uint64_t required_bytes;
+
+    if (!fb.available || fb.backend != FRAMEBUFFER_BACKEND_BOCHS_VBE || !(fb.capabilities & FRAMEBUFFER_CAP_MODE_SET) ||
+        width == 0 || height == 0 || width > fb.max_width || height > fb.max_height) {
+        return -1;
+    }
+    required_bytes = (uint64_t)width * height * 4u;
+    if (required_bytes > fb.max_bytes) {
+        return -1;
+    }
+    if (fb.width == width && fb.height == height && fb.bpp == 32u)
+        return 0;
+
+    previous = fb;
+    if (framebuffer_vbe_set_mode(width, height)) {
+        console_info("[reliefnt] framebuffer mode changed backend=%u %ux%u pitch=%u\n",
+                       fb.backend, fb.width, fb.height, fb.pitch);
+        return 0;
+    }
+
+    (void)framebuffer_vbe_set_mode(previous.width, previous.height);
+    fb = previous;
+    return -1;
 }
 
 EXPORT_SYMBOL(framebuffer_get);

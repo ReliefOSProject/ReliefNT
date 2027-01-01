@@ -1,8 +1,8 @@
 #include "../internal.h"
-#include <net/net_namespace.h>
+#include <reliefnt/net_namespace.h>
 
 struct tcp_loop_frame {
-    struct net *net_ns;
+    struct net_namespace *net_ns;
     uint32_t length, ifindex;
     uint8_t bytes[NET_FRAME_MAX];
 };
@@ -25,7 +25,7 @@ void net_tcp_loop_service(void)
         if (net_interface_is_ready(frame.net_ns, frame.ifindex))
             net_handle_tcp_on(frame.net_ns, frame.ifindex, ip, frame.length - 14u, 20u,
                               net_get_u32(ip + 12), NULL, NULL);
-        put_net(frame.net_ns);
+        net_namespace_put(frame.net_ns);
     }
 }
 
@@ -138,7 +138,7 @@ static void net_tcp_write_syn_options(uint8_t *tcp, uint16_t mss,
  * @note The receiver window is read from the matching stable socket under the
  * network execution transaction, then published only after successful transmit.
  */
-static int net_send_tcp_to_mac_on(struct net *ns, uint32_t ifindex, const uint8_t *dst_mac, uint32_t src_ip,
+static int net_send_tcp_to_mac_on(struct net_namespace *ns, uint32_t ifindex, const uint8_t *dst_mac, uint32_t src_ip,
                                uint32_t dst_ip, uint16_t src_port,
                                uint16_t dst_port, uint32_t seq,
                                uint32_t ack, uint8_t flags,
@@ -213,7 +213,7 @@ static int net_send_tcp_to_mac_on(struct net *ns, uint32_t ifindex, const uint8_
     if (local) {
         if (tcp_loop_count == 32) return -LINUX_ENOBUFS;
         struct tcp_loop_frame *queued = &tcp_loop_frames[(tcp_loop_head + tcp_loop_count) % 32u];
-        queued->net_ns = get_net(ns);
+        queued->net_ns = net_namespace_get(ns);
         queued->length = 14u + total_len;
         queued->ifindex = ifindex;
         net_memcpy(queued->bytes, frame, queued->length);

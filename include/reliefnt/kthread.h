@@ -15,7 +15,7 @@ typedef int (*kthread_fn)(void *);
  * @return Zero or EINVAL/ENOMEM/registration error. Task context; first wake
  * admits LIVE module execution. Module ledger stops/joins before code release.
  */
-int __kthread_create(kthread_fn function,void *context,const char *name,struct module *owner,uint32_t cpu,struct kthread **out);
+int kthread_create(kthread_fn function,void *context,const char *name,struct module *owner,uint32_t cpu,struct kthread **out);
 /** @brief Coalesce a wake without losing an event published before sleep.
  * @param thread Stable handle. @return True on admission, false after exit,
  * destruction or before its owner is LIVE. IRQ/task safe, allocation-free.
@@ -58,7 +58,7 @@ int kthread_join(struct kthread *thread,int *result);
  * @return Zero or join errno; a never-started body returns EINTR without entry.
  * Threads check kthread_should_stop; stop never abandons a live stack or lock.
  */
-int __kthread_stop(struct kthread *thread,int *result);
+int kthread_stop(struct kthread *thread,int *result);
 /** @brief Stop/join and consume a permanent-code handle, or disable ledger work.
  * @param thread Owned handle. @return Zero or stop errno. Module-owned storage
  * is released only by its ledger after every registered source is quiescent.

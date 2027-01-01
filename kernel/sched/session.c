@@ -1,7 +1,4 @@
-#include <linux/spinlock.h>
 #include "internal.h"
-#include <linux/tty.h>
-#include <linux/sched/signal.h>
 
 
 
@@ -25,7 +22,7 @@ void task_copy_identity_text(char *dst, size_t cap, const char *src)
  * @brief Clear task identity and capabilities while retaining its namespaces.
  * @param task Execution-owned task, nullable. Releases supplemental groups.
  */
-void task_clear_identity(struct task_struct *task)
+void task_clear_identity(struct task *task)
 {
     if (!task) {
         return;
@@ -60,12 +57,16 @@ void task_clear_identity(struct task_struct *task)
  * references without allocating or resolving cached path strings. The destination initially
  * has no owned credential references. Caller serializes publication with scheduler_lock.
  */
-void task_copy_identity_from_parent(struct task_struct *task, const struct task_struct *parent)
+void task_copy_identity_from_parent(struct task *task, const struct task *parent)
 {
     if (!task || !parent) {
         return;
     }
-    task->user_ns = get_user_ns(parent->user_ns);
+    task->user_ns = user_namespace_get(parent->user_ns);
+    task->uts_ns = uts_namespace_get(parent->uts_ns);
+    task->net_ns = net_namespace_get(parent->net_ns);
+    task->ipc_ns = ipc_namespace_get(parent->ipc_ns);
+    task->cgroup_ns = cgroup_namespace_get(parent->cgroup_ns);
     task->uid = parent->uid;
     task->gid = parent->gid;
     task->euid = parent->euid;
@@ -95,7 +96,7 @@ int64_t sched_process_group_session(uint32_t process_group)
 {
     if (!process_group) return -LINUX_ESRCH;
     for (uint32_t i = 0; i < task_count; ++i) {
-        const struct task_struct *task = tasks[i];
+        const struct task *task = tasks[i];
         if (task && task->kind == TASK_KIND_USER && task->process_group == process_group &&
             (task->state != TASK_EXITED || (task->flags & TASK_FLAG_WAITABLE_CHILD)))
             return task->process_session;
@@ -107,10 +108,10 @@ int64_t sched_process_group_session(uint32_t process_group)
 int sched_process_group_orphaned(uint32_t process_group)
 {
     for (uint32_t i = 0; i < task_count; ++i) {
-        const struct task_struct *task = tasks[i];
+        const struct task *task = tasks[i];
         if (!task || task->kind != TASK_KIND_USER || task->state == TASK_EXITED ||
             task->process_group != process_group) continue;
-        const struct task_struct *parent = sched_find(task->parent_pid);
+        const struct task *parent = sched_find(task->parent_pid);
         if (parent && parent->pid > 1 &&
             (parent->state != TASK_EXITED || thread_group_pending(sched_task_tgid(parent), parent)) &&
             parent->process_group != process_group && parent->process_session == task->process_session)
@@ -128,7 +129,7 @@ int sched_process_group_orphaned(uint32_t process_group)
 int sched_set_process_group(uint32_t caller_pid, uint32_t pid,
                             uint32_t process_group)
 {
-    struct task_struct *caller = sched_find(caller_pid);
+    struct task *caller = sched_find(caller_pid);
     if (!caller || caller->kind != TASK_KIND_USER) return -LINUX_ESRCH;
     uint32_t caller_group = sched_task_tgid(caller);
     if (!pid) pid = caller_group;
@@ -136,14 +137,13 @@ int sched_set_process_group(uint32_t caller_pid, uint32_t pid,
     if ((int32_t)process_group < 0) return -LINUX_EINVAL;
     uint64_t flags;
     int result = -LINUX_ESRCH;
-    struct pid *old_pgrp = NULL;
-    raw_spin_lock_irqsave(&scheduler_lock, flags);
-    struct task_struct *target = sched_find(pid);
+    kernel_spin_lock_irqsave(&scheduler_lock, &flags);
+    struct task *target = sched_find(pid);
     if (!target || target->kind != TASK_KIND_USER ||
         (target->state == TASK_EXITED && !(target->flags & TASK_FLAG_WAITABLE_CHILD))) goto done;
     result = -LINUX_EINVAL;
     if (sched_task_tgid(target) != pid) goto done;
-    struct task_struct *parent = sched_find(target->parent_pid);
+    struct task *parent = sched_find(target->parent_pid);
     if (parent && sched_task_tgid(parent) == caller_group) {
         result = -LINUX_EPERM;
         if (target->process_session != caller->process_session) goto done;
@@ -155,28 +155,23 @@ int sched_set_process_group(uint32_t caller_pid, uint32_t pid,
     }
     result = -LINUX_EPERM;
     if (target->process_session == pid) goto done;
-    struct pid *pgrp = task_pid(target);
     if (process_group != pid) {
-        pgrp = NULL;
+        int group_exists = 0;
         for (uint32_t i = 0; i < task_count; ++i) {
-            const struct task_struct *member = tasks[i];
+            const struct task *member = tasks[i];
             if (member && member->pid != 0 && member->kind == TASK_KIND_USER &&
                 (member->state != TASK_EXITED || (member->flags & TASK_FLAG_WAITABLE_CHILD)) &&
                 member->process_group == process_group &&
                 member->process_session == target->process_session) {
-                pgrp = task_pgrp(member);
-                if (pgrp) break;
+                group_exists = 1;
+                break;
             }
         }
-        if (!pgrp) goto done;
+        if (!group_exists) goto done;
     }
     if (target->process_group != process_group) {
-        if (target->signal) {
-            old_pgrp = task_pgrp(target);
-            target->signal->pids[PIDTYPE_PGID] = get_pid(pgrp);
-        }
         for (uint32_t i = 0; i < task_count; ++i) {
-            struct task_struct *member = tasks[i];
+            struct task *member = tasks[i];
             if (!member || sched_task_tgid(member) != pid) continue;
             member->process_group = process_group;
             sched_child_wait_notify_locked(member);
@@ -185,8 +180,7 @@ int sched_set_process_group(uint32_t caller_pid, uint32_t pid,
     }
     result = 0;
 done:
-    raw_spin_unlock_irqrestore(&scheduler_lock, flags);
-    put_pid(old_pgrp);
+    kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
     return result;
 }
 
@@ -202,48 +196,105 @@ int64_t sched_get_process_group(uint32_t pid)
  */
 int64_t sched_create_process_session(uint32_t pid)
 {
-    struct task_struct *task = sched_find(pid);
+    struct task *task = sched_find(pid);
     if (!task || task->kind != TASK_KIND_USER || task->state == TASK_EXITED) return -LINUX_ESRCH;
     uint32_t tgid = sched_task_tgid(task);
     uint64_t flags;
     int64_t result = -LINUX_EPERM;
-    struct pid *old_pgrp = NULL, *old_session = NULL, *old_tty_pgrp = NULL;
-    struct tty_struct *tty = NULL;
-    raw_spin_lock_irqsave(&scheduler_lock, flags);
+    kernel_spin_lock_irqsave(&scheduler_lock, &flags);
     if (task->process_session == tgid) goto done;
     for (uint32_t i = 0; i < task_count; ++i) {
-        const struct task_struct *member = tasks[i];
+        const struct task *member = tasks[i];
         if (member && member->kind == TASK_KIND_USER &&
             (member->state != TASK_EXITED || (member->flags & TASK_FLAG_WAITABLE_CHILD)) &&
             member->process_group == tgid) goto done;
     }
-    struct pid *leader = task_tgid(task);
-    if (!leader || !task->signal) goto done;
-    old_session = task_session(task);
-    old_pgrp = task_pgrp(task);
-    old_tty_pgrp = task->signal->tty_old_pgrp;
-    tty = task->signal->tty;
-    task->signal->pids[PIDTYPE_PGID] = get_pid(leader);
-    task->signal->pids[PIDTYPE_SID] = get_pid(leader);
-    task->signal->tty_old_pgrp = NULL;
-    task->signal->tty = NULL;
     for (uint32_t i = 0; i < task_count; ++i) {
-        struct task_struct *member = tasks[i];
+        struct task *member = tasks[i];
         if (member && sched_task_tgid(member) == tgid) {
             member->process_session = tgid;
             member->process_group = tgid;
+            member->controlling_pty_id = 0;
+            member->tty_old_pgrp = 0;
             sched_child_wait_notify_locked(member);
         }
     }
     sched_wake_child_waiters_locked(tgid);
     result = tgid;
 done:
-    raw_spin_unlock_irqrestore(&scheduler_lock, flags);
-    put_pid(old_session);
-    put_pid(old_pgrp);
-    put_pid(old_tty_pgrp);
-    if (tty) tty_kref_put(tty);
+    kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
     return result;
+}
+
+/**
+ * @brief Count open PTY endpoint descriptors and controlling attachments.
+ * @param pty_id PTY identifier.
+ * @return Number of live references.
+ */
+uint32_t sched_pty_reference_count(uint32_t pty_id)
+{
+    uint32_t count = pty_transfer_count(pty_id, 0);
+    uint64_t flags;
+    if (!pty_id) return 0;
+    kernel_spin_lock_irqsave(&scheduler_lock, &flags);
+    for (uint32_t i = 0; i < task_count; ++i) {
+        struct task *task = tasks[i];
+        if (!task || task->kind != TASK_KIND_USER) continue;
+        if (task->pty_id == pty_id) ++count;
+        for (uint32_t fd = 0; fd < sched_task_pty_capacity(task); ++fd) {
+            const struct task_pty_fd *entry = sched_task_pty_at(task, fd);
+            if (entry->used && entry->pty_id == pty_id) {
+                ++count;
+            }
+        }
+    }
+    kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
+    return count;
+}
+
+/**
+ * @brief Count live master-endpoint references that prevent PTY session teardown.
+ * @param pty_id Stable PTY session identifier; zero has no references.
+ * @return Number of transfer references and open master aliases.
+ * @note The scheduler task-table scan runs with the scheduler lock held; the
+ * transfer count is sampled before acquiring that lock.
+ */
+uint32_t sched_pty_master_reference_count(uint32_t pty_id)
+{
+    uint32_t count = pty_transfer_count(pty_id, 1);
+    uint64_t flags;
+    if (!pty_id) return 0;
+    kernel_spin_lock_irqsave(&scheduler_lock, &flags);
+    for (uint32_t i = 0; i < task_count; ++i) {
+        struct task *task = tasks[i];
+        if (!task || task->kind != TASK_KIND_USER) continue;
+        for (uint32_t fd = 0; fd < sched_task_pty_capacity(task); ++fd) {
+            const struct task_pty_fd *entry = sched_task_pty_at(task, fd);
+            if (entry->used && entry->pty_id == pty_id &&
+                entry->endpoint == TASK_PTY_ENDPOINT_MASTER) ++count;
+        }
+    }
+    kernel_spin_unlock_irqrestore(&scheduler_lock, flags);
+    return count;
+}
+
+/**
+ * @brief True when some live task in this process group is attached to the given PTY.
+ */
+int sched_process_group_has_pty(uint32_t process_group, uint32_t pty_id)
+{
+    if (!process_group || !pty_id) {
+        return 0;
+    }
+    for (uint32_t i = 0; i < task_count; ++i) {
+        const struct task *task = tasks[i];
+        if (task->pid != 0 && task->kind == TASK_KIND_USER &&
+            task->state != TASK_EXITED && task->process_group == process_group &&
+            task->pty_id == pty_id) {
+            return 1;
+        }
+    }
+    return 0;
 }
 
 /**
@@ -260,7 +311,7 @@ int64_t sched_get_process_session(uint32_t pid)
 void sched_set_task_identity(uint32_t pid, const struct reliefos_user_info *user,
                              uint32_t session_id)
 {
-    struct task_struct *task = sched_find(pid);
+    struct task *task = sched_find(pid);
     if (!task) {
         return;
     }
@@ -307,7 +358,7 @@ void sched_set_session_identity(uint32_t parent_pid, const struct reliefos_user_
                                 uint32_t session_id)
 {
     for (uint32_t i = 0; i < task_count; ++i) {
-        struct task_struct *task = tasks[i];
+        struct task *task = tasks[i];
         if ((task->flags & TASK_FLAG_SERVICE) == 0 &&
             (task->pid == parent_pid || task->parent_pid == parent_pid)) {
             sched_set_task_identity(task->pid, user, session_id);
@@ -343,13 +394,27 @@ uint32_t sched_next_session_id(void)
     return next_session_id++;
 }
 
-/** @brief Release one controlling reference per signal group, including shared threads. */
-void session_clear_tty(struct tty_struct *tty)
+/**
+ * @brief Publish a controlling tty change to the process thread group.
+ * @param pid Target thread ID.
+ * @param pty_id New tty ID, or zero.
+ */
+void sched_set_controlling_pty(uint32_t pid, uint32_t pty_id)
 {
-    for (uint32_t i = 0; i < task_count; ++i) {
-        struct signal_struct *sig = tasks[i] ? tasks[i]->signal : NULL;
-        if (!sig || sig->tty != tty) continue;
-        sig->tty = NULL;
-        tty_kref_put(tty);
-    }
+    struct task *target = sched_find(pid);
+    if (!target) return;
+    for (uint32_t i = 0; i < task_count; ++i)
+        if (tasks[i] && tasks[i]->tgid == target->tgid)
+            tasks[i]->controlling_pty_id = pty_id;
+}
+
+/**
+ * @brief Detach all processes when a privileged session steals a tty.
+ * @param pty_id Controlling tty ID to clear.
+ */
+void sched_clear_controlling_pty(uint32_t pty_id)
+{
+    for (uint32_t i = 0; i < task_count; ++i)
+        if (tasks[i] && tasks[i]->controlling_pty_id == pty_id)
+            tasks[i]->controlling_pty_id = 0;
 }

@@ -1,5 +1,4 @@
 /* SPDX-License-Identifier: Apache-2.0 */
-#include <reliefnt/lock.h>
 #include "internal.h"
 #include <reliefnt/blkdev.h>
 #include <reliefnt/heap.h>

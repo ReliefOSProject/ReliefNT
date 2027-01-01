@@ -6,14 +6,14 @@
  * @param task Value supplied by the caller.
  * @return The value or status produced by the operation.
  */
-static int auth_copy_current_user(struct reliefos_user_info *user, const struct task_struct *task);
+static int auth_copy_current_user(struct reliefos_user_info *user, const struct task *task);
 
 /**
  * Auth apply session login.
  * @param caller Value supplied by the caller.
  * @param user Value supplied by the caller.
  */
-static void auth_apply_session_login(struct task_struct *caller,
+static void auth_apply_session_login(struct task *caller,
                                      const struct reliefos_user_info *user);
 
 /**
@@ -38,7 +38,7 @@ static void auth_kill_session_tasks_for_logout(uint32_t uid, uint32_t session_id
  * @param task Value supplied by the caller.
  * @return The value or status produced by the operation.
  */
-static int auth_copy_current_user(struct reliefos_user_info *user, const struct task_struct *task)
+static int auth_copy_current_user(struct reliefos_user_info *user, const struct task *task)
 {
     if (!user) {
         return -RELIEFOS_EINVAL;
@@ -60,7 +60,7 @@ static int auth_copy_current_user(struct reliefos_user_info *user, const struct 
  * @param caller Value supplied by the caller.
  * @param user Value supplied by the caller.
  */
-static void auth_apply_session_login(struct task_struct *caller,
+static void auth_apply_session_login(struct task *caller,
                                      const struct reliefos_user_info *user)
 {
     uint32_t session_id;
@@ -81,6 +81,7 @@ static void auth_apply_session_login(struct task_struct *caller,
 static void auth_cleanup_logged_out_task(uint32_t pid)
 {
     net_close_owner_sockets(pid);
+    pty_process_exit(pid);
 }
 
 /**

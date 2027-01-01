@@ -72,7 +72,7 @@ int64_t syscall_legacy_events(uint64_t number, uint64_t a0, uint64_t a1, uint64_
     }
 
     if (number == LINUX_SYS_PSELECT6) {
-        struct task_struct *task = sched_current_task();
+        struct task *task = sched_current_task();
         uint64_t mask_ptr = 0;
         uint64_t mask_len = 0;
 #ifdef CONFIG_SWAP

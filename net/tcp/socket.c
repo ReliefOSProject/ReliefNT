@@ -1,10 +1,8 @@
 #include "../internal.h"
-#include <linux/futex.h>
+#include <reliefnt/futex.h>
 #include <reliefnt/proc_stats.h>
-#include <net/net_namespace.h>
-#include <net/ip.h>
-#include <linux/random.h>
-#include <linux/user_namespace.h>
+#include <reliefnt/net_namespace.h>
+#include <reliefnt/user_namespace.h>
 
 #define NET_TCP_SOCKET_SERVICE_BUDGET 4u
 
@@ -50,7 +48,7 @@ static struct net_socket *net_socket_find(int32_t handle, uint32_t owner_pid,
  * @param owner_uid Value supplied by the caller.
  * @return The value or status produced by the operation.
  */
-static struct net_socket *net_socket_alloc(struct net *ns, uint32_t owner_pid,
+static struct net_socket *net_socket_alloc(struct net_namespace *ns, uint32_t owner_pid,
                                              uint32_t owner_uid, bool retain_net);
 
 /**
@@ -78,7 +76,7 @@ static uint32_t net_socket_connect_ip(struct net_socket *socket,
  * @param socket Borrowed stable endpoint. @param viewer Snapshot caller.
  * @return Nonzero when the viewer may enumerate this endpoint. */
 static int net_connection_visible(const struct net_socket *socket,
-                                  const struct task_struct *viewer);
+                                  const struct task *viewer);
 
 static int32_t net_next_socket_handle = 1;
 static struct net_socket *net_tcp_work_head;
@@ -191,13 +189,13 @@ static void net_socket_clear(struct net_socket *socket)
         (void)kernel_wait_queue_wake_all(&socket->wait_read);
         kernel_free(socket->rx);
         kernel_free(socket->tx);
-        if (socket->owns_net_ns) put_net(socket->net_ns);
+        if (socket->owns_net_ns) net_namespace_put(socket->net_ns);
         else if (socket->net_ns) --socket->net_ns->tcp_orphans;
         kernel_free(socket);
     }
 }
 
-void net_tcp_namespace_exit(struct net *ns)
+void net_tcp_namespace_exit(struct net_namespace *ns)
 {
     struct net_socket *socket = net_sockets;
     while (socket) {
@@ -213,7 +211,7 @@ static void net_socket_orphan(struct net_socket *socket)
     if (!socket->owns_net_ns) return;
     socket->owns_net_ns = false;
     if (socket->net_ns) ++socket->net_ns->tcp_orphans;
-    put_net(socket->net_ns);
+    net_namespace_put(socket->net_ns);
 }
 
 /**
@@ -325,7 +323,7 @@ int net_socket_trace_tls(const struct net_socket *socket)
  * @param owner_uid User identifier used for connection visibility.
  * @return New registered socket, or null when memory allocation fails.
  */
-static struct net_socket *net_socket_alloc(struct net *ns, uint32_t owner_pid,
+static struct net_socket *net_socket_alloc(struct net_namespace *ns, uint32_t owner_pid,
                                              uint32_t owner_uid, bool retain_net)
 {
     struct net_socket *slot;
@@ -353,7 +351,7 @@ static struct net_socket *net_socket_alloc(struct net *ns, uint32_t owner_pid,
     slot->handle = handle;
     slot->net_ns = ns;
     slot->owns_net_ns = retain_net;
-    if (retain_net) get_net(ns);
+    if (retain_net) net_namespace_get(ns);
     else if (ns) ++ns->tcp_orphans;
     slot->owner_pid = owner_pid;
     slot->owner_uid = owner_uid;
@@ -428,19 +426,15 @@ static bool tcp_uses_ipv4(const struct net_socket *socket)
  */
 static int tcp_bind_port(struct net_socket *socket, uint32_t ip, uint16_t port)
 {
-    struct task_struct *task = sched_current_task();
+    static uint16_t next_port = 49152;
+    struct task *task = sched_current_task();
     if (socket->bound) return -LINUX_EINVAL;
-    struct net *net = socket->net_ns ? socket->net_ns : &init_net;
-    if (port && inet_port_requires_bind_service(net, port) &&
+    if (port && port < 1024 &&
         !task_ns_capable(task, socket->net_ns ? socket->net_ns->user_ns : NULL, CAP_NET_BIND_SERVICE))
         return -LINUX_EACCES;
-    int low, high;
-    inet_get_local_port_range(net, &low, &high);
-    unsigned int count = port ? 1U : (unsigned int)(high - low + 1);
-    unsigned int start = port ? 0 : get_random_u32_below(count);
-    for (unsigned int attempt = 0; attempt < count; ++attempt) {
-        uint16_t candidate = port ? port : low + (start + attempt) % count;
-        if (!port && inet_is_local_reserved_port(net, candidate)) continue;
+    for (unsigned attempt = 0; attempt < 16384; ++attempt) {
+        uint16_t candidate = port ? port : next_port++;
+        if (next_port < 49152) next_port = 49152;
         bool conflict = false;
         for (struct net_socket *other = net_sockets; other; other = other->registry_next) {
             if (other == socket || other->net_ns != socket->net_ns || !other->used || !other->bound || other->listener || other->local_port != candidate) continue;
@@ -744,7 +738,7 @@ bool net_tcp_service_sockets(void)
         net_socket_work_remove(socket);
         /* Protocol-owned sockets may outlive the last external namespace ref
          * until the deferred cleanup runs. The protocol tables are gone. */
-        if (socket->net_ns && !check_net(socket->net_ns))
+        if (socket->net_ns && !__atomic_load_n(&socket->net_ns->references, __ATOMIC_ACQUIRE))
             continue;
         net_socket_service(socket);
         progressed |= socket->local_seq != previous_seq;
@@ -778,8 +772,8 @@ int net_socket_open(struct reliefos_net_socket_open *request, uint32_t owner_pid
          request->protocol != RELIEFOS_NET_IPPROTO_TCP)) {
         return 0;
     }
-    struct task_struct *task = sched_current_task();
-    socket = net_socket_alloc(task && task->nsproxy ? task->nsproxy->net_ns : NULL, owner_pid, owner_uid, true);
+    struct task *task = sched_current_task();
+    socket = net_socket_alloc(task ? task->net_ns : NULL, owner_pid, owner_uid, true);
     if (!socket) {
         request->status = RELIEFOS_NET_STATUS_SOCKET_LIMIT;
         return 0;
@@ -949,7 +943,7 @@ int net_socket_connect(struct reliefos_net_socket_connect *request,
         request->status = RELIEFOS_NET_STATUS_BAD_ARGUMENT;
         return 0;
     }
-    if (!socket->net_ns && !netdev_is_ready(netdev_next(0))) {
+    if (!socket->net_ns && !e1000_is_ready()) {
         request->status = RELIEFOS_NET_STATUS_NO_DEVICE;
         return 0;
     }
@@ -1247,9 +1241,9 @@ int net_socket_close(struct reliefos_net_socket_close *request,
  * @return Nonzero when the endpoint is visible to the viewer.
  */
 static int net_connection_visible(const struct net_socket *socket,
-                                  const struct task_struct *viewer)
+                                  const struct task *viewer)
 {
-    if (!socket || !viewer || !viewer->nsproxy || socket->net_ns != viewer->nsproxy->net_ns) {
+    if (!socket || !viewer || socket->net_ns != viewer->net_ns) {
         return 0;
     }
     if (viewer->role == RELIEFOS_AUTH_ROLE_ADMIN) {
@@ -1269,7 +1263,7 @@ static int net_connection_visible(const struct net_socket *socket,
  * @note request->count is not capped by the legacy fixed-size entry array capacity.
  */
 int net_connections(struct reliefos_net_connection_list *request,
-                    const struct task_struct *viewer)
+                    const struct task *viewer)
 {
     uint32_t now = net_now32();
     uint32_t count = 0;
@@ -1367,7 +1361,7 @@ void net_socket_release_fd(int32_t handle)
 }
 
 /** @copydoc net_socket_namespace */
-struct net *net_socket_namespace(int32_t handle)
+struct net_namespace *net_socket_namespace(int32_t handle)
 {
     struct net_socket *socket = net_socket_find(handle, 0, 1);
     return socket ? socket->net_ns : NULL;
@@ -1464,8 +1458,7 @@ int net_socket_bind6_fd(int32_t handle, const struct sockaddr_in6 *address)
     if (mapped && s->ipv6 && s->v6only) return -LINUX_EINVAL;
     uint32_t ip = mapped ? tcp6_unmap(&address->sin6_addr) : 0;
     if (mapped) {
-        if (ip && !READ_ONCE((s->net_ns ? s->net_ns : &init_net)->ipv4.sysctl_ip_nonlocal_bind) &&
-            !net_interface_for_ipv4(s->net_ns, ip)) return -LINUX_EADDRNOTAVAIL;
+        if (ip && !net_interface_for_ipv4(s->net_ns, ip)) return -LINUX_EADDRNOTAVAIL;
     } else if (!tcp6_any(&address->sin6_addr)) {
         if (!s->ipv6) return -LINUX_EAFNOSUPPORT;
         if (address->sin6_addr.s6_addr[0] == 0xfe && (address->sin6_addr.s6_addr[1] & 0xc0) == 0x80 && !scope)
@@ -1489,7 +1482,7 @@ int net_socket_bind6_fd(int32_t handle, const struct sockaddr_in6 *address)
 int net_socket_connect6_fd(int32_t handle, const struct sockaddr_in6 *address, bool nonblock)
 {
     struct net_socket *s = net_socket_find(handle, 0, 1);
-    struct task_struct *task = sched_current_task();
+    struct task *task = sched_current_task();
     if (!s) return -LINUX_EBADF;
     if (!s->ipv6 || !address) return -LINUX_EAFNOSUPPORT;
     if (s->state == RELIEFOS_NET_TCP_ESTABLISHED)
@@ -1583,7 +1576,7 @@ int net_socket_accept_commit(int32_t handle, int32_t child)
     s->listener = NULL;
     s->fd_owned = true;
     s->owns_net_ns = true;
-    get_net(s->net_ns);
+    net_namespace_get(s->net_ns);
     if (s->net_ns) --s->net_ns->tcp_orphans;
     return 0;
 }
@@ -1613,7 +1606,7 @@ int net_socket_reuse(int32_t handle, bool set, int *value)
  * @param source Original local address. @param destination Original peer address.
  * @param source_port Local port. @param destination_port Peer port.
  * @param error Positive errno. @param mtu Reported path MTU or zero. */
-void net_tcp6_error_on(struct net *ns, uint32_t ifindex, const struct in6_addr *source,const struct in6_addr *destination,
+void net_tcp6_error_on(struct net_namespace *ns, uint32_t ifindex, const struct in6_addr *source,const struct in6_addr *destination,
                     uint16_t source_port,uint16_t destination_port,int error,uint32_t mtu)
 {
     for (struct net_socket *s = net_sockets; s; s = s->registry_next) {
@@ -1639,7 +1632,7 @@ void net_tcp6_error_on(struct net *ns, uint32_t ifindex, const struct in6_addr *
 /** @brief Emit each IPv6 TCP endpoint and actual queue sizes using stable identifiers.
  * @param ns Borrowed network, NULL for the initial network.
  * @param stream Caller-owned proc text slice under execution ownership. */
-void net_tcp6_proc_emit(struct net *ns, struct text_stream *stream)
+void net_tcp6_proc_emit(struct net_namespace *ns, struct text_stream *stream)
 {
     text_string(stream, "  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n");
     uint32_t index = 0;
@@ -1915,7 +1908,7 @@ void net_close_owner_sockets(uint32_t owner_pid)
  * @param handle Pinned socket handle. @param task Waiting task, nullable.
  * Execution ownership is required; no unrelated provider wait is removed.
  */
-void net_socket_cancel_wait(int32_t handle, struct task_struct *task)
+void net_socket_cancel_wait(int32_t handle, struct task *task)
 {
     struct net_socket *socket=net_socket_find(handle,0,1);
     if(!socket || !task)return;
@@ -1930,7 +1923,7 @@ void net_socket_cancel_wait(int32_t handle, struct task_struct *task)
  */
 int net_socket_wait_writable(int32_t handle)
 {
-    struct task_struct *task = sched_current_task();
+    struct task *task = sched_current_task();
     struct net_socket *socket;
     uint64_t timeout_ticks;
     uint64_t now;
@@ -1972,7 +1965,7 @@ int net_socket_wait_writable(int32_t handle)
 /** @copydoc net_socket_wait_receive */
 int net_socket_wait_receive(int32_t handle, uint32_t cursor, uint32_t offset)
 {
-    struct task_struct *task = sched_current_task();
+    struct task *task = sched_current_task();
     struct net_socket *socket;
     uint64_t now;
     uint64_t wake_tick;
