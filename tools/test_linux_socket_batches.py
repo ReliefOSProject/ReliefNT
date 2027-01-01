@@ -9,8 +9,8 @@ with tempfile.TemporaryDirectory(prefix="reliefos-mmsg-") as directory:
     output = str(Path(directory) / "socket_batch")
     subprocess.run(["cc", "-std=c11", "-g", "-O1", "-fsanitize=address,undefined",
                     "-fno-sanitize-recover=all", "-ffunction-sections", "-fdata-sections",
-                    "-Wl,--gc-sections", "-fno-pie", "-no-pie", "-Iinclude", "-Iinclude", "-Iinclude/uapi",
-                    "-Iinclude", "tools/tests/socket_batch_test.c", "-o", output],
+                    "-Wl,--gc-sections", "-fno-pie", "-no-pie", "-Iinclude", "-Iinclude/uapi",
+                    "tools/tests/socket_batch_test.c", "-o", output],
                    cwd=root, check=True)
     subprocess.run([output], cwd=root, check=True, timeout=20)
     output = str(Path(directory) / "socket_batch_unix")
@@ -24,6 +24,7 @@ with tempfile.TemporaryDirectory(prefix="reliefos-mmsg-") as directory:
                     "net/core/net_namespace.c", "net/ipv6/state.c", "fs/mnt_idmapping.c",
                     "fs/filesystems.c", "fs/namespace.c", "fs/vfs/mount_tree.c", "fs/vfs/lookup_cache.c",
                     "fs/vfs/path.c", "fs/vfs/file.c", "fs/vfs/open.c", "fs/vfs/initial.c",
+                    "lib/rbtree.c",
                     "kernel/syscall/fd/file.c", "kernel/syscall/ipc/unix_name.c",
                     "tools/tests/mount_syscall_unreached.c", "tools/tests/nsfs_unreached.c",
                     "tools/tests/socket_batch_fixture.c",
