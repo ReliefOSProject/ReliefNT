@@ -3,6 +3,7 @@
 set -eu
 src=$(CDPATH= cd -- "$(dirname "$0")/../.." && pwd)
 kernel=$src
+output=${1:?kernel build output directory required}
 kernel_release=$(sed -n 's/^release_version=//p' "$kernel/configs/build-version")
 kernel_major=${kernel_release%%.*}
 kernel_minor_patch=${kernel_release#*.}
@@ -37,18 +38,17 @@ for suffix in 'bad/flag' 'bad"flag' 'abcdefghijklmnopqrstuvwxyz0123456789'; do
 done
 render --extra-version '' --local-version ''
 grep -Fqx "#define RELIEFOS_KERNEL_VERSION \"$kernel_release\"" "$work/build.h"
-${HOSTCC:-cc} -std=c11 -O1 -g -fsanitize=address,undefined \
-    -ffunction-sections -fdata-sections -Wl,--gc-sections \
-    -I"$kernel/include" -I"$kernel/include/uapi" \
-    "$kernel/tools/tests/procfs_directories_test.c" \
-    "$kernel/fs/vfs/mount_tree.c" "$kernel/fs/vfs/lookup_cache.c" "$kernel/fs/vfs/mount_table.c" "$kernel/fs/vfs/path.c" \
-    "$kernel/fs/vfs/file.c" "$kernel/fs/vfs/open.c" "$kernel/fs/vfs/pseudo.c" \
-    "$kernel/fs/vfs/attributes.c" "$kernel/fs/proc/mount.c" "$kernel/fs/nsfs/namespace.c" "$kernel/fs/proc/views.c" \
-    "$kernel/kernel/syscall/fd/proc.c" "$kernel/kernel/syscall/event/timerfd.c" \
-    "$kernel/fs/vfs/exec_file.c" \
-    "$kernel/kernel/sched/identity.c" "$kernel/kernel/sched/user_namespace.c" "$kernel/fs/security/access.c" \
-    "$kernel/kernel/sched/pid_namespace.c" "$kernel/kernel/sched/task.c" \
-    "$kernel/kernel/printk/policy.c" \
-    "$kernel/kernel/init/uts.c" "$kernel/net/namespace/namespace.c" "$kernel/net/ipv6/state.c" -o "$work/procfs"
-"$work/procfs"
+mkdir -p "$work/include/generated"
+cp "$work/build.h" "$work/include/generated/build_info.h"
+cat > "$work/initcalls.ld" <<'EOF'
+SECTIONS { fixture_init : { proc_version_initcall = .; KEEP(*(.initcall5.init)) } }
+INSERT AFTER .data;
+EOF
+${HOSTCC:-cc} -std=c11 -O1 -g -ffunction-sections -fdata-sections \
+    -fsanitize=address,undefined -fno-sanitize-recover=all -fno-pie -no-pie \
+    -D__KERNEL__ -I"$kernel/tools/tests/host-include" -I"$work/include" -I"$output/include" \
+    -I"$kernel/include" -I"$kernel/include/uapi" -Wl,--gc-sections,-T,"$work/initcalls.ld" \
+    "$kernel/tools/tests/proc_version_test.c" "$kernel/fs/proc/version.c" \
+    "$kernel/fs/seq_file.c" "$kernel/kernel/init/version.c" -o "$work/proc-version"
+"$work/proc-version" "$(cat "$output/include/config/kernel.release")"
 printf 'kernel version renderer: base, suffixes, ABI, no-op, reset, validation and procfs passed\n'

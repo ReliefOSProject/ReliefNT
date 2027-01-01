@@ -46,8 +46,8 @@ test-ownership:
 	$(Q)$(RELIEFNT_TEST_PYTHON) $(RELIEFNT_SRC)/tools/test_test_ownership.py
 
 .PHONY: test-version
-test-version:
-	$(Q)sh $(RELIEFNT_SRC)/tools/tests/test-version.sh
+test-version: prepare-module-abi
+	$(Q)HOSTCC='$(HOSTCC)' sh $(RELIEFNT_SRC)/tools/tests/test-version.sh '$(O)'
 
 .PHONY: test-legacy
 test-legacy:

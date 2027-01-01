@@ -16,7 +16,6 @@
 #include <reliefnt/syscall_internal.h>
 #include <reliefnt/time.h>
 #include <reliefnt/userland.h>
-#include <reliefnt/version.h>
 #include <reliefnt/inventory.h>
 #include <reliefnt/text_stream.h>
 #include <reliefnt/lock_profile.h>
@@ -305,16 +304,6 @@ static int proc_fill_content(const char *path, char *buffer, uint32_t capacity)
         if (fraction < 10) proc_append_text(buffer, &pos, capacity, "0");
         proc_append_u64(buffer, &pos, capacity, fraction);
         proc_append_text(buffer, &pos, capacity, "\n");
-        return 0;
-    }
-    if (proc_text_eq(path, "/proc/version")) {
-        const struct reliefos_system_info *info = reliefnt_system_info();
-        if (info) proc_append_text(buffer, &pos, capacity, info->kernel_name);
-        proc_append_text(buffer, &pos, capacity, " version ");
-        if (info) proc_append_text(buffer, &pos, capacity, info->kernel_version);
-        proc_append_text(buffer, &pos, capacity, " (");
-        if (info) proc_append_text(buffer, &pos, capacity, info->build_time);
-        proc_append_text(buffer, &pos, capacity, ")\n");
         return 0;
     }
     if (proc_text_eq(path, "/proc/filesystems")) {
@@ -1091,7 +1080,6 @@ int proc_lookup_ns(const char *path, struct storage_node *out,
     }
     if (proc_text_eq(path, "/proc/cmdline") ||
         proc_text_eq(path, "/proc/uptime") ||
-        proc_text_eq(path, "/proc/version") ||
         proc_text_eq(path, "/proc/filesystems") ||
         proc_text_eq(path, "/proc/asound/cards")) {
         uint32_t len = 0;
@@ -1424,7 +1412,6 @@ int proc_readdir_ns(const char *path, uint64_t *offset, struct reliefos_dir_entr
     uint32_t index;
     static const char *files[] = {"uptime",
                                   "meminfo",
-                                  "version",
                                   "filesystems",
                                   "stat",
                                   "mounts",
