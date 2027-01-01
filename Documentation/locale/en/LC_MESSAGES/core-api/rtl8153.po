@@ -34,6 +34,9 @@ msgstr ""
 "``2357:0601``, requires bulk IN and OUT endpoints and checks the RTL8153 "
 "or RTL8153B revision."
 
+msgid "启用该选项时，驱动编入内核镜像。"
+msgstr "Enabling this option builds the driver into the kernel image."
+
 msgid ""
 "USB 核心负责探测和断开。驱动通过 ``register_netdev`` 注册网卡， 使用 URB 收发以太网帧，工作队列每 250 "
 "毫秒读取链路状态。 可通过 ``ip link`` 查看接口和载波状态。"

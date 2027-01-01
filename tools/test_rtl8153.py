@@ -13,7 +13,9 @@ with tempfile.TemporaryDirectory(prefix="reliefnt-rtl8153-", dir=temporary) as w
     binary = Path(work) / "rtl8153"
     subprocess.run(["clang", "-std=c11", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
                     "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
+                    "-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections",
+                    # Keep the unused USB and network registration tables eligible for GC.
+                    "-mllvm", "-asan-globals=0",
                     "-Iinclude", "-Iinclude/uapi", "tools/tests/rtl8153_test.c",
-                    "drivers/net/rtl8153/registers.c", "drivers/net/rtl8153/frames.c",
                     "-o", str(binary)], cwd=root, check=True)
     subprocess.run([str(binary)], cwd=root, check=True, timeout=20)

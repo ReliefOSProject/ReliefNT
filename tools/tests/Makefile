@@ -24,6 +24,7 @@ test-host-smoke:
 	 --suite linux_pty --suite linux_resources --suite mount_backend --suite mount_namespace_task --suite cgroup_scheduler \
 	 --suite user_namespace \
 	 --suite linux_socket_batches --suite ipv6_control --suite network_time \
+	 --suite rtl8153 --suite rtl8153_recovery \
 	 --suite vdso_mapping --suite vdso_time
 
 test-smp-time:

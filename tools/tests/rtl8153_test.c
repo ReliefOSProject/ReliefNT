@@ -1,8 +1,9 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include <assert.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
-#include "../../drivers/net/rtl8153/internal.h"
+#include "../../drivers/net/usb/r8152.c"
 
 struct adapter {
     uint8_t pla[65536], usb[65536];
@@ -13,22 +14,24 @@ struct adapter {
 static struct adapter hardware;
 static const uint8_t factory_mac[6] = {0x02, 0x11, 0x22, 0x33, 0x44, 0x55};
 
-static int transfer(struct usb_device *device, const uint8_t *setup, void *data,
-                    uint16_t length, uint32_t *actual)
+void *kernel_malloc(size_t size) { return malloc(size); }
+void kernel_free(void *memory) { free(memory); }
+
+int usb_control_msg(struct usb_device *device, unsigned int pipe, u8 request, u8 type,
+                    u16 address, u16 index, void *data, u16 length, int timeout)
 {
-    struct adapter *adapter = device->host_context;
-    uint16_t address = setup[2] | (uint16_t)setup[3] << 8;
-    uint16_t index = setup[4] | (uint16_t)setup[5] << 8;
+    struct adapter *adapter = &hardware;
     uint8_t *bank = index & 0x100 ? adapter->pla : adapter->usb;
-    assert(setup[1] == 5 && setup[6] == length && !setup[7]);
+    assert(request == 5 && timeout == USB_CTRL_GET_TIMEOUT);
+    assert(pipe == (type & USB_DIR_IN ? usb_rcvctrlpipe(device, 0) : usb_sndctrlpipe(device, 0)));
     assert(!(index & ~0x1ff) && !(address & 3) && address + length <= 65536);
     assert(length == 4 || length == 8);
     ++adapter->requests;
-    *actual = adapter->short_io ? length - 1u : length;
-    if (setup[0] == 0xc0) {
-        memcpy(data, bank + address, *actual);
+    unsigned int actual = adapter->short_io ? length - 1u : length;
+    if (type == 0xc0) {
+        memcpy(data, bank + address, actual);
     } else {
-        assert(setup[0] == 0x40 && length == 4);
+        assert(type == 0x40 && length == 4);
         unsigned lanes = index & 0x0f;
         assert(lanes && lanes == ((index >> 4) & 0x0f));
         for (unsigned i = 0; i < 4; ++i)
@@ -37,10 +40,10 @@ static int transfer(struct usb_device *device, const uint8_t *setup, void *data,
             bank[0xe813] &= (uint8_t)~0x10;
         ++adapter->writes;
     }
-    return 0;
+    return actual;
 }
 
-static void delay(unsigned milliseconds)
+void msleep(unsigned int milliseconds)
 {
     assert(milliseconds == 2);
     ++hardware.delays;
@@ -48,8 +51,7 @@ static void delay(unsigned milliseconds)
 
 static void check_registers(void)
 {
-    static const struct usb_device_operations ops = {.control=transfer};
-    struct usb_device usb = {.operations=&ops, .host_context=&hardware, .speed=USB_SPEED_SUPER};
+    struct usb_device usb = {.speed=USB_SPEED_SUPER, .devnum=1};
     uint16_t revision, status;
     uint8_t mac[6];
     const uint16_t revisions[] = {0x5c00, 0x5c10, 0x5c20, 0x5c30, 0x6000, 0x6010};
@@ -65,7 +67,7 @@ static void check_registers(void)
         hardware.usb[0xd406] = 0x98;
         hardware.usb[0xd80a] = 0x39;
         memcpy(hardware.pla + (i == 0 ? 0xc000 : 0xd000), factory_mac, sizeof(factory_mac));
-        assert(!rtl8153_start(&usb, delay, mac, &revision) && revision == chip);
+        assert(!rtl8153_start(&usb, mac, &revision) && revision == chip);
         assert(!memcmp(mac, factory_mac, sizeof(mac)));
         assert(!memcmp(hardware.pla + 0xc000, factory_mac, sizeof(mac)));
         assert(hardware.pla[0xe81c] == 0 && hardware.pla[0xe813] == 0x0c);
@@ -83,12 +85,12 @@ static void check_registers(void)
         assert(!rtl8153_read_link(&usb, status, &status) && !status);
     }
     memset(&hardware, 0, sizeof(hardware));
-    assert(rtl8153_start(&usb, delay, mac, &revision) == -EOPNOTSUPP && !hardware.writes);
+    assert(rtl8153_start(&usb, mac, &revision) == -EOPNOTSUPP && !hardware.writes);
     hardware.short_io = true;
-    assert(rtl8153_start(&usb, delay, mac, &revision) == -EPROTO && !hardware.writes);
+    assert(rtl8153_start(&usb, mac, &revision) == -EPROTO && !hardware.writes);
     hardware.short_io = false;
     hardware.pla[0xe613] = 0x5c;
-    assert(rtl8153_start(&usb, delay, mac, &revision) == -ETIMEDOUT);
+    assert(rtl8153_start(&usb, mac, &revision) == -ETIMEDOUT);
     assert(hardware.delays == 100 && !hardware.writes);
 }
 
