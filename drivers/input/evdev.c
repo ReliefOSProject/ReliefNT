@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include <linux/cdev.h>
 #include <linux/compiler.h>
+#include <linux/fcntl.h>
 #include <linux/init.h>
 #include <linux/input/mt.h>
 #include <linux/major.h>

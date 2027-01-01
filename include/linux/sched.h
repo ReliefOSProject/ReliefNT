@@ -28,7 +28,12 @@ extern struct task_struct init_task;
 static inline int task_nice(const struct task_struct *p) { return PRIO_TO_NICE(p->static_prio); }
 int task_prio(const struct task_struct *p);
 void set_user_nice(struct task_struct *p, long nice);
+#if !defined(__KERNEL__) && defined(__STDC_HOSTED__) && __STDC_HOSTED__
+#include <sched.h>
+#define sched_setscheduler reliefnt_host_sched_setscheduler
+#else
 struct sched_param { int sched_priority; };
+#endif
 int sched_setscheduler(struct task_struct *p, int policy, const struct sched_param *param);
 int sched_setscheduler_nocheck(struct task_struct *p, int policy, const struct sched_param *param);
 int sched_setattr(struct task_struct *p, const struct sched_attr *attr);

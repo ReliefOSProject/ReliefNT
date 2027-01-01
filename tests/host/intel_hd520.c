@@ -3,12 +3,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include "../../drivers/video/drm/intel/hd520.h"
+#include "../../drivers/gpu/drm/i915/kms.c"
 #include <reliefnt/console.h>
-#include <reliefnt/power.h>
 #include <reliefnt/time.h>
-
-extern const struct drm_driver intel_hd520_driver;
 
 #define WIDTH 64u
 #define HEIGHT 64u
@@ -16,7 +13,8 @@ extern const struct drm_driver intel_hd520_driver;
 #define BYTES (PITCH * HEIGHT)
 #define GTTMMADR 0xf0000000u
 #define GMADR 0xe0000000u
-#define MASK 0xffffffu
+#define CLOCK_STEP_NS 143000u
+#define FRAME_PERIOD_NS (1000000000u / 60)
 #define BCS_TAIL 0x22030u
 #define BCS_HEAD 0x22034u
 #define BCS_START 0x22038u
@@ -28,91 +26,90 @@ extern const struct drm_driver intel_hd520_driver;
 #define PLANE_LIVE 0x701acu
 #define REG(offset) regs[(offset) / 4]
 
-struct drm_bo { uint32_t refs; };
-static struct drm_bo bo = {1};
 static uint32_t pixels[WIDTH * HEIGHT];
+static struct drm_i915_gem_object bo = {
+    .base = {.refcount = KREF_INIT(1), .size = BYTES, .resv = &bo.base._resv},
+    .vaddr = pixels, .dma_addr = HD520_PAGE,
+};
+static struct pci_dev pci;
 static uint32_t regs[2 * HD520_MIB / 4];
 static uint64_t ggtt[2 * HD520_MIB / 8];
-static uint32_t clock_count, frame_ticks, wakeups, frees, pci_command;
-static uint64_t next_dma, ticks;
+static uint32_t frame_time_ns, frees, pci_command;
+static uint64_t next_dma, monotonic_ns;
+static struct drm_pending_event *sent_event;
+static bool work_scheduled;
+struct workqueue_struct *system_wq;
 static bool copy_allowed, latch_allowed;
 
-const struct framebuffer *framebuffer_get(void) { abort(); }
-uint64_t mm_virt_to_phys(const void *pointer) { (void)pointer; abort(); }
-void *mm_phys_to_virt(uint64_t physical) { return physical == HD520_PAGE ? pixels : NULL; }
 void *kernel_malloc(size_t bytes) { return malloc(bytes); }
 void kernel_free(void *memory) { free(memory); }
 void console_log(enum console_log_level level, const char *format, ...)
 { (void)level; (void)format; }
-uint64_t time_uptime_us(void) { return 1234567; }
-uint64_t time_ticks(void) { return ticks; }
-uint32_t kernel_wait_queue_wake_all(struct kernel_wait_queue *queue)
-{ (void)queue; return ++wakeups; }
-void drm_bo_get(struct drm_bo *buffer) { ++buffer->refs; }
-void drm_bo_put(struct drm_bo *buffer) { if (buffer) assert(buffer->refs-- > 1); }
-uint64_t drm_bo_size(const struct drm_bo *buffer) { assert(buffer == &bo); return BYTES; }
-uint64_t drm_bo_page_physical(const struct drm_bo *buffer, uint64_t offset)
-{ assert(buffer == &bo && offset == 0); return HD520_PAGE; }
-struct drm_bo *drm_bo_lookup_handle_get(struct drm_file *file, uint32_t handle)
-{ (void)file; assert(handle == 1); drm_bo_get(&bo); return &bo; }
+uint64_t time_uptime_us(void) { return monotonic_ns / 1000; }
+void drm_gem_object_free(struct kref *ref) { (void)ref; abort(); }
 
-int user_copy_to_task(struct task *task, uint64_t address, const void *source, uint64_t bytes)
+int pci_read_config_dword(const struct pci_dev *dev, int offset, u32 *value)
 {
-    (void)task;
-    if (!address)
-        return -EFAULT;
-    memcpy((void *)(uintptr_t)address, source, bytes);
-    return 0;
-}
-
-int user_copy_from_task(struct task *task, void *target, uint64_t address, uint64_t bytes)
-{
-    (void)task;
-    memcpy(target, (const void *)(uintptr_t)address, bytes);
-    return 0;
-}
-
-int pci_find_device(uint16_t vendor, uint16_t device, struct pci_device *out)
-{ assert(vendor == 0x8086 && device == 0x1916 && out); return -ENODEV; }
-uint32_t pci_config_read32(uint8_t bus, uint8_t slot, uint8_t function, uint8_t offset)
-{
-    assert(bus == 0 && slot == 2 && function == 0);
+    assert(dev == &pci);
     switch (offset) {
-    case 0: return 0x19168086;
-    case 4: return pci_command;
-    case 0x10: return GTTMMADR | 4;
-    case 0x18: return GMADR | 12;
-    case 0x50: return 1u << 6;
-    default: return 0;
+    case 0: *value = 0x19168086; break;
+    case 4: *value = pci_command; break;
+    case 0x10: *value = GTTMMADR | 4; break;
+    case 0x18: *value = GMADR | 12; break;
+    case 0x50: *value = 1u << 6; break;
+    default: *value = 0; break;
     }
-}
-void pci_config_write16(uint8_t bus, uint8_t slot, uint8_t function, uint8_t offset, uint16_t value)
-{ assert(bus == 0 && slot == 2 && function == 0 && offset == 4); pci_command = value; }
-void *pci_map_hd520_gttmmadr(const struct pci_device *pci, uint32_t offset, uint32_t bytes)
-{ (void)pci; (void)offset; (void)bytes; abort(); }
-void pci_unmap_mmio(void *address, uint64_t size)
-{ assert((address == regs && size == sizeof(regs)) || (address == ggtt && size == sizeof(ggtt))); }
-
-int dma_buffer_alloc(struct dma_buffer *dma, size_t size, uint64_t mask)
-{
-    assert(!dma->cpu && size % HD520_PAGE == 0 && next_dma + size - 1 <= mask);
-    dma->cpu = calloc(1, size);
-    assert(dma->cpu);
-    dma->physical = next_dma;
-    dma->capacity = size;
-    dma->pages = size / HD520_PAGE;
-    next_dma += size;
     return 0;
 }
 
-int dma_buffer_free(struct dma_buffer *dma)
+int pci_write_config_word(const struct pci_dev *dev, int offset, u16 value)
 {
-    if (dma->cpu) {
-        free(dma->cpu);
-        ++frees;
-    }
-    *dma = (struct dma_buffer){0};
+    assert(dev == &pci && offset == 4);
+    pci_command = value;
     return 0;
+}
+
+void pci_iounmap(struct pci_dev *dev, void *address)
+{ assert(dev == &pci && (address == regs || address == ggtt)); }
+void pci_release_region(struct pci_dev *dev, int bar)
+{ assert(dev == &pci && bar == 0); }
+
+void dma_free_coherent(struct device *dev, size_t bytes, void *cpu, dma_addr_t handle)
+{
+    assert(dev == &pci.dev && bytes && handle);
+    free(cpu);
+    ++frees;
+}
+
+bool queue_delayed_work_on(int cpu, struct workqueue_struct *queue,
+                           struct delayed_work *work, unsigned long delay)
+{
+    (void)cpu;
+    assert(queue == system_wq && work == &hd520.retire_work && delay == 0);
+    work_scheduled = true;
+    return true;
+}
+
+struct dma_fence *dma_resv_iter_first_unlocked(struct dma_resv_iter *it)
+{
+    assert(it->obj == bo.base.resv && it->usage == DMA_RESV_USAGE_WRITE);
+    return NULL;
+}
+
+void dma_fence_release(struct kref *ref) { (void)ref; abort(); }
+
+void drm_send_event(struct drm_device *dev, struct drm_pending_event *event)
+{
+    assert(dev && event && !sent_event);
+    sent_event = event;
+}
+
+void drm_mode_object_get(struct drm_mode_object *object) { kref_get(&object->refcount); }
+void drm_mode_object_put(struct drm_mode_object *object)
+{
+    /* The caller's reference keeps the modeled framebuffer alive. */
+    assert(kref_read(&object->refcount) > 1);
+    assert(!kref_put(&object->refcount, NULL));
 }
 
 static void complete_copy(void)
@@ -125,26 +122,26 @@ static void complete_copy(void)
     assert(ggtt[stream[8] / HD520_PAGE] == (HD520_PAGE | 1u));
     unsigned index = stream[4] == buffers->scanout_map[0].address ? 0 : 1;
     assert(stream[4] == buffers->scanout_map[index].address);
-    assert(ggtt[stream[4] / HD520_PAGE] == (buffers->scanout[index].physical | 1u));
+    assert(ggtt[stream[4] / HD520_PAGE] == (buffers->scanout[index].dma_addr | 1u));
     uint8_t *target = buffers->scanout[index].cpu;
     unsigned x = first & 0xffffu, end_x = last & 0xffffu;
     for (unsigned y = first >> 16; y < last >> 16; ++y)
         memcpy(target + y * (stream[1] & 0xffffu) + x * 4,
                (uint8_t *)pixels + y * stream[7] + x * 4, (end_x - x) * 4);
     assert(stream[10] == 0x13044003u && stream[11] == (buffers->fence_map.address | 4u));
-    assert(ggtt[buffers->fence_map.address / HD520_PAGE] == (buffers->fence.physical | 1u));
+    assert(ggtt[buffers->fence_map.address / HD520_PAGE] == (buffers->fence.dma_addr | 1u));
     *(uint64_t *)buffers->fence.cpu = (uint64_t)stream[13] | ((uint64_t)stream[14] << 32);
     REG(BCS_HEAD) = REG(BCS_TAIL);
     REG(BCS_MODE) |= BCS_IDLE;
 }
 
-bool power_acpi_pm_timer_read(uint32_t *count, uint32_t *mask)
+int time_clock_get(int clockid, struct linux_timespec *now)
 {
-    const uint32_t step = 512;
-    clock_count = (clock_count + step) & MASK;
-    frame_ticks += step;
-    if (frame_ticks >= ACPI_PM_TIMER_HZ / 60) {
-        frame_ticks -= ACPI_PM_TIMER_HZ / 60;
+    assert(clockid == LINUX_CLOCK_MONOTONIC);
+    monotonic_ns += CLOCK_STEP_NS;
+    frame_time_ns += CLOCK_STEP_NS;
+    if (frame_time_ns >= FRAME_PERIOD_NS) {
+        frame_time_ns -= FRAME_PERIOD_NS;
         ++REG(FRAME_COUNT);
         if (latch_allowed)
             REG(PLANE_LIVE) = REG(PLANE_SURFACE);
@@ -153,36 +150,41 @@ bool power_acpi_pm_timer_read(uint32_t *count, uint32_t *mask)
         REG(BCS_MODE) = (REG(BCS_MODE) & 0x1ff) | BCS_IDLE;
     if (copy_allowed && (REG(BCS_CONTROL) & 1) && REG(BCS_HEAD) != REG(BCS_TAIL))
         complete_copy();
-    *count = clock_count;
-    *mask = MASK;
-    return true;
+    *now = (struct linux_timespec){
+        .tv_sec = monotonic_ns / 1000000000, .tv_nsec = monotonic_ns % 1000000000,
+    };
+    return 0;
 }
 
-static void map_dma(struct hd520_mapping *mapping, struct dma_buffer *dma)
+static void map_dma(struct hd520_mapping *mapping, struct hd520_buffer *buffer)
 {
-    assert(!dma_buffer_alloc(dma, mapping->pages * HD520_PAGE, UINT32_MAX));
-    assert(!hd520_ggtt_map(&hd520, mapping, dma->physical, dma->pages));
+    size_t bytes = mapping->pages * HD520_PAGE;
+    buffer->cpu = calloc(1, bytes);
+    assert(buffer->cpu);
+    buffer->dma_addr = next_dma;
+    buffer->size = bytes;
+    next_dma += bytes;
+    assert(!hd520_ggtt_map(&hd520, mapping, buffer->dma_addr, mapping->pages));
 }
 
 static void setup(void)
 {
-    assert(bo.refs == 1 && !hd520.mmio);
+    assert(kref_read(&bo.base.refcount) == 1 && !hd520.mmio);
     memset(regs, 0, sizeof(regs));
     memset(ggtt, 0, sizeof(ggtt));
-    clock_count = MASK - 90000;
-    ticks = 0;
-    frame_ticks = 0;
-    frees = wakeups = 0;
+    monotonic_ns = frame_time_ns = frees = 0;
+    sent_event = NULL;
+    work_scheduled = false;
     latch_allowed = copy_allowed = true;
     next_dma = 0x100000;
     pci_command = 6;
     hd520 = (struct hd520_device){
-        .pci = {.bus = 0, .slot = 2}, .mmio = regs, .ggtt = ggtt,
+        .pdev = &pci, .mmio = regs, .ggtt = ggtt,
         .gttmmadr = GTTMMADR, .gmadr = GMADR, .ggtt_bytes = sizeof(ggtt),
         .front = -1, .back = -1,
     };
     const struct framebuffer fb = {
-        .available = true, .backend = FRAMEBUFFER_BACKEND_BOOT, .bpp = 32, .bytes_per_pixel = 4,
+        .available = true, .bpp = 32, .bytes_per_pixel = 4,
         .type = MULTIBOOT2_FRAMEBUFFER_TYPE_RGB, .pitch = PITCH, .width = WIDTH, .height = HEIGHT,
         .red_field_position = 16, .green_field_position = 8,
         .red_mask_size = 8, .green_mask_size = 8, .blue_mask_size = 8,
@@ -199,7 +201,7 @@ static void setup(void)
         ggtt[i] = (0x500000 + i * HD520_PAGE) | 1u;
     REG(HD520_FORCEWAKE_ACK) = 1;
     assert(!hd520_display_probe(&hd520, &fb, GMADR));
-    assert(hd520.display.mode.vrefresh == 60 && clock_count < 90000);
+    assert(drm_mode_vrefresh(&hd520.display.mode) == 60);
     assert(hd520.display.mode.flags == (DRM_MODE_FLAG_PHSYNC | DRM_MODE_FLAG_NVSYNC));
 
     ggtt[128 * HD520_MIB / HD520_PAGE] = 0x800001;
@@ -218,73 +220,59 @@ static void setup(void)
 static void finish_frame(void)
 {
     for (unsigned i = 0; hd520.back >= 0 && i < 2048; ++i)
-        (void)intel_hd520_driver.retire(2);
+        (void)retire(NULL, 2);
     assert(hd520.back == -1);
 }
 
 static void test_kms(void)
 {
     setup();
-    struct drm_file file = {0};
-    uint32_t created = 0, connector = 1;
-    /* Xorg tests 32bpp by creating a framebuffer at the minimum size. */
-    struct drm_mode_card_res res = {0};
-    assert(!intel_hd520_driver.kms_ioctl(NULL, &file, DRM_IOCTL_MODE_GETRESOURCES, &res, &created));
-    struct drm_mode_fb_cmd probe = {
-        .width = res.min_width, .height = res.min_height, .pitch = res.min_width * 4,
-        .bpp = 32, .depth = 24, .handle = 1,
+    struct drm_device dev = {0};
+    struct drm_framebuffer fb = {
+        .width = WIDTH, .height = HEIGHT, .pitches = {PITCH},
+        .base = {.refcount = KREF_INIT(1)}, .obj = {&bo.base},
     };
-    assert(!intel_hd520_driver.dumb_init(&bo, probe.width, probe.height, probe.bpp, probe.pitch));
-    assert(!intel_hd520_driver.kms_ioctl(NULL, &file, DRM_IOCTL_MODE_ADDFB, &probe, &created));
-    assert(!intel_hd520_driver.kms_ioctl(NULL, &file, DRM_IOCTL_MODE_RMFB, &probe.fb_id, &created));
+    struct drm_plane plane = {0};
+    struct drm_crtc crtc = {.dev = &dev, .primary = &plane};
+    struct drm_crtc_state cs = {.active = true, .enable = true, .mode = hd520.display.mode};
+    struct drm_plane_state ps = {.crtc = &crtc, .fb = &fb};
+    struct __drm_crtcs_state crtcs[] = {{.ptr = &crtc, .new_state = &cs}};
+    struct __drm_planes_state planes[] = {{.ptr = &plane, .new_state = &ps}};
+    struct drm_atomic_state state = {.dev = &dev, .crtcs = crtcs, .planes = planes};
 
-    struct drm_mode_fb_cmd fb = {.width = WIDTH, .height = HEIGHT, .pitch = PITCH,
-                               .bpp = 32, .depth = 24, .handle = 1};
-    assert(!intel_hd520_driver.kms_ioctl(NULL, &file, DRM_IOCTL_MODE_ADDFB, &fb, &created));
-    assert(created == fb.fb_id);
-    struct drm_mode_crtc crtc = {
-        .crtc_id = 3, .fb_id = fb.fb_id, .mode_valid = 1, .mode = hd520.display.mode,
-        .count_connectors = 1, .set_connectors_ptr = (uintptr_t)&connector,
-    };
     pixels[0] = 5;
-    assert(!intel_hd520_driver.kms_ioctl(NULL, &file, DRM_IOCTL_MODE_SETCRTC, &crtc, &created));
-    assert(hd520.front == 0 && bo.refs == 2 && ((uint32_t *)hd520.buffers.scanout[0].cpu)[0] == 5);
+    intel_crtc_atomic_flush(&crtc, &state);
+    assert(hd520.front == 0 && drm_framebuffer_read_refcount(&fb) == 2);
+    assert(((uint32_t *)hd520.buffers.scanout[0].cpu)[0] == 5);
     struct drm_clip_rect clip = {0, 0, 1, 1};
-    struct drm_mode_fb_dirty_cmd dirty = {.fb_id = fb.fb_id, .num_clips = 1, .clips_ptr = (uintptr_t)&clip};
     pixels[0] = 6;
-    assert(!intel_hd520_driver.kms_ioctl(NULL, &file, DRM_IOCTL_MODE_DIRTYFB, &dirty, &created));
-    assert(hd520.back < 0 && intel_hd520_driver.retire(2) == 1 && bo.refs == 3);
+    assert(!dirty(&fb, NULL, 0, 0, &clip, 1) && work_scheduled);
+    assert(hd520.back < 0 && retire(NULL, 2) == 1);
+    assert(kref_read(&bo.base.refcount) == 2);
     finish_frame();
-    assert(hd520.front == 1 && bo.refs == 2 && ((uint32_t *)hd520.buffers.scanout[1].cpu)[0] == 6);
+    assert(hd520.front == 1 && kref_read(&bo.base.refcount) == 1);
+    assert(((uint32_t *)hd520.buffers.scanout[1].cpu)[0] == 6);
 
     pixels[1] = 7;
     clip = (struct drm_clip_rect){1, 0, 2, 1};
-    assert(!intel_hd520_driver.kms_ioctl(NULL, &file, DRM_IOCTL_MODE_DIRTYFB, &dirty, &created));
-    assert(intel_hd520_driver.retire(2) == 1);
+    assert(!dirty(&fb, NULL, 0, 0, &clip, 1) && retire(NULL, 2) == 1);
     finish_frame();
     assert(hd520.front == 0 && !memcmp(hd520.buffers.scanout[0].cpu, pixels, 8));
 
-    struct drm_mode_crtc_page_flip flip = {
-        .crtc_id = 3, .fb_id = fb.fb_id, .flags = DRM_MODE_PAGE_FLIP_EVENT, .user_data = 42,
-    };
-    assert(!intel_hd520_driver.kms_ioctl(NULL, &file, DRM_IOCTL_MODE_PAGE_FLIP, &flip, &created));
-    assert(!intel_hd520_driver.events_pending(&file));
-    assert(intel_hd520_driver.kms_ioctl(NULL, &file, DRM_IOCTL_MODE_PAGE_FLIP, &flip, &created) == -EBUSY);
-    finish_frame();
-    struct drm_event_vblank event;
-    assert(wakeups == 1 && intel_hd520_driver.events_pending(&file));
-    assert(intel_hd520_driver.events_read(NULL, &file, 0, sizeof(event)) == -EFAULT);
-    assert(intel_hd520_driver.events_read(NULL, &file, (uintptr_t)&event, sizeof(event)) == sizeof(event));
-    assert(event.base.type == DRM_EVENT_FLIP_COMPLETE && event.user_data == 42 &&
-           event.sequence == hd520.display.latched_frame && event.crtc_id == 3);
-    assert(!intel_hd520_driver.kms_ioctl(NULL, &file, DRM_IOCTL_MODE_DIRTYFB, &dirty, &created));
-    assert(intel_hd520_driver.retire(2) == 1 && hd520.blitter.pending);
-    intel_hd520_driver.kms_vt_release();
-    assert(intel_hd520_driver.retire(2) == 0 && !hd520.blitter.pending);
-    assert(!intel_hd520_driver.kms_active() && REG(PLANE_LIVE) == 0);
-    intel_hd520_driver.kms_file_release(&file);
+    struct drm_pending_vblank_event event = {.event.vbl = {
+        .base.type = DRM_EVENT_FLIP_COMPLETE, .user_data = 42,
+    }};
+    cs.event = &event;
+    intel_crtc_atomic_flush(&crtc, &state);
+    assert(sent_event == &event.base && !cs.event && hd520.back < 0);
+    assert(event.event.vbl.user_data == 42 && event.event.vbl.sequence == hd520.display.latched_frame);
+    assert(!dirty(&fb, NULL, 0, 0, &clip, 1) && retire(NULL, 2) == 1 && hd520.blitter.pending);
+    cs.active = cs.enable = false;
+    intel_crtc_atomic_flush(&crtc, &state);
+    assert(retire(NULL, 2) == 0 && !hd520.blitter.pending);
+    assert(!output.active && REG(PLANE_LIVE) == 0 && drm_framebuffer_read_refcount(&fb) == 1);
     hd520_device_stop();
-    assert(frees == 4 && bo.refs == 1 && ggtt[0] == 0x500001 && !hd520.mmio);
+    assert(frees == 4 && kref_read(&bo.base.refcount) == 1 && ggtt[0] == 0x500001 && !hd520.mmio);
 }
 
 static void test_retirement(void)
@@ -292,25 +280,25 @@ static void test_retirement(void)
     struct framebuffer_damage full = {.x2 = WIDTH, .y2 = HEIGHT};
     setup();
     copy_allowed = false;
-    assert(!hd520_present(&hd520, &bo, PITCH, 0, full));
+    assert(!hd520_present(&hd520, &bo.base, PITCH, 0, full));
     finish_frame();
-    assert(hd520.fault && hd520.blitter.pending && hd520.buffers.source_map.mapped && bo.refs == 2);
+    assert(hd520.fault && hd520.blitter.pending && hd520.buffers.source_map.mapped && kref_read(&bo.base.refcount) == 2);
     hd520_device_stop();
-    assert(hd520.mmio && !frees && bo.refs == 2);
+    assert(hd520.mmio && !frees && kref_read(&bo.base.refcount) == 2);
     copy_allowed = true;
-    uint32_t count, mask;
-    assert(power_acpi_pm_timer_read(&count, &mask));
+    struct linux_timespec now;
+    assert(!time_clock_get(LINUX_CLOCK_MONOTONIC, &now));
     hd520_device_stop();
-    assert(!hd520.mmio && frees == 4 && bo.refs == 1);
+    assert(!hd520.mmio && frees == 4 && kref_read(&bo.base.refcount) == 1);
 
     setup();
-    assert(!hd520_present(&hd520, &bo, PITCH, 0, full));
+    assert(!hd520_present(&hd520, &bo.base, PITCH, 0, full));
     finish_frame();
     assert(hd520.front == 0 && REG(PLANE_LIVE) != 0);
     latch_allowed = false;
-    assert(!hd520_present(&hd520, &bo, PITCH, 1, full));
+    assert(!hd520_present(&hd520, &bo.base, PITCH, 1, full));
     finish_frame();
-    assert(hd520.fault && hd520.display.flip_pending && bo.refs == 1);
+    assert(hd520.fault && hd520.display.flip_pending && kref_read(&bo.base.refcount) == 1);
     hd520_device_stop();
     assert(!hd520.blitter.claimed && hd520.mmio && !frees && hd520.buffers.scanout_map[0].mapped);
     latch_allowed = true;
@@ -321,12 +309,10 @@ static void test_retirement(void)
 int main(void)
 {
     struct hd520_deadline deadline = hd520_deadline(1000);
-    ticks = deadline.tick;
+    monotonic_ns = deadline.expires;
     assert(!hd520_poll(&deadline));
-    struct pci_device absent;
-    assert(intel_hd520_driver.start(&absent) == -ENODEV);
     test_kms();
     test_retirement();
-    puts("intel-hd520: firmware clock, DRM damage and events, BCS and display retirement passed");
+    puts("intel-hd520: monotonic clock, DRM damage and events, BCS and display retirement passed");
     return 0;
 }

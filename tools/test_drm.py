@@ -76,9 +76,11 @@ def main() -> int:
             if name == "svga-screen":
                 command[1:1] = ["drivers/gpu/drm/vmwgfx/screen.c"]
             if name == "intel-hd520":
-                command[1:1] = ["drivers/gpu/drm/drm_kms.c", *(
+                # Keep unrelated ASan global registrations from retaining the
+                # PCI registration and generic DRM entry points in this fixture.
+                command[1:1] = ["-D__KERNEL__", "-mllvm", "-asan-globals=0", "drivers/gpu/drm/drm_modes.c", *(
                     f"drivers/gpu/drm/i915/{part}.c"
-                    for part in ("device", "display", "ggtt", "blitter", "kms"))]
+                    for part in ("device", "display", "ggtt", "blitter"))]
             if name == "drm-core":
                 command[1:1] = ['-DKBUILD_MODNAME="drm"', "kernel/params/value.c", "kernel/params/arguments.c",
                                 "kernel/device/service.c", "kernel/device/graphics_service.c",

@@ -5,10 +5,24 @@
 #include <linux/kdev_t.h>
 #include <linux/time64.h>
 #include <linux/uidgid.h>
+#include <uapi/linux/stat.h>
 #if !defined(__KERNEL__) && defined(__STDC_HOSTED__) && __STDC_HOSTED__
 #include <sys/stat.h>
+/* glibc hides the file-type constants in strict C/POSIX host builds. */
+#if defined(__GLIBC__) && !defined(S_IFMT)
+#define S_IFMT __S_IFMT
+#define S_IFSOCK __S_IFSOCK
+#define S_IFLNK __S_IFLNK
+#define S_IFREG __S_IFREG
+#define S_IFBLK __S_IFBLK
+#define S_IFDIR __S_IFDIR
+#define S_IFCHR __S_IFCHR
+#define S_IFIFO __S_IFIFO
 #endif
-#include <uapi/linux/stat.h>
+#if defined(__GLIBC__) && !defined(S_ISSOCK)
+#define S_ISSOCK(mode) (((mode) & S_IFMT) == S_IFSOCK)
+#endif
+#endif
 
 struct kstat {
     u32 result_mask;

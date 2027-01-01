@@ -1,8 +1,12 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #ifndef RELIEFNT_LINUX_UIO_H
 #define RELIEFNT_LINUX_UIO_H
-#include <uapi/linux/uio.h>
 #include <linux/types.h>
+#if !defined(__KERNEL__) && defined(__STDC_HOSTED__) && __STDC_HOSTED__
+#include <sys/uio.h>
+#else
+#include <uapi/linux/uio.h>
+#endif
 
 struct kvec {
     void *iov_base;

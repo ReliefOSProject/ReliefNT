@@ -1,6 +1,8 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include <assert.h>
 #include <stdlib.h>
+#include <linux/rwlock.h>
+#include <linux/rwsem.h>
 #include <linux/spinlock.h>
 
 _Thread_local unsigned long test_irq_flags = 1UL << 9;
@@ -35,4 +37,40 @@ void smp_membarrier_poll(void)
 {
     /* A single host thread cannot wait for another CPU's barrier. */
     abort();
+}
+
+void queued_read_lock_slowpath(struct qrwlock *lock)
+{
+    (void)lock;
+    abort();
+}
+
+void queued_write_lock_slowpath(struct qrwlock *lock)
+{
+    (void)lock;
+    abort();
+}
+
+void down_read(struct rw_semaphore *sem)
+{
+    assert(atomic_read(&sem->count) >= 0);
+    atomic_inc(&sem->count);
+}
+
+void up_read(struct rw_semaphore *sem)
+{
+    assert(atomic_read(&sem->count) > 0);
+    atomic_dec(&sem->count);
+}
+
+void down_write(struct rw_semaphore *sem)
+{
+    assert(atomic_read(&sem->count) == 0);
+    atomic_set(&sem->count, -1);
+}
+
+void up_write(struct rw_semaphore *sem)
+{
+    assert(atomic_read(&sem->count) == -1);
+    atomic_set(&sem->count, 0);
 }

@@ -7,13 +7,7 @@
 #include <reliefnt/console.h>
 #include <reliefnt/smp.h>
 #include <reliefnt/vdso_data.h>
-#define sched_param kernel_sched_param
-#define sched_setscheduler kernel_sched_setscheduler
-#define timer_delete kernel_timer_delete
 #include "../../kernel/time/time.c"
-#undef timer_delete
-#undef sched_setscheduler
-#undef sched_param
 
 _Thread_local unsigned long test_irq_flags = 1UL << 9;
 static unsigned int preempt_depth;

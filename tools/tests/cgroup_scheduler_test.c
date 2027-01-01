@@ -312,7 +312,7 @@ static void check_freezer(const struct path *root, struct task_struct *actor)
     struct storage_node event_node = *vfs_path_node(&event_path);
     void *event_state = NULL;
     assert(!mount->ops->file_open(mount->context, &event_node,
-                                              LINUX_O_RDONLY, &event_state));
+                                              O_RDONLY, &event_state));
     assert(event_state);
     short ready = 0;
     uint64_t generation = 0;

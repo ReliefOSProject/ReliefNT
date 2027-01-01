@@ -18,7 +18,7 @@ def main() -> None:
             "fs/cgroup/hierarchy.c", "fs/cgroup/filesystem.c", "fs/security/access.c", "fs/vfs/lookup_cache.c",
             "fs/vfs/file.c", "fs/filesystems.c", "fs/mnt_idmapping.c", "fs/namespace.c",
             "fs/file.c", "kernel/syscall/fd/file.c", "kernel/sched/rt.c",
-            "kernel/nsproxy.c", "kernel/locking/rtmutex.c", "kernel/locking/qrwlock.c",
+            "kernel/nsproxy.c", "kernel/locking/rtmutex.c",
             "kernel/sched/cred.c", "lib/rbtree.c", "tools/tests/host_spinlock_fixture.c",
             "tools/tests/net_namespace_fixture.c", "tools/tests/user_namespace_fixture.c",
             "-DRELIEFNT_TEST_REAL_NAMESPACE_OPERATIONS", "-DRELIEFNT_TEST_NO_VETH",

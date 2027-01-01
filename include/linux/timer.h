@@ -5,6 +5,11 @@
 #include <linux/list.h>
 #include <linux/jiffies.h>
 
+#if !defined(__KERNEL__) && defined(__STDC_HOSTED__) && __STDC_HOSTED__
+#include <time.h>
+#define timer_delete reliefnt_host_timer_delete
+#endif
+
 #define TIMER_CPUMASK 0x0003FFFF
 #define TIMER_MIGRATING 0x00040000
 #define TIMER_DEFERRABLE 0x00080000

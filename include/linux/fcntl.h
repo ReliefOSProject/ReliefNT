@@ -27,5 +27,14 @@
 #define AT_EMPTY_PATH LINUX_AT_EMPTY_PATH
 #define AT_SYMLINK_NOFOLLOW LINUX_AT_SYMLINK_NOFOLLOW
 #define O_TMPFILE LINUX_O_TMPFILE
+#elif defined(__STDC_HOSTED__) && __STDC_HOSTED__
+#include <fcntl.h>
+/* Tests compile kernel paths with strict C flags, which hide GNU flags. */
+#ifndef O_CLOEXEC
+#define O_CLOEXEC LINUX_O_CLOEXEC
+#endif
+#ifndef O_PATH
+#define O_PATH LINUX_O_PATH
+#endif
 #endif
 #endif

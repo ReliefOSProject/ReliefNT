@@ -6,7 +6,6 @@
 #include <uapi/linux/time.h>
 #include <linux/init.h>
 
-#define O_NONBLOCK LINUX_O_NONBLOCK
 #define CLOCK_REALTIME LINUX_CLOCK_REALTIME
 #define CLOCK_MONOTONIC LINUX_CLOCK_MONOTONIC
 #define CLOCK_BOOTTIME LINUX_CLOCK_BOOTTIME
