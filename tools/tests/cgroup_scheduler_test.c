@@ -9,44 +9,12 @@
 #include <reliefnt/fsnotify.h>
 #include <reliefnt/text_stream.h>
 #include <linux/poll.h>
-#include <linux/proc_ns.h>
-#include <linux/uaccess.h>
 #include "../../fs/cgroup/internal.h"
 #include "../../fs/mount.h"
 #include <linux/mnt_namespace.h>
 #include <linux/fdtable.h>
 
 static bool fail_clone_setup;
-
-/* The cgroup fixture uses kernel paths and has no userspace mount requests. */
-unsigned long copy_from_user(void *to, const void *from, unsigned long size)
-{
-    (void)to;
-    (void)from;
-    (void)size;
-    abort();
-}
-
-int resolve_user_object_at_flags(struct mnt_namespace *ns, struct task_struct *task,
-                                 int32_t dirfd, uint64_t address, bool allow_empty,
-                                 bool real_ids, uint32_t flags, struct vfs_lookup_result *out)
-{
-    (void)ns;
-    (void)task;
-    (void)dirfd;
-    (void)address;
-    (void)allow_empty;
-    (void)real_ids;
-    (void)flags;
-    (void)out;
-    abort();
-}
-
-bool proc_ns_file(const struct file *file)
-{
-    (void)file;
-    abort();
-}
 
 /** @brief Supply physical memory for the scheduler's default process limits. */
 uint64_t mm_total_memory_kib(void) { return 65536; }

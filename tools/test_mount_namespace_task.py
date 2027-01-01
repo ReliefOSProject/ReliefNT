@@ -8,6 +8,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SOURCES = (
     "tools/tests/mount_namespace_task_test.c", "tools/tests/host_spinlock_fixture.c",
     "tools/tests/user_namespace_fixture.c", "tools/tests/net_namespace_fixture.c",
+    "tools/tests/mount_syscall_unreached.c",
     "kernel/syscall/fd/descriptor.c", "kernel/syscall/fd/file.c",
     "kernel/syscall/process/clone.c", "kernel/syscall/process/setns.c",
     "kernel/sched/core.c", "kernel/sched/clone.c", "kernel/sched/cred.c", "kernel/sched/exec.c",

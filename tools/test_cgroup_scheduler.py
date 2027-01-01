@@ -21,6 +21,7 @@ def main() -> None:
             "kernel/nsproxy.c", "kernel/locking/rtmutex.c",
             "kernel/sched/cred.c", "lib/rbtree.c", "tools/tests/host_spinlock_fixture.c",
             "tools/tests/net_namespace_fixture.c", "tools/tests/user_namespace_fixture.c",
+            "tools/tests/mount_syscall_unreached.c", "tools/tests/nsfs_unreached.c",
             "-DRELIEFNT_TEST_REAL_NAMESPACE_OPERATIONS", "-DRELIEFNT_TEST_NO_VETH",
             "-o", str(binary),
         ], cwd=ROOT, check=True)
