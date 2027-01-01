@@ -8,6 +8,7 @@
 #include <string.h>
 #include <linux/bio.h>
 #include <linux/completion.h>
+#include <reliefnt/mm.h>
 #include "../../block/blk-mq.h"
 #include "../../block/device/internal.h"
 #include "../../fs/fat/internal.h"
@@ -39,6 +40,8 @@ uint64_t time_uptime_ms(void) { return 0; }
 uint64_t time_ticks(void) { return 1; }
 void *kernel_malloc(size_t bytes) { return malloc(bytes); }
 void kernel_free(void *pointer) { free(pointer); }
+/* Existing FAT buffers model direct-mapped memory with stable retry addresses. */
+uint64_t mm_virt_to_phys(const void *address) { return (uintptr_t)address; }
 void mutex_lock(struct mutex *lock)
 { assert(lock == &storage_transport_lock && !transport_locked); transport_locked = true; }
 void mutex_unlock(struct mutex *lock)
