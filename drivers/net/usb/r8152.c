@@ -1,10 +1,13 @@
 /* SPDX-License-Identifier: Apache-2.0 */
+#include <linux/compiler.h>
 #include <linux/delay.h>
 #include <linux/etherdevice.h>
 #include <linux/jiffies.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/netdevice.h>
 #include <linux/slab.h>
+#include <linux/spinlock.h>
 #include <linux/string.h>
 #include <linux/usb.h>
 #include <linux/workqueue.h>
@@ -12,6 +15,8 @@
 #define RTL8153_RX_BYTES (16u * 1024u)
 #define RTL8153_ETH_MIN 14u
 #define RTL8153_ETH_MAX 1522u
+#define RTL8153_TX_TIMEOUT_MS 2000u
+#define RTL8153_RX_RETRY_MS 250u
 
 enum rtl8153_media_status {
     RTL8153_FULL_DUPLEX = 1u,
@@ -297,11 +302,24 @@ static uint32_t rtl8153_tx_append(uint8_t *data, uint32_t bytes, uint32_t cursor
     return cursor + padding + TX_DESCRIPTOR + wire;
 }
 
+enum rtl8152_tx_state {
+    RTL8152_TX_IDLE,
+    RTL8152_TX_SUBMITTING,
+    RTL8152_TX_PENDING,
+    RTL8152_TX_RECOVERING,
+};
+
 struct r8152 {
     struct usb_device *udev;
     struct net_device *netdev;
     struct urb *rx, *tx;
-    struct delayed_work link_work;
+    struct delayed_work link_work, rx_retry_work, tx_timeout_work;
+    /* Serialize open, close and unbind, and gate I/O from atomic callbacks. */
+    struct mutex lifecycle_lock;
+    spinlock_t io_lock;
+    bool active, disconnected, rx_halted;
+    enum rtl8152_tx_state tx_state;
+    unsigned long tx_deadline;
     u16 link;
     u32 tx_len;
 };
@@ -309,6 +327,7 @@ struct r8152 {
 static void rtl8152_link_work(struct work_struct *work)
 {
     struct r8152 *tp = container_of(to_delayed_work(work), struct r8152, link_work);
+    unsigned long flags;
     u16 link;
     if (rtl8153_read_link(tp->udev, tp->link, &link))
         link = 0;
@@ -317,71 +336,176 @@ static void rtl8152_link_work(struct work_struct *work)
         netif_carrier_on(tp->netdev);
     else
         netif_carrier_off(tp->netdev);
-    if (netif_running(tp->netdev))
-        schedule_delayed_work(&tp->link_work, msecs_to_jiffies(250));
+    spin_lock_irqsave(&tp->io_lock, flags);
+    if (tp->active && netif_running(tp->netdev))
+        queue_delayed_work(system_long_wq, &tp->link_work, msecs_to_jiffies(250));
+    spin_unlock_irqrestore(&tp->io_lock, flags);
+}
+
+static bool rtl8152_rx_stopped(int status)
+{
+    return status == -ENODEV || status == -ESHUTDOWN || status == -ENOENT ||
+           status == -ECONNRESET || status == -EPERM;
+}
+
+static void rtl8152_queue_rx_retry(struct r8152 *tp, int status, bool halted)
+{
+    if (rtl8152_rx_stopped(status)) return;
+    unsigned long flags;
+    spin_lock_irqsave(&tp->io_lock, flags);
+    if (tp->active && netif_running(tp->netdev)) {
+        tp->rx_halted = halted;
+        queue_delayed_work(system_long_wq, &tp->rx_retry_work,
+                           msecs_to_jiffies(RTL8153_RX_RETRY_MS));
+    }
+    spin_unlock_irqrestore(&tp->io_lock, flags);
+}
+
+static void rtl8152_resubmit_rx(struct r8152 *tp, gfp_t flags)
+{
+    int rc = usb_submit_urb(tp->rx, flags);
+    if (rc) {
+        tp->netdev->stats.rx_errors++;
+        rtl8152_queue_rx_retry(tp, rc, rc == -EPIPE);
+    }
+}
+
+static void rtl8152_rx_retry(struct work_struct *work)
+{
+    struct r8152 *tp = container_of(to_delayed_work(work), struct r8152, rx_retry_work);
+    unsigned long flags;
+    spin_lock_irqsave(&tp->io_lock, flags);
+    bool retry = tp->active && netif_running(tp->netdev);
+    bool halted = tp->rx_halted;
+    spin_unlock_irqrestore(&tp->io_lock, flags);
+    if (!retry) return;
+
+    if (halted) {
+        int rc = usb_clear_halt(tp->udev, tp->rx->pipe);
+        if (rc) {
+            tp->netdev->stats.rx_errors++;
+            rtl8152_queue_rx_retry(tp, rc, true);
+            return;
+        }
+    }
+    rtl8152_resubmit_rx(tp, GFP_KERNEL);
 }
 
 static void read_bulk_callback(struct urb *urb)
 {
     struct net_device *dev = urb->context;
+    struct r8152 *tp = netdev_priv(dev);
     u32 cursor = 0, len;
     const u8 *frame;
     int rc;
-    if (!netif_running(dev) || urb->status == -ESHUTDOWN ||
-        urb->status == -ENOENT || urb->status == -ECONNRESET)
+    if (!READ_ONCE(tp->active) || !netif_running(dev) || rtl8152_rx_stopped(urb->status))
         return;
-    if (!urb->status) {
-        while ((rc = rtl8153_rx_next(urb->transfer_buffer, urb->actual_length,
-                                     &cursor, &frame, &len)) > 0) {
-            struct sk_buff *skb = netdev_alloc_skb_ip_align(dev, len);
-            if (!skb) {
-                dev->stats.rx_dropped++;
-                continue;
-            }
-            skb_put_data(skb, frame, len);
-            skb->protocol = eth_type_trans(skb, dev);
-            dev->stats.rx_packets++;
-            dev->stats.rx_bytes += len;
-            netif_rx(skb);
-        }
-        if (rc < 0) dev->stats.rx_errors++;
-    } else {
+    if (urb->status) {
         dev->stats.rx_errors++;
+        rtl8152_queue_rx_retry(tp, urb->status, urb->status == -EPIPE);
+        return;
     }
-    if (usb_submit_urb(urb, GFP_ATOMIC))
-        dev->stats.rx_errors++;
+    while ((rc = rtl8153_rx_next(urb->transfer_buffer, urb->actual_length,
+                                 &cursor, &frame, &len)) > 0) {
+        struct sk_buff *skb = netdev_alloc_skb_ip_align(dev, len);
+        if (!skb) {
+            dev->stats.rx_dropped++;
+            continue;
+        }
+        skb_put_data(skb, frame, len);
+        skb->protocol = eth_type_trans(skb, dev);
+        dev->stats.rx_packets++;
+        dev->stats.rx_bytes += len;
+        netif_rx(skb);
+    }
+    if (rc < 0) dev->stats.rx_errors++;
+    rtl8152_resubmit_rx(tp, GFP_ATOMIC);
 }
 
 static void write_bulk_callback(struct urb *urb)
 {
     struct net_device *dev = urb->context;
     struct r8152 *tp = netdev_priv(dev);
+    unsigned long flags;
+    spin_lock_irqsave(&tp->io_lock, flags);
     if (urb->status)
         dev->stats.tx_errors++;
     else {
         dev->stats.tx_packets++;
         dev->stats.tx_bytes += tp->tx_len;
     }
-    if (netif_running(dev))
-        netif_wake_queue(dev);
+    if (tp->tx_state != RTL8152_TX_RECOVERING) {
+        tp->tx_state = RTL8152_TX_IDLE;
+        if (tp->active && netif_running(dev)) netif_wake_queue(dev);
+    }
+    spin_unlock_irqrestore(&tp->io_lock, flags);
+}
+
+static void rtl8152_tx_timeout(struct work_struct *work)
+{
+    struct r8152 *tp = container_of(to_delayed_work(work), struct r8152, tx_timeout_work);
+    struct net_device *dev = tp->netdev;
+    unsigned long flags;
+    spin_lock_irqsave(&tp->io_lock, flags);
+    if (!tp->active || !netif_running(dev) || tp->tx_state != RTL8152_TX_PENDING) {
+        spin_unlock_irqrestore(&tp->io_lock, flags);
+        return;
+    }
+    unsigned long now = jiffies;
+    if (time_before(now, tp->tx_deadline)) {
+        /* A previous transfer may have left a watchdog scheduled. */
+        queue_delayed_work(system_long_wq, &tp->tx_timeout_work, tp->tx_deadline - now);
+        spin_unlock_irqrestore(&tp->io_lock, flags);
+        return;
+    }
+    tp->tx_state = RTL8152_TX_RECOVERING;
+    spin_unlock_irqrestore(&tp->io_lock, flags);
+
+    dev_warn(&dev->dev, "transmit timed out, cancelling USB request\n");
+    /* Completion may run inside kill. Keep the queue stopped until it returns. */
+    usb_kill_urb(tp->tx);
+
+    spin_lock_irqsave(&tp->io_lock, flags);
+    tp->tx_state = RTL8152_TX_IDLE;
+    if (tp->active && netif_running(dev)) netif_wake_queue(dev);
+    spin_unlock_irqrestore(&tp->io_lock, flags);
 }
 
 static netdev_tx_t rtl8152_start_xmit(struct sk_buff *skb, struct net_device *dev)
 {
     struct r8152 *tp = netdev_priv(dev);
     struct urb *urb = tp->tx;
+    unsigned long flags;
+    spin_lock_irqsave(&tp->io_lock, flags);
+    bool ready = tp->active && netif_running(dev) && tp->tx_state == RTL8152_TX_IDLE;
+    spin_unlock_irqrestore(&tp->io_lock, flags);
+    if (!ready) return NETDEV_TX_BUSY;
     if (skb_linearize(skb)) goto drop;
     urb->transfer_buffer_length = rtl8153_tx_append(urb->transfer_buffer,
         TX_DESCRIPTOR + RTL8153_ETH_MAX, 0, skb->data, skb->len);
     if (!urb->transfer_buffer_length) goto drop;
 
     /* One outstanding URB owns the transmit buffer until completion. */
+    spin_lock_irqsave(&tp->io_lock, flags);
     netif_stop_queue(dev);
     tp->tx_len = skb->len;
-    if (usb_submit_urb(urb, GFP_ATOMIC)) {
-        netif_wake_queue(dev);
-        goto drop;
+    tp->tx_state = RTL8152_TX_SUBMITTING;
+    spin_unlock_irqrestore(&tp->io_lock, flags);
+
+    int rc = usb_submit_urb(urb, GFP_ATOMIC);
+    spin_lock_irqsave(&tp->io_lock, flags);
+    if (rc) {
+        tp->tx_state = RTL8152_TX_IDLE;
+        if (tp->active && netif_running(dev)) netif_wake_queue(dev);
+    } else if (tp->tx_state == RTL8152_TX_SUBMITTING) {
+        unsigned long timeout = msecs_to_jiffies(RTL8153_TX_TIMEOUT_MS);
+        tp->tx_deadline = jiffies + timeout;
+        tp->tx_state = RTL8152_TX_PENDING;
+        if (!delayed_work_pending(&tp->tx_timeout_work))
+            queue_delayed_work(system_long_wq, &tp->tx_timeout_work, timeout);
     }
+    spin_unlock_irqrestore(&tp->io_lock, flags);
+    if (rc) goto drop;
     dev_kfree_skb_any(skb);
     return NETDEV_TX_OK;
 drop:
@@ -393,21 +517,62 @@ drop:
 static int rtl8152_open(struct net_device *dev)
 {
     struct r8152 *tp = netdev_priv(dev);
-    int rc = usb_submit_urb(tp->rx, GFP_KERNEL);
-    if (rc) return rc;
-    netif_start_queue(dev);
-    schedule_delayed_work(&tp->link_work, 0);
-    return 0;
+    unsigned long flags;
+    int rc = 0;
+    mutex_lock(&tp->lifecycle_lock);
+    if (tp->disconnected || !netif_running(dev)) {
+        rc = -ENODEV;
+        goto out;
+    }
+    if (tp->active) goto out;
+
+    spin_lock_irqsave(&tp->io_lock, flags);
+    WRITE_ONCE(tp->active, true);
+    tp->link = 0;
+    tp->tx_state = RTL8152_TX_IDLE;
+    spin_unlock_irqrestore(&tp->io_lock, flags);
+    rc = usb_submit_urb(tp->rx, GFP_KERNEL);
+    spin_lock_irqsave(&tp->io_lock, flags);
+    if (rc) {
+        WRITE_ONCE(tp->active, false);
+    } else {
+        netif_start_queue(dev);
+        queue_delayed_work(system_long_wq, &tp->link_work, 0);
+    }
+    spin_unlock_irqrestore(&tp->io_lock, flags);
+out:
+    mutex_unlock(&tp->lifecycle_lock);
+    return rc;
+}
+
+/* Caller holds lifecycle_lock. Prevent new work before draining requests. */
+static void rtl8152_stop(struct r8152 *tp)
+{
+    if (!tp->active) return;
+    struct net_device *dev = tp->netdev;
+    struct netdev_queue *txq = netdev_get_tx_queue(dev, 0);
+    unsigned long flags;
+    spin_lock_irqsave(&txq->_xmit_lock, flags);
+    spin_lock(&tp->io_lock);
+    WRITE_ONCE(tp->active, false);
+    netif_stop_queue(dev);
+    spin_unlock(&tp->io_lock);
+    spin_unlock_irqrestore(&txq->_xmit_lock, flags);
+
+    cancel_delayed_work_sync(&tp->tx_timeout_work);
+    cancel_delayed_work_sync(&tp->rx_retry_work);
+    cancel_delayed_work_sync(&tp->link_work);
+    usb_kill_urb(tp->rx);
+    usb_kill_urb(tp->tx);
+    netif_carrier_off(dev);
 }
 
 static int rtl8152_close(struct net_device *dev)
 {
     struct r8152 *tp = netdev_priv(dev);
-    netif_stop_queue(dev);
-    cancel_delayed_work_sync(&tp->link_work);
-    usb_kill_urb(tp->rx);
-    usb_kill_urb(tp->tx);
-    netif_carrier_off(dev);
+    mutex_lock(&tp->lifecycle_lock);
+    rtl8152_stop(tp);
+    mutex_unlock(&tp->lifecycle_lock);
     return 0;
 }
 
@@ -444,7 +609,11 @@ static int rtl8152_probe(struct usb_interface *intf, const struct usb_device_id 
     struct r8152 *tp = netdev_priv(dev);
     tp->udev = udev;
     tp->netdev = dev;
+    mutex_init(&tp->lifecycle_lock);
+    spin_lock_init(&tp->io_lock);
     INIT_DELAYED_WORK(&tp->link_work, rtl8152_link_work);
+    INIT_DELAYED_WORK(&tp->rx_retry_work, rtl8152_rx_retry);
+    INIT_DELAYED_WORK(&tp->tx_timeout_work, rtl8152_tx_timeout);
     rc = -ENOMEM;
     tp->rx = usb_alloc_urb(0, GFP_KERNEL);
     tp->tx = usb_alloc_urb(0, GFP_KERNEL);
@@ -462,6 +631,7 @@ static int rtl8152_probe(struct usb_interface *intf, const struct usb_device_id 
     eth_hw_addr_set(dev, mac);
     dev->netdev_ops = &rtl8152_netdev_ops;
     netif_carrier_off(dev);
+    netif_stop_queue(dev);
     rc = register_netdev(dev);
     if (rc) goto fail;
     usb_set_intfdata(intf, dev);
@@ -474,7 +644,12 @@ fail:
 static void rtl8152_disconnect(struct usb_interface *intf)
 {
     struct net_device *dev = usb_get_intfdata(intf);
+    struct r8152 *tp = netdev_priv(dev);
     usb_set_intfdata(intf, NULL);
+    mutex_lock(&tp->lifecycle_lock);
+    tp->disconnected = true;
+    rtl8152_stop(tp);
+    mutex_unlock(&tp->lifecycle_lock);
     unregister_netdev(dev);
     rtl8152_free(dev);
 }
