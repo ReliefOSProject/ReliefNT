@@ -440,6 +440,9 @@ int64_t syscall_process_prctl(uint64_t option, uint64_t arg2, uint64_t arg3,
         if (arg2 > 1 || arg3 || arg4 || arg5) return -LINUX_EINVAL;
         task->uname_linux = arg2 != 0;
         return 0;
+    case RELIEFOS_PR_GET_UNAME_LINUX:
+        if (arg2 || arg3 || arg4 || arg5) return -LINUX_EINVAL;
+        return task->uname_linux;
     case LINUX_PR_SET_PDEATHSIG:
         /* Linux valid_signal() admits 0 (clear) through _NSIG. */
         if (arg2 > LINUX_NSIG) return -LINUX_EINVAL;
