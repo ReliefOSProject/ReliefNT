@@ -98,7 +98,7 @@ void vga_console_panic_write(const char *s, size_t len, uint8_t color)
         else if (b=='\r') p->cursor.x=0;
         else if (b>=32 && b<127) vga_terminal_scalar(&vga_panic_screen,b);
     }
-    vga_text_hw_present(p->cells,p->cursor.x,p->cursor.y,false,0,false);
+    vga_text_hw_panic_present(p->cells);
 }
 
 /** @brief Encode xterm navigation and function keys for either console backend.

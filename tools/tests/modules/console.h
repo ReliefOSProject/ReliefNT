@@ -25,6 +25,7 @@ int vga_text_hw_leave(void) { return 0; }
 void vga_text_hw_present(const uint16_t *c,unsigned x,unsigned y,bool v,unsigned s,bool r)
 { (void)c;(void)x;(void)y;(void)v;(void)s;(void)r; }
 void vga_text_hw_panic(void) {}
+void vga_text_hw_panic_present(const uint16_t *cells) { (void)cells; }
 #endif
 #ifndef CONSOLE_TEST_REPLY
 void respond_string(uint32_t number, const char *bytes, size_t length)

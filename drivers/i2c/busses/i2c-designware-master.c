@@ -213,6 +213,33 @@ static bool i2c_dw_wait_complete(struct dw_i2c_dev *dev)
     return false;
 }
 
+static void i2c_dw_report_failure(struct dw_i2c_dev *dev, const char *stage,
+                                  unsigned int addr, int ret, ktime_t start,
+                                  bool transfer_started)
+{
+    unsigned long now = jiffies;
+    if (dev->next_transfer_diagnostic && time_before(now, dev->next_transfer_diagnostic))
+        return;
+    dev->next_transfer_diagnostic = now + HZ;
+
+    u32 status = 0, raw = 0, tx = 0, rx = 0, enabled = 0, abort = 0;
+    regmap_read(dev->map, DW_IC_STATUS, &status);
+    regmap_read(dev->map, DW_IC_RAW_INTR_STAT, &raw);
+    regmap_read(dev->map, DW_IC_TXFLR, &tx);
+    regmap_read(dev->map, DW_IC_RXFLR, &rx);
+    regmap_read(dev->map, DW_IC_ENABLE_STATUS, &enabled);
+    if (transfer_started)
+        abort = dev->abort_source;
+    if (raw & DW_IC_INTR_TX_ABRT)
+        regmap_read(dev->map, DW_IC_TX_ABRT_SOURCE, &abort);
+
+    dev_warn(dev->dev, "%s for I2C address 0x%02x failed: %d after %lld us, %s IRQ %d\n",
+             stage, addr, ret, (long long)ktime_us_delta(ktime_get(), start),
+             dev->flags & ACCESS_POLLING ? "polling" : "interrupt", dev->irq);
+    dev_warn(dev->dev, "status=%#x raw_intr=%#x enable=%#x tx_fifo=%u rx_fifo=%u abort=%#x\n",
+             status, raw, enabled, tx, rx, abort);
+}
+
 static int __i2c_dw_xfer(struct i2c_adapter *adap, struct i2c_msg *msgs, int num)
 {
     struct dw_i2c_dev *dev = i2c_get_adapdata(adap);
@@ -225,9 +252,12 @@ static int __i2c_dw_xfer(struct i2c_adapter *adap, struct i2c_msg *msgs, int num
         if (msgs[i].flags & ~(I2C_M_TEN | I2C_M_RD | I2C_M_RECV_LEN | I2C_M_DMA_SAFE))
             return -EOPNOTSUPP;
     }
+    ktime_t start = ktime_get();
     int ret = i2c_dw_wait_bus_not_busy(dev);
-    if (ret)
+    if (ret) {
+        i2c_dw_report_failure(dev, "wait for idle bus", msgs[0].addr, ret, start, false);
         return ret;
+    }
     u32 flags = dev->flags;
     if (irqs_disabled())
         dev->flags |= ACCESS_POLLING;
@@ -239,12 +269,26 @@ static int __i2c_dw_xfer(struct i2c_adapter *adap, struct i2c_msg *msgs, int num
     dev->abort_source = 0;
     dev->stop_seen = false;
     ret = i2c_dw_xfer_init(dev);
-    if (!ret && !i2c_dw_wait_complete(dev))
+    const char *stage = "prepare transfer";
+    if (!ret && !i2c_dw_wait_complete(dev)) {
+        stage = "wait for transfer completion";
         ret = -ETIMEDOUT;
+    }
     regmap_write(dev->map, DW_IC_INTR_MASK, 0);
     if (!(dev->flags & ACCESS_POLLING))
         synchronize_irq(dev->irq);
+    int transfer_error = ret ?: dev->msg_err;
+    if (!transfer_error && (dev->cmd_err & DW_IC_ERR_TX_ABRT)) {
+        stage = "transfer aborted";
+        transfer_error = i2c_dw_handle_tx_abort(dev);
+    } else if (!ret && dev->msg_err) {
+        stage = "process transfer";
+    }
+    if (transfer_error)
+        i2c_dw_report_failure(dev, stage, msgs[0].addr, transfer_error, start, true);
     int stopped = i2c_dw_disable(dev);
+    if (stopped && !transfer_error)
+        i2c_dw_report_failure(dev, "stop controller", msgs[0].addr, stopped, start, true);
     dev->status = STATUS_IDLE;
     dev->msgs = NULL;
     dev->flags = flags;

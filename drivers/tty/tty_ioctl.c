@@ -95,7 +95,11 @@ static int tty_flow(struct tty_struct *tty, unsigned int cmd)
     case TCION: {
         u8 ch = cmd == TCIOFF ? STOP_CHAR(tty) : START_CHAR(tty);
         if (ch && tty->ops->send_xchar) tty->ops->send_xchar(tty, ch);
-        else if (ch && tty->ops->write) return tty->ops->write(tty, &ch, 1) < 0 ? -EIO : 0;
+        else if (ch && tty->ops->write) {
+            ssize_t written = tty->ops->write(tty, &ch, 1);
+            if (written > 0 && tty->ops->flush_chars) tty->ops->flush_chars(tty);
+            return written < 0 ? -EIO : 0;
+        }
         return 0;
     }
     default: return -EINVAL;

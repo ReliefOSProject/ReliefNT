@@ -18,20 +18,25 @@ class ConsoleTests(unittest.TestCase):
                 "cjk_glyphs[] = {{0x4e2d, 2, {0xff}}, {0xfffd, 1, {0}}};\n"
             )
             binary = str(Path(tmp) / "edits")
-            subprocess.run(["clang", "-std=c11", "-g", "-O1", "-Wall", "-Wextra",
+            subprocess.run(["clang", "-D_GNU_SOURCE", "-std=c11", "-g", "-O1", "-Wall", "-Wextra",
                             "-Werror", "-ffunction-sections", "-fdata-sections",
                             "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
-                            "-Iinclude", "-Iinclude/uapi", f"-I{tmp}",
+                            "-mllvm", "-asan-globals=0",
+                            "-Itools/tests/host-include", "-Iinclude", "-Iinclude/uapi", f"-I{tmp}",
                             "-Idrivers/video/framebuffer", "-Wl,--gc-sections",
-                            "tools/tests/framebuffer_edit_test.c", "-o", binary],
+                            "tools/tests/framebuffer_edit_test.c",
+                            "tools/tests/host_spinlock_fixture.c", "-o", binary],
                            cwd=ROOT, check=True)
             for bpp in (24, 32):
                 subprocess.run([binary, str(bpp)], check=True, timeout=10)
-            command = ["clang", "-std=c11", "-g", "-O1", "-Wall", "-Wextra", "-Werror",
+            command = ["clang", "-D_GNU_SOURCE", "-std=c11", "-g", "-O1", "-Wall", "-Wextra", "-Werror",
                        "-ffunction-sections", "-fdata-sections", "-fsanitize=address,undefined",
-                       "-fno-sanitize-recover=all", "-Iinclude", "-Iinclude/uapi", f"-I{tmp}",
+                       "-fno-sanitize-recover=all", "-mllvm", "-asan-globals=0",
+                       "-Itools/tests/host-include",
+                       "-Iinclude", "-Iinclude/uapi", f"-I{tmp}",
                        "-Idrivers/video/framebuffer", "-Wl,--gc-sections",
-                       "tools/tests/console_equivalence_test.c", "-o", binary]
+                       "tools/tests/console_equivalence_test.c",
+                       "tools/tests/host_spinlock_fixture.c", "-o", binary]
             subprocess.run(command, cwd=ROOT, check=True)
             subprocess.run([binary], check=True, timeout=30)
 
@@ -41,8 +46,11 @@ class ConsoleTests(unittest.TestCase):
             subprocess.run([
                 "clang", "-std=c11", "-g", "-O1", "-Wall", "-Wextra", "-Werror",
                 "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
-                "-Iinclude", "-Iinclude/uapi", "-no-pie",
-                "tools/tests/serial_tx_test.c", "kernel/device/serial_tx.c", "-o", binary,
+                "-D__KERNEL__", "-mllvm", "-asan-globals=0",
+                "-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections",
+                "-Itools/tests/host-include", "-Iinclude", "-Iinclude/uapi", "-no-pie",
+                "tools/tests/serial_tx_test.c", "tools/tests/host_spinlock_fixture.c",
+                "lib/kfifo.c", "-o", binary,
             ], cwd=ROOT, check=True)
             subprocess.run([binary], check=True, timeout=10)
 

@@ -265,6 +265,7 @@ struct hid_driver {
     bool (*match)(struct hid_device *, bool);
     int (*probe)(struct hid_device *, const struct hid_device_id *);
     void (*remove)(struct hid_device *);
+    int (*reset_resume)(struct hid_device *);
     const struct hid_report_id *report_table;
     int (*raw_event)(struct hid_device *, struct hid_report *, u8 *, int);
     const struct hid_usage_id *usage_table;
@@ -336,6 +337,7 @@ s32 hid_snto32(u32 value, unsigned int n);
 u32 hid_field_extract(const struct hid_device *hdev, u8 *report, unsigned int offset, unsigned int n);
 int hid_input_report(struct hid_device *hdev, enum hid_report_type type, u8 *data, u32 size,
                      int interrupt);
+int hid_reset_resume(struct hid_device *hdev);
 int hid_report_raw_event(struct hid_device *hdev, enum hid_report_type type, u8 *data, u32 size,
                          int interrupt);
 int hid_connect(struct hid_device *hdev, unsigned int mask);

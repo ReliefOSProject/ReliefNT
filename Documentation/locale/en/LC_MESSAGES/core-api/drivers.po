@@ -285,6 +285,25 @@ msgstr ""
 "forced unloading does not bypass these references, and a module's static "
 "storage must not be used directly as contiguous DMA memory."
 
+msgid "I²C 触摸板"
+msgstr "I²C Touchpads"
+
+msgid ""
+"HID over I²C 设备意外重置或输入传输失败时，驱动清除旧触点与按键，重新设置 多点触控模式。恢复期间暂停派发触点，配置失败时最多尝试五次，两次尝试之间 "
+"的等待从 100 毫秒逐步增加至 800 毫秒。"
+msgstr ""
+"After an unexpected HID over I²C device reset or a failed input transfer, the driver clears "
+"stale contacts and button state and reconfigures multitouch mode. It pauses contact reporting "
+"during recovery and makes up to five configuration attempts, with delays increasing from "
+"100 to 800 milliseconds between attempts."
+
+msgid ""
+"初始化失败会记录读取描述符、发送重置命令、等待中断或设置输入模式的阶段。 DesignWare 控制器的传输故障日志记录耗时、FIFO、原始中断和硬件中止状态。"
+msgstr ""
+"If initialization fails, the driver logs the failing stage: reading the descriptor, sending the reset "
+"command, waiting for an interrupt, or configuring the input mode. DesignWare controller transfer "
+"failure logs include elapsed time, FIFO information, raw interrupt status, and hardware abort status."
+
 msgid "磁盘与显示"
 msgstr "Disks and display"
 

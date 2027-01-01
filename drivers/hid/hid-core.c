@@ -603,6 +603,19 @@ out:
 }
 EXPORT_SYMBOL_GPL(hid_input_report);
 
+/* Reinitialize the bound driver after a transport reset in sleepable context. */
+int hid_reset_resume(struct hid_device *hid)
+{
+    int ret = 0;
+
+    down(&hid->driver_input_lock);
+    if (hid->driver && hid->driver->reset_resume)
+        ret = hid->driver->reset_resume(hid);
+    up(&hid->driver_input_lock);
+    return ret;
+}
+EXPORT_SYMBOL_GPL(hid_reset_resume);
+
 int hid_hw_raw_request(struct hid_device *hid, unsigned char id, u8 *buf, size_t len,
                         unsigned char type, enum hid_class_request req)
 {

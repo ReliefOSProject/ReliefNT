@@ -18,13 +18,13 @@ Legacy 启动没有可用 framebuffer 时，会自动尝试同一个完整 VGA �
 规则内处理。进入用户态后内核诊断继续写日志和串口，不覆盖用户屏幕。
 
 ``drivers/video/vga/text_mode.c`` 独占兼容后端的文本显存、字体平面、VGA/DAC
-寄存器和硬件光标访问。图形恢复调用现有后端模式设置接口，不修改 framebuffer
-TTY 的渲染器与 ANSI 解析器。每次恢复使用当前 framebuffer 描述符，允许用户态
-在 KD_GRAPHICS 之前先设置模式；下一个文本呈现会收回被提前模式设置改变的扫描输出。
+寄存器和硬件光标访问。Bochs DRM 与文本后端通过同一扫描输出锁协调模式切换。
+文本模式保留 DRM 配置的几何尺寸、偏移和显存内容。进入 KD_GRAPHICS 时恢复最近的
+Bochs 图形扫描输出，期间的 DRM 模式设置也会保留给下一次图形切换。
 
 Linux VT 控制流程在提交所有权之前调用可失败的 VGA 硬件准备函数。失败保持
 原 VT/KD 状态；默认 framebuffer 路线不进入这个分支。固定 VT 的 winsize 为
-80×25，普通 Unix98 PTY 的尺寸规则不变。终端查询通过 ``pty_vt_reply`` 直接
+80×25，普通 Unix98 PTY 的尺寸规则不变。终端查询通过 ``respond_string``
 进入对应 VT 输入环，不走规范模式、信号转换或回显。
 
 设备和降级

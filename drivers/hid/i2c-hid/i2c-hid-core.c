@@ -8,6 +8,7 @@
 #include <linux/sprintf.h>
 #include <linux/string.h>
 #include <linux/unaligned.h>
+#include <linux/workqueue.h>
 #include "i2c-hid.h"
 
 enum i2c_hid_opcode {
@@ -20,6 +21,8 @@ enum i2c_hid_opcode {
 #define I2C_HID_RESET_PENDING 1
 #define I2C_HID_PWR_ON 0
 #define I2C_HID_PWR_SLEEP 1
+#define I2C_HID_RECOVERY_ATTEMPTS 5
+#define I2C_HID_RECOVERY_DELAY_MS 100
 
 struct i2c_hid_desc {
     __le16 wHIDDescLength, bcdVersion;
@@ -42,6 +45,11 @@ struct i2c_hid {
     unsigned long flags;
     struct completion wait;
     struct mutex reset_lock;
+    /* Serialize input delivery and recovery. RESET ACK reads never take reset_lock. */
+    struct mutex input_lock;
+    struct delayed_work recovery_work;
+    unsigned int recovery_attempts;
+    bool ready, recovering;
     struct i2chid_ops *ops;
 };
 
@@ -114,38 +122,79 @@ static int i2c_hid_set_power(struct i2c_hid *ihid, int state)
 
 static int i2c_hid_hwreset(struct i2c_hid *ihid)
 {
+    struct device *dev = &ihid->client->dev;
     u8 cmd[4];
     int ret = i2c_hid_set_power(ihid, I2C_HID_PWR_ON);
     if (ret)
-        return ret;
+        return dev_err_probe(dev, ret, "SET_POWER before RESET failed\n");
     reinit_completion(&ihid->wait);
     set_bit(I2C_HID_RESET_PENDING, &ihid->flags);
     unsigned int n = i2c_hid_encode(ihid, cmd, I2C_HID_RESET, 0, 0);
     ret = i2c_hid_xfer(ihid, cmd, n, NULL, 0);
-    if (!ret && !wait_for_completion_timeout(&ihid->wait, msecs_to_jiffies(1000)))
-        ret = -ETIMEDOUT;
+    if (ret)
+        dev_err_probe(dev, ret, "RESET command transfer failed\n");
+    else if (!wait_for_completion_timeout(&ihid->wait, msecs_to_jiffies(1000)))
+        ret = dev_err_probe(dev, -ETIMEDOUT, "no RESET completion IRQ within 1000 ms\n");
     if (ret) {
         clear_bit(I2C_HID_RESET_PENDING, &ihid->flags);
         i2c_hid_set_power(ihid, I2C_HID_PWR_SLEEP);
         return ret;
     }
-    return i2c_hid_set_power(ihid, I2C_HID_PWR_ON);
+    ret = i2c_hid_set_power(ihid, I2C_HID_PWR_ON);
+    return ret ? dev_err_probe(dev, ret, "SET_POWER after RESET failed\n") : 0;
+}
+
+static void i2c_hid_recover(struct work_struct *work)
+{
+    struct i2c_hid *ihid = container_of(to_delayed_work(work), struct i2c_hid, recovery_work);
+
+    mutex_lock(&ihid->input_lock);
+    if (!ihid->ready)
+        goto out;
+
+    int ret = hid_reset_resume(ihid->hid);
+    if (ret && ++ihid->recovery_attempts < I2C_HID_RECOVERY_ATTEMPTS) {
+        unsigned int delay = I2C_HID_RECOVERY_DELAY_MS << (ihid->recovery_attempts - 1);
+        schedule_delayed_work(&ihid->recovery_work, msecs_to_jiffies(delay));
+    } else {
+        if (ret)
+            dev_warn(&ihid->client->dev, "reset recovery failed after %u attempts: %d\n",
+                     ihid->recovery_attempts, ret);
+        ihid->recovering = false;
+    }
+out:
+    mutex_unlock(&ihid->input_lock);
+}
+
+static void i2c_hid_start_recovery(struct i2c_hid *ihid, unsigned int delay)
+{
+    if (!ihid->ready || ihid->recovering)
+        return;
+    ihid->recovering = true;
+    ihid->recovery_attempts = 0;
+    schedule_delayed_work(&ihid->recovery_work, msecs_to_jiffies(delay));
 }
 
 static int i2c_hid_get_input(struct i2c_hid *ihid)
 {
     int ret = i2c_hid_xfer(ihid, NULL, 0, ihid->inbuf, ihid->bufsize);
-    if (ret)
+    if (ret) {
+        if (test_bit(I2C_HID_STARTED, &ihid->flags) &&
+            !test_bit(I2C_HID_RESET_PENDING, &ihid->flags))
+            i2c_hid_start_recovery(ihid, I2C_HID_RECOVERY_DELAY_MS);
         return ret;
+    }
     unsigned int n = get_unaligned_le16(ihid->inbuf);
     if (!n) {
         if (test_and_clear_bit(I2C_HID_RESET_PENDING, &ihid->flags))
             complete(&ihid->wait);
+        else
+            i2c_hid_start_recovery(ihid, 0);
         return 0;
     }
     if (n < 3 || n > ihid->bufsize)
         return -EPROTO;
-    if (test_bit(I2C_HID_STARTED, &ihid->flags))
+    if (!ihid->recovering && test_bit(I2C_HID_STARTED, &ihid->flags))
         return hid_input_report(ihid->hid, HID_INPUT_REPORT, ihid->inbuf + 2, n - 2, 1);
     return 0;
 }
@@ -154,7 +203,9 @@ static irqreturn_t i2c_hid_irq(int irq, void *data)
 {
     (void)irq;
     struct i2c_hid *ihid = data;
+    mutex_lock(&ihid->input_lock);
     i2c_hid_get_input(ihid);
+    mutex_unlock(&ihid->input_lock);
     return IRQ_HANDLED;
 }
 
@@ -246,8 +297,11 @@ static int i2c_hid_parse(struct hid_device *hid)
         return -ENOMEM;
     mutex_lock(&ihid->reset_lock);
     int ret = i2c_hid_hwreset(ihid);
-    if (!ret)
+    if (!ret) {
         ret = i2c_hid_read_register(ihid, le16_to_cpu(ihid->hdesc.wReportDescRegister), desc, size);
+        if (ret)
+            dev_err_probe(&ihid->client->dev, ret, "report descriptor transfer failed\n");
+    }
     mutex_unlock(&ihid->reset_lock);
     if (!ret)
         ret = hid_parse_report(hid, desc, size);
@@ -291,14 +345,18 @@ int i2c_hid_core_probe(struct i2c_client *client, struct i2chid_ops *ops,
     ihid->client = client;
     ihid->wHIDDescRegister = hid_descriptor_address;
     mutex_init(&ihid->reset_lock);
+    mutex_init(&ihid->input_lock);
     init_completion(&ihid->wait);
+    INIT_DELAYED_WORK(&ihid->recovery_work, i2c_hid_recover);
     i2c_set_clientdata(client, ihid);
     int ret = ops->power_up ? ops->power_up(ops) : 0;
     if (ret)
         return ret;
     ret = i2c_hid_fetch_hid_descriptor(ihid);
-    if (ret)
+    if (ret) {
+        dev_err_probe(dev, ret, "HID descriptor read or validation failed\n");
         goto power_down;
+    }
     ihid->inbuf = devm_kmalloc(dev, ihid->bufsize, GFP_KERNEL);
     if (!ihid->inbuf) {
         ret = -ENOMEM;
@@ -327,8 +385,12 @@ int i2c_hid_core_probe(struct i2c_client *client, struct i2chid_ops *ops,
     if (ret)
         goto destroy;
     ret = hid_add_device(hid);
-    if (!ret)
+    if (!ret) {
+        mutex_lock(&ihid->input_lock);
+        ihid->ready = true;
+        mutex_unlock(&ihid->input_lock);
         return 0;
+    }
     devm_free_irq(dev, client->irq, ihid);
 destroy:
     hid_destroy_device(hid);
@@ -339,10 +401,21 @@ power_down:
 }
 EXPORT_SYMBOL_GPL(i2c_hid_core_probe);
 
+/* Quiesce recovery after the IRQ has been stopped and before destroying HID. */
+static void i2c_hid_cancel_recovery(struct i2c_hid *ihid)
+{
+    mutex_lock(&ihid->input_lock);
+    ihid->ready = false;
+    ihid->recovering = false;
+    mutex_unlock(&ihid->input_lock);
+    cancel_delayed_work_sync(&ihid->recovery_work);
+}
+
 void i2c_hid_core_remove(struct i2c_client *client)
 {
     struct i2c_hid *ihid = i2c_get_clientdata(client);
     devm_free_irq(&client->dev, client->irq, ihid);
+    i2c_hid_cancel_recovery(ihid);
     hid_destroy_device(ihid->hid);
     if (ihid->ops->power_down)
         ihid->ops->power_down(ihid->ops);
@@ -353,6 +426,7 @@ void i2c_hid_core_shutdown(struct i2c_client *client)
 {
     struct i2c_hid *ihid = i2c_get_clientdata(client);
     disable_irq(client->irq);
+    i2c_hid_cancel_recovery(ihid);
     mutex_lock(&ihid->reset_lock);
     i2c_hid_set_power(ihid, I2C_HID_PWR_SLEEP);
     mutex_unlock(&ihid->reset_lock);

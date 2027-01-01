@@ -3,3 +3,11 @@ config PM
     def_bool y
     help
       Provide the device power management core, runtime PM and PM domains.
+
+config SUSPEND
+    bool "Suspend to idle"
+    depends on PM
+    default y
+    help
+      Expose the Linux system suspend interface for suspend-to-idle.
+      User tasks stop running until input or a firmware event wakes the system.

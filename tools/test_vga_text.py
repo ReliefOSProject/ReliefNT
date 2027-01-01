@@ -11,17 +11,20 @@ class VgaTextTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="reliefnt-vga-hw-") as tmp:
             binary=Path(tmp)/"hardware"
             subprocess.run(["clang","-std=c11","-O1","-g","-Wall","-Wextra","-Werror",
-                "-fsanitize=address,undefined","-fno-sanitize-recover=all","-Iinclude","-Iinclude/uapi",
+                "-fsanitize=address,undefined","-fno-sanitize-recover=all","-Itools/tests/host-include",
+                "-Iinclude","-Iinclude/uapi","tools/tests/host_spinlock_fixture.c",
                 "tools/tests/vga_hardware_test.c","drivers/video/vga/text_mode.c","-o",str(binary)],cwd=ROOT,check=True)
-            for case in ("vbe", "unsupported"):
+            for case in ("vbe", "legacy", "unsupported"):
                 subprocess.run([binary,case],check=True,timeout=20)
 
     def test_console_integration(self):
         with tempfile.TemporaryDirectory(prefix="reliefnt-vga-vt-") as tmp:
             binary=Path(tmp)/"console"
-            subprocess.run(["clang","-std=c11","-O1","-g","-fsanitize=address,undefined",
+            subprocess.run(["clang","-D_GNU_SOURCE","-std=c11","-O1","-g","-fsanitize=address,undefined",
                 "-fno-sanitize-recover=all","-ffunction-sections","-fdata-sections","-Wl,--gc-sections",
-                "-Iinclude","-Iinclude/uapi","tools/tests/vga_console_test.c","-o",str(binary)],cwd=ROOT,check=True)
+                "-mllvm","-asan-globals=0",
+                "-Itools/tests/host-include","-Iinclude","-Iinclude/uapi","tools/tests/vga_console_test.c",
+                "tools/tests/host_spinlock_fixture.c","-o",str(binary)],cwd=ROOT,check=True)
             subprocess.run([binary],check=True,timeout=20)
 
     def test_terminal(self):

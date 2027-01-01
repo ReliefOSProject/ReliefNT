@@ -54,6 +54,11 @@ static struct hid_device hid = {.driver_data = &client};
 static u8 input[19];
 static bool acknowledge_reset;
 static unsigned int reports;
+static bool input_locked, recovery_queued;
+static unsigned long recovery_delay;
+static unsigned int recovery_calls, recovery_warnings;
+static int recovery_error;
+struct workqueue_struct *system_wq;
 
 #define WRITE(bytes) {.out = bytes, .out_len = sizeof(bytes)}
 #define READ(bytes) {.in = bytes, .in_len = sizeof(bytes)}
@@ -84,8 +89,63 @@ int i2c_transfer(struct i2c_adapter *bus, struct i2c_msg *msgs, int count)
 void *kernel_malloc(size_t size) { return malloc(size); }
 void kernel_free(void *ptr) { free(ptr); }
 
-void mutex_lock(struct mutex *lock) { assert(lock == &transport.reset_lock); }
-void mutex_unlock(struct mutex *lock) { assert(lock == &transport.reset_lock); }
+void mutex_lock(struct mutex *lock)
+{
+    if (lock == &transport.input_lock) {
+        assert(!input_locked);
+        input_locked = true;
+    } else {
+        assert(lock == &transport.reset_lock);
+    }
+}
+
+void mutex_unlock(struct mutex *lock)
+{
+    if (lock == &transport.input_lock) {
+        assert(input_locked);
+        input_locked = false;
+    } else {
+        assert(lock == &transport.reset_lock);
+    }
+}
+
+bool queue_delayed_work_on(int cpu, struct workqueue_struct *wq, struct delayed_work *work,
+                           unsigned long delay)
+{
+    assert(cpu == WORK_CPU_UNBOUND && wq == system_wq);
+    assert(work == &transport.recovery_work && input_locked && !recovery_queued);
+    recovery_queued = true;
+    recovery_delay = delay;
+    return true;
+}
+
+bool cancel_delayed_work_sync(struct delayed_work *work)
+{
+    assert(work == &transport.recovery_work && !input_locked);
+    bool pending = recovery_queued;
+    recovery_queued = false;
+    return pending;
+}
+
+int hid_reset_resume(struct hid_device *device)
+{
+    assert(device == &hid && input_locked);
+    ++recovery_calls;
+    return recovery_error;
+}
+
+int dev_err_probe(const struct device *dev, int err, const char *fmt, ...)
+{
+    assert(dev == &client.dev && fmt && err < 0);
+    return err;
+}
+
+void _dev_warn(const struct device *dev, const char *fmt, ...)
+{
+    assert(dev == &client.dev && strstr(fmt, "reset recovery failed"));
+    ++recovery_warnings;
+}
+
 void msleep(unsigned int ms) { assert(ms == 60); }
 void complete(struct completion *done) { ++done->done; }
 
@@ -175,6 +235,58 @@ static void check_feature_and_input_reports(void)
     assert(!remaining);
 }
 
+static void run_recovery(unsigned int delay)
+{
+    assert(recovery_queued && recovery_delay == msecs_to_jiffies(delay));
+    recovery_queued = false;
+    i2c_hid_recover(&transport.recovery_work.work);
+}
+
+static void check_runtime_recovery(void)
+{
+    static const u8 reset[sizeof(input)] = {0};
+    static const u8 report[sizeof(input)] = {5, 0, 5, 0xaa, 0x55};
+    static const struct transaction spontaneous[] = {
+        READ(reset), READ(reset), READ(report), READ(report),
+    };
+    static const struct transaction unplugged[] = {
+        {.in = report, .in_len = sizeof(report), .error = -ETIMEDOUT},
+        READ(reset),
+    };
+    unsigned int before = reports;
+    transport.ready = true;
+    assert(!i2c_hid_open(&hid));
+
+    SCRIPT(spontaneous);
+    assert(i2c_hid_irq(0, &transport) == IRQ_HANDLED);
+    assert(i2c_hid_irq(0, &transport) == IRQ_HANDLED);
+    assert(i2c_hid_irq(0, &transport) == IRQ_HANDLED && reports == before);
+    recovery_error = -ETIMEDOUT;
+    run_recovery(0);
+    assert(recovery_calls == 1 && transport.recovering);
+    recovery_error = 0;
+    run_recovery(100);
+    assert(recovery_calls == 2 && !transport.recovering && !recovery_queued);
+    assert(i2c_hid_irq(0, &transport) == IRQ_HANDLED && reports == before + 1);
+    assert(!remaining);
+
+    SCRIPT(unplugged);
+    assert(i2c_hid_irq(0, &transport) == IRQ_HANDLED);
+    recovery_error = -ETIMEDOUT;
+    run_recovery(100);
+    run_recovery(100);
+    run_recovery(200);
+    run_recovery(400);
+    run_recovery(800);
+    assert(recovery_calls == 7 && recovery_warnings == 1);
+    assert(!transport.recovering && !recovery_queued);
+
+    assert(i2c_hid_irq(0, &transport) == IRQ_HANDLED && recovery_queued);
+    i2c_hid_cancel_recovery(&transport);
+    assert(!transport.ready && !recovery_queued && !remaining);
+    i2c_hid_close(&hid);
+}
+
 int main(void)
 {
     transport = (struct i2c_hid){
@@ -183,5 +295,6 @@ int main(void)
     i2c_set_clientdata(&client, &transport);
     check_reset_and_descriptor();
     check_feature_and_input_reports();
-    puts("I2C HID descriptor, reset, feature transfer and IRQ input passed");
+    check_runtime_recovery();
+    puts("I2C HID descriptor, reset, feature transfer, IRQ input and recovery passed");
 }

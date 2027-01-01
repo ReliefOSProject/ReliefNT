@@ -303,6 +303,7 @@ size_t n_tty_receive_buf2(struct tty_struct *tty, const u8 *cp, const u8 *fp, si
         spin_unlock_irqrestore(&ldata->read_lock, flags);
         if (!eof && !(term->c_lflag & EXTPROC)) echo_char(tty, c, false);
     }
+    if (i && tty->ops->flush_chars) tty->ops->flush_chars(tty);
     if (i && readable(tty)) wake_up_interruptible_poll(&tty->read_wait, POLLIN | POLLRDNORM);
     return i;
 }
@@ -441,6 +442,7 @@ ssize_t n_tty_write(struct tty_struct *tty, struct file *file, struct iov_iter *
             done += n;
         } else {
             if (file->f_flags & O_NONBLOCK) return done ? (ssize_t)done : -EAGAIN;
+            if (done && tty->ops->flush_chars) tty->ops->flush_chars(tty);
             int rc = wait_event_interruptible(tty->write_wait,
                 tty_write_room(tty) >= need || test_bit(TTY_HUPPED, &tty->flags) ||
                 test_bit(TTY_OTHER_CLOSED, &tty->flags));

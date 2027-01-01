@@ -27,10 +27,16 @@ static void native_machine_power_off(void)
     stop_this_cpu(NULL);
 }
 
+/** @brief Pulse the 8042 reset line only after its input buffer clears. */
 static void kbd_reboot(void)
 {
+    if (reboot_type != BOOT_KBD && !acpi_legacy_8042_present()) return;
     for (unsigned int attempt = 0; attempt < 10; ++attempt) {
-        for (unsigned int n = 0; n < 65536 && (inb(0x64) & 2); ++n) cpu_relax();
+        unsigned int remaining = 65536;
+        while (inb(0x64) & 2) {
+            if (!--remaining) return;
+            cpu_relax();
+        }
         outb(0xfe, 0x64);
         udelay(50);
     }
@@ -55,7 +61,8 @@ static void native_machine_emergency_restart(void)
     if (reboot_type != BOOT_TRIPLE) {
         kbd_reboot();
         if (reboot_type == BOOT_ACPI) acpi_reboot();
-        if (reboot_type == BOOT_CF9_SAFE) cf9_reboot();
+        if (reboot_type == BOOT_CF9_SAFE || (reboot_default && reboot_type == BOOT_ACPI))
+            cf9_reboot();
     }
     /* No usable firmware or chipset reset. An empty IDT forces a triple fault. */
     __asm__ volatile("lidt %0; int3" : : "m"(empty_idt) : "memory");

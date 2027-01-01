@@ -2,6 +2,7 @@
 #include <asm/processor.h>
 #include <reliefnt/console.h>
 #include <linux/semaphore.h>
+#include <linux/suspend.h>
 #include <linux/delay.h>
 #include <linux/ktime.h>
 #include <linux/jiffies.h>
@@ -287,7 +288,9 @@ static irqreturn_t acpi_irq(int irq, void *data)
 {
     (void)irq;
     struct acpi_irq *entry = data;
-    return entry->function(entry->context) == UACPI_INTERRUPT_HANDLED ? IRQ_HANDLED : IRQ_NONE;
+    if (entry->function(entry->context) != UACPI_INTERRUPT_HANDLED) return IRQ_NONE;
+    pm_system_wakeup();
+    return IRQ_HANDLED;
 }
 
 uacpi_status uacpi_kernel_install_interrupt_handler(uacpi_u32 irq, uacpi_interrupt_handler handler,

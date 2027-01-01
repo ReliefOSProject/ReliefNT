@@ -56,6 +56,10 @@ static int serial_link_irq_chain(struct uart_8250_port *up)
     struct irq_info *info;
     unsigned long flags;
     mutex_lock(&irq_mutex);
+    if (!list_empty(&up->list)) {
+        mutex_unlock(&irq_mutex);
+        return 0;
+    }
     list_for_each_entry(info, &irq_list, node) {
         if (info->irq == up->port.irq) goto link;
     }
@@ -85,6 +89,7 @@ static void serial_unlink_irq_chain(struct uart_8250_port *up)
 {
     struct irq_info *info;
     mutex_lock(&irq_mutex);
+    if (list_empty(&up->list)) goto out;
     list_for_each_entry(info, &irq_list, node) {
         if (info->irq != up->port.irq) continue;
         unsigned long flags;
@@ -99,6 +104,7 @@ static void serial_unlink_irq_chain(struct uart_8250_port *up)
         }
         break;
     }
+out:
     mutex_unlock(&irq_mutex);
 }
 
@@ -106,6 +112,12 @@ static void serial8250_timeout(struct timer_list *timer)
 {
     struct uart_8250_port *up = from_timer(up, timer, timer);
     up->port.handle_irq(&up->port);
+    if (serial8250_console_tx_owned(up)) {
+        /* The ISA IRQ normally drains the queue. Keep polling available on
+         * firmware that omits or misroutes serial interrupts. */
+        mod_timer(&up->timer, jiffies + 1);
+        return;
+    }
     mod_timer(&up->timer, jiffies + uart_poll_timeout(&up->port));
 }
 
@@ -123,6 +135,7 @@ static int univ8250_setup_irq(struct uart_8250_port *up)
 
 static void univ8250_release_irq(struct uart_8250_port *up)
 {
+    if (serial8250_console_tx_owned(up)) return;
     timer_delete_sync(&up->timer);
     if (up->port.irq) serial_unlink_irq_chain(up);
 }
@@ -174,6 +187,12 @@ static int serial8250_find_match_or_unused(const struct uart_port *port)
 static void serial8250_remove_one_port(struct uart_8250_port *up)
 {
     if (uart_console_registered(&up->port)) unregister_console(up->port.cons);
+    bool console_tx = serial8250_console_tx_owned(up);
+    if (console_tx) {
+        serial8250_console_tx_disable(up);
+        timer_shutdown_sync(&up->timer);
+        if (up->port.irq) serial_unlink_irq_chain(up);
+    }
     uart_remove_one_port(&serial8250_reg, &up->port);
     timer_shutdown_sync(&up->timer);
 }
@@ -197,6 +216,13 @@ int serial8250_register_8250_port(const struct uart_8250_port *template)
     int rc = uart_add_one_port(&serial8250_reg, &up->port);
     if (rc) { line = rc; goto out; }
     if (uart_console(&up->port)) register_console(up->port.cons);
+    if (uart_console_registered(&up->port) && up->ops == &univ8250_driver_ops &&
+        up->port.iotype == UPIO_PORT && up->port.iobase == 0x3f8 &&
+        !template->port.handle_irq) {
+        bool routed = up->port.irq && !serial_link_irq_chain(up);
+        serial8250_console_tx_enable(up, routed);
+        mod_timer(&up->timer, jiffies + 1);
+    }
 out:
     mutex_unlock(&serial_mutex);
     return line;

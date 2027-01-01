@@ -11,6 +11,7 @@
 #include <linux/rculist.h>
 #include <linux/sprintf.h>
 #include <linux/string.h>
+#include <linux/suspend.h>
 #include "input.h"
 
 #define INPUT_FIRST_DYNAMIC_DEV 256
@@ -513,6 +514,9 @@ void input_handle_event(struct input_dev *dev, unsigned type, unsigned code, int
         break;
     default: return;
     }
+    if ((type == EV_KEY && value == 1 && code < BTN_MISC) ||
+        (type == EV_SW && code == SW_LID && !value))
+        pm_system_wakeup();
     if (output && dev->event) dev->event(dev, type, code, value);
     if (!dev->vals) return;
     dev->vals[dev->num_vals++] = (struct input_value){type, code, value};

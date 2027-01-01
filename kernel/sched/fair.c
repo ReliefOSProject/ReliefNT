@@ -2,6 +2,7 @@
 #include <reliefnt/arch.h>
 #include <reliefnt/cgroup.h>
 #include <linux/acpi_pmtmr.h>
+#include <linux/suspend.h>
 
 uint32_t fair_active_tasks[SMP_MAX_CPUS];
 uint64_t *fair_candidates;
@@ -350,6 +351,7 @@ static struct task_struct *fair_pick_cpu(uint32_t cpu)
 /** @copydoc fair_select */
 struct task_struct *fair_select(uint32_t cpu, uint64_t *refill)
 {
+    if (pm_system_userspace_frozen()) return NULL;
     fair_sync(refill);
     struct task_struct *task = pick_next_task_rt(cpu, refill);
     if (task) return task;

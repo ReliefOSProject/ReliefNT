@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 */
+#include <asm/acpi.h>
 #include <linux/acpi.h>
 #include <linux/err.h>
 #include <linux/export.h>
@@ -6,9 +7,11 @@
 #include <linux/irqflags.h>
 #include <linux/kernel.h>
 #include <linux/reboot.h>
+#include <acpi/uacpi.h>
 #include <uacpi/event.h>
 #include <uacpi/kernel_api.h>
 #include <uacpi/sleep.h>
+#include <uacpi/tables.h>
 #include "internal.h"
 
 acpi_status acpi_get_sleep_type_data(u8 state, u8 *type_a, u8 *type_b)
@@ -66,6 +69,56 @@ void acpi_os_wait_events_complete(void)
 {
     uacpi_kernel_wait_for_work_completion();
 }
+
+#ifdef CONFIG_SUSPEND
+/** @brief Handled fixed events are reported to system PM by the SCI wrapper. */
+static uacpi_interrupt_ret s2idle_fixed_event(uacpi_handle data)
+{
+    (void)data;
+    return UACPI_INTERRUPT_HANDLED;
+}
+
+/** @copydoc acpi_s2idle_prepare */
+unsigned int acpi_s2idle_prepare(void)
+{
+    struct acpi_fadt *fadt;
+    if (!acpi_bus_initialized() || uacpi_table_fadt(&fadt) != UACPI_STATUS_OK ||
+        (fadt->flags & ACPI_HW_REDUCED_ACPI)) return 0;
+
+    static const struct {
+        uacpi_fixed_event event;
+        u32 control_method;
+    } buttons[] = {
+        { UACPI_FIXED_EVENT_POWER_BUTTON, ACPI_PWR_BUTTON },
+        { UACPI_FIXED_EVENT_SLEEP_BUTTON, ACPI_SLP_BUTTON },
+    };
+    unsigned int installed = 0;
+    /* The machine remains in S0. Keep runtime GPEs live so the SCI can
+     * dispatch embedded-controller and control-method button events. */
+    for (unsigned int i = 0; i < ARRAY_SIZE(buttons); ++i) {
+        if (fadt->flags & buttons[i].control_method) continue;
+        uacpi_event_info info;
+        if (uacpi_fixed_event_info(buttons[i].event, &info) != UACPI_STATUS_OK ||
+            (info & UACPI_EVENT_INFO_HAS_HANDLER)) continue;
+        if (uacpi_clear_fixed_event(buttons[i].event) != UACPI_STATUS_OK) continue;
+        uacpi_status rc = uacpi_install_fixed_event_handler(buttons[i].event,
+                                                           s2idle_fixed_event, NULL);
+        if (rc == UACPI_STATUS_OK) installed |= 1u << buttons[i].event;
+    }
+    return installed;
+}
+
+/** @copydoc acpi_s2idle_restore */
+void acpi_s2idle_restore(unsigned int events)
+{
+    for (unsigned int event = UACPI_FIXED_EVENT_TIMER_STATUS; event <= UACPI_FIXED_EVENT_MAX; ++event) {
+        if (!(events & (1u << event))) continue;
+        uacpi_status rc = uacpi_uninstall_fixed_event_handler(event);
+        if (rc != UACPI_STATUS_OK)
+            pr_warn("ACPI: could not restore fixed event %u (%u)\n", event, rc);
+    }
+}
+#endif
 
 static int acpi_power_off_prepare(struct sys_off_data *data)
 {

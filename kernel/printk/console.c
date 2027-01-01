@@ -3,6 +3,7 @@
 #include <linux/errno.h>
 #include <linux/mutex.h>
 #include <linux/jiffies.h>
+#include <linux/sprintf.h>
 #include <linux/spinlock.h>
 #include <linux/string.h>
 #include <linux/workqueue.h>
@@ -20,7 +21,7 @@ static struct console_record {
     char data[PRINTK_CONSOLE_LINE_MAX];
 } records[CONSOLE_RECORDS];
 static u64 first_seq, next_seq;
-static unsigned int dropped;
+static unsigned int dropped, serial_dropped;
 static DEFINE_SPINLOCK(record_lock);
 static DEFINE_SPINLOCK(console_lock);
 HLIST_HEAD(console_list);
@@ -263,8 +264,16 @@ static bool console_flush_one(void)
     }
     record = records[first_seq++ % CONSOLE_RECORDS];
     unsigned int lost = dropped;
+    unsigned int serial_lost = serial_dropped;
     dropped = 0;
+    serial_dropped = 0;
     spin_unlock(&record_lock);
+    if (serial_lost) {
+        char message[72];
+        int count = snprintf(message, sizeof(message),
+                             "[printk] console queue full, dropped %u records\n", serial_lost);
+        console_emit(message, (unsigned int)count, 0, PRINTK_CONSOLE_SERIAL);
+    }
     console_emit(record.data, record.len, lost, record.targets);
     spin_unlock_irqrestore(&console_lock, flags);
     return true;
@@ -311,7 +320,8 @@ void printk_console_write(const char *text, size_t length, bool important,
     spin_lock_irqsave(&record_lock, flags);
     if (length > sizeof(records[0].data) ||
         next_seq - first_seq >= CONSOLE_RECORDS - (important ? 0 : CONSOLE_RESERVE)) {
-        ++dropped;
+        if (dropped != ~0u) ++dropped;
+        if ((targets & PRINTK_CONSOLE_SERIAL) && serial_dropped != ~0u) ++serial_dropped;
         spin_unlock_irqrestore(&record_lock, flags);
         return;
     }

@@ -101,8 +101,13 @@ static void con_cleanup(struct tty_struct *tty)
 static ssize_t con_write(struct tty_struct *tty, const u8 *bytes, size_t len)
 {
     if (tty->flow.stopped || tty->flow.tco_stopped) return 0;
-    console_vt_write(tty->index + 1, (const char *)bytes, len);
+    console_vt_append(tty->index + 1, (const char *)bytes, len);
     return len;
+}
+
+static void con_flush_chars(struct tty_struct *tty)
+{
+    console_vt_flush(tty->index + 1);
 }
 
 static unsigned int con_write_room(struct tty_struct *tty)
@@ -121,7 +126,8 @@ void respond_string(uint32_t number, const char *bytes, size_t len)
 
 static const struct tty_operations con_ops = {
     .install = con_install, .open = con_open, .close = con_close, .cleanup = con_cleanup,
-    .write = con_write, .write_room = con_write_room, .ioctl = vt_ioctl,
+    .write = con_write, .flush_chars = con_flush_chars,
+    .write_room = con_write_room, .ioctl = vt_ioctl,
     .resize = tty_do_resize, .start = tty_wakeup,
 };
 

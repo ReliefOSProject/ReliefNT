@@ -9,6 +9,7 @@
 #include "../../platform/firmware_internal.h"
 
 static const struct acpi_table_rsdp *acpi_root_rsdp;
+static bool legacy_8042_present = true;
 /** @brief Borrowed boot map while the loader's physical identity map is active. */
 static const struct boot_info *acpi_early_boot;
 #define ACPI_RESOURCE_MAX 4096u
@@ -556,5 +557,15 @@ void acpi_boot_table_init(const struct boot_info *boot)
         acpi_root_rsdp = acpi_scan_rsdp();
     const struct acpi_table_header *fadt = acpi_root_rsdp ?
         acpi_find_table(acpi_root_rsdp, ACPI_SIG_FADT) : NULL;
+    const u8 *bytes = (const u8 *)fadt;
+    /* IA-PC Boot Architecture Flags starts at FADT byte 109 (ACPI 2.0). */
+    legacy_8042_present = !fadt || fadt->revision < 2 || fadt->length < 111 ||
+                          (bytes[109] & (1u << 1));
     acpi_pm_timer_init((const u8 *)fadt, fadt ? fadt->length : 0);
+}
+
+/** @copydoc acpi_legacy_8042_present */
+bool acpi_legacy_8042_present(void)
+{
+    return legacy_8042_present;
 }

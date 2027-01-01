@@ -74,6 +74,9 @@ static inline u16 serial_lsr_in(struct uart_8250_port *up)
 }
 void serial8250_clear_and_reinit_fifos(struct uart_8250_port *up);
 void serial8250_set_io_from_upio(struct uart_port *port);
+bool serial8250_console_tx_owned(struct uart_8250_port *up);
+void serial8250_console_tx_enable(struct uart_8250_port *up, bool routed);
+void serial8250_console_tx_disable(struct uart_8250_port *up);
 extern struct console early_serial8250_console;
 int early_serial8250_setup(struct earlycon_device *device, const char *options);
 #endif

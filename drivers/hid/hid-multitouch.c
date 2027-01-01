@@ -131,28 +131,31 @@ static int mt_prepare_report(struct hid_device *hid, struct hid_report *r)
 
 /* Read the complete feature before editing InputMode. Other nibbles may
  * contain DeviceIndex, switch state or vendor-defined configuration. */
-static int mt_set_modes(struct hid_device *hid)
+static int mt_set_modes(struct hid_device *hid, bool recovering)
 {
     struct mt_device *td = hid_get_drvdata(hid);
     struct hid_report *r;
     list_for_each_entry(r, &hid->report_enum[HID_FEATURE_REPORT].report_list, list) {
-        bool useful = false, write = false;
+        bool useful = false, input_mode = false, write = false;
         for (unsigned int i = 0; i < r->maxfield; i++)
             for (unsigned int j = 0; j < r->field[i]->report_count; j++) {
                 u32 usage = r->field[i]->usage[j].hid;
-                if (usage == HID_DG_CONTACTMAX || usage == HID_DG_BUTTONTYPE ||
-                    usage == HID_DG_INPUTMODE || usage == 0xff0000c5)
+                if (usage == HID_DG_INPUTMODE)
+                    input_mode = true;
+                if (usage == HID_DG_CONTACTMAX || usage == HID_DG_BUTTONTYPE || usage == 0xff0000c5)
                     useful = true;
             }
-        if (!useful)
+        if (!input_mode && (recovering || !useful))
             continue;
         u8 *buf = hid_alloc_report_buf(r, GFP_KERNEL);
         if (!buf)
             return -ENOMEM;
-        unsigned int len = hid_report_len(r);
+        /* raw_request always has a report number byte, even when it is zero. */
+        unsigned int len = hid_report_len(r) + !r->id;
         int got = hid_hw_raw_request(hid, r->id, buf, len, r->type, HID_REQ_GET_REPORT);
-        bool valid = got == (int)len && (!r->id || buf[0] == r->id);
-        u8 *data = buf + !!r->id;
+        bool valid = got == (int)len && buf[0] == r->id;
+        u8 *data = buf + 1;
+        int ret = 0;
         for (unsigned int i = 0; i < r->maxfield; i++) {
             struct hid_field *f = r->field[i];
             for (unsigned int j = 0; j < f->report_count; j++) {
@@ -162,18 +165,20 @@ static int mt_set_modes(struct hid_device *hid)
                 case HID_DG_CONTACTMAX:
                     if (!value)
                         value = f->logical_maximum;
-                    if (value <= MT_MAX_MAXCONTACT)
+                    if (!recovering && value <= MT_MAX_MAXCONTACT)
                         td->maxcontacts = value;
                     break;
                 case HID_DG_BUTTONTYPE:
-                    if (valid && value == MT_BUTTONTYPE_CLICKPAD)
+                    if (!recovering && valid && value == MT_BUTTONTYPE_CLICKPAD)
                         td->is_buttonpad = true;
                     break;
                 case HID_DG_INPUTMODE:
-                    if (!valid && (r->maxfield != 1 || f->report_count != 1))
+                    if (!valid && (r->maxfield != 1 || f->report_count != 1)) {
+                        /* Cannot modify a composite report without its other values. */
+                        ret = got < 0 ? got : -EPROTO;
                         break;
-                    if (r->id)
-                        buf[0] = r->id;
+                    }
+                    buf[0] = r->id;
                     value = td->touchpad ? MT_INPUTMODE_TOUCHPAD : MT_INPUTMODE_TOUCHSCREEN;
                     for (unsigned int b = 0; b < f->report_size; b++) {
                         u8 *byte = data + (pos + b) / 8;
@@ -188,7 +193,17 @@ static int mt_set_modes(struct hid_device *hid)
                 }
             }
         }
-        int ret = write ? hid_hw_raw_request(hid, r->id, buf, len, r->type, HID_REQ_SET_REPORT) : 0;
+        if (!ret && write) {
+            ret = hid_hw_raw_request(hid, r->id, buf, len, r->type, HID_REQ_SET_REPORT);
+            if (ret >= 0 && ret != (int)len)
+                ret = -EIO;
+            if (ret < 0 && !recovering)
+                dev_err(&hid->dev, "SET_REPORT 0x%02x for InputMode failed: %d\n", r->id, ret);
+        } else if (ret && !recovering) {
+            dev_warn(&hid->dev, "GET_REPORT 0x%02x for InputMode failed: %d\n", r->id, ret);
+            /* A device already in multitouch mode can still report input. */
+            ret = 0;
+        }
         kfree(buf);
         if (ret < 0)
             return ret;
@@ -375,6 +390,39 @@ static int mt_raw_event(struct hid_device *hid, struct hid_report *r, u8 *data, 
     return 0;
 }
 
+static void mt_reset_contacts(struct hid_device *hid)
+{
+    struct mt_device *td = hid_get_drvdata(hid);
+    struct hid_input *hi;
+
+    list_for_each_entry(hi, &hid->inputs, list) {
+        if (!hi->registered || !mt_application(hi->application))
+            continue;
+        struct hid_report *r;
+        list_for_each_entry(r, &hi->reports, hidinput_list) {
+            struct mt_report_data *rd = td->reports[r->id];
+            if (!rd || !rd->application)
+                continue;
+            struct mt_application *app = rd->application;
+            app->num_received = app->num_expected = app->buttons = 0;
+            app->have_scan = false;
+        }
+        struct input_dev *input = hi->input;
+        /* An empty frame releases slots through INPUT_MT_DROP_UNUSED. */
+        input_mt_sync_frame(input);
+        for (unsigned int i = 0; i < 8; ++i)
+            if (test_bit(BTN_LEFT + i, input->keybit))
+                input_report_key(input, BTN_LEFT + i, false);
+        input_sync(input);
+    }
+}
+
+static int mt_reset_resume(struct hid_device *hid)
+{
+    mt_reset_contacts(hid);
+    return mt_set_modes(hid, true);
+}
+
 static int mt_probe(struct hid_device *hid, const struct hid_device_id *id)
 {
     (void)id;
@@ -396,7 +444,7 @@ static int mt_probe(struct hid_device *hid, const struct hid_device_id *id)
         if (ret)
             return ret;
     }
-    ret = mt_set_modes(hid);
+    ret = mt_set_modes(hid, false);
     return ret ?: hid_hw_start(hid, HID_CONNECT_DEFAULT);
 }
 
@@ -409,6 +457,7 @@ MODULE_DEVICE_TABLE(hid, mt_devices);
 
 static struct hid_driver mt_driver = {
     .name = "hid-multitouch", .id_table = mt_devices, .probe = mt_probe,
+    .reset_resume = mt_reset_resume,
     .input_mapping = mt_input_mapping, .input_configured = mt_input_configured,
     .event = mt_event, .raw_event = mt_raw_event, .report = mt_report,
 };

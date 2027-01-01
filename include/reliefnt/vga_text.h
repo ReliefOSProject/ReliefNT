@@ -1,6 +1,14 @@
 #ifndef RELIEFNT_VGA_TEXT_H
 #define RELIEFNT_VGA_TEXT_H
 #include <reliefnt/types.h>
+#include <linux/spinlock.h>
+
+/* Serialize legacy VGA and Bochs KMS access to the shared scanout registers. */
+extern spinlock_t vga_scanout_lock;
+
+/** @brief Return the Bochs scanout to its active text owner after a KMS change.
+ * The caller holds vga_scanout_lock and has finished programming the mode. */
+void vga_text_reclaim_bochs(unsigned int domain, unsigned int bus, unsigned int devfn, bool blank);
 
 /** @brief Probe a supported legacy VGA device, map its apertures and enter text.
  * @param legacy_boot True for a non-EFI handoff when no framebuffer exists.
@@ -26,4 +34,7 @@ void vga_text_hw_present(const uint16_t *cells, unsigned x, unsigned y,
 /** @brief Force text scanout for a fatal owner with IRQs/other CPUs stopped.
  * @return None. Bounded port writes only; no locks, allocation or GPU waits. */
 void vga_text_hw_panic(void);
+/** @brief Publish emergency cells without taking the normal scanout lock.
+ * @param cells Readable 80x25 grid. The panic owner has stopped other CPUs. */
+void vga_text_hw_panic_present(const uint16_t *cells);
 #endif

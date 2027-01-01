@@ -1,21 +1,81 @@
 /* SPDX-License-Identifier: Apache-2.0 */
-/* Hardware text mode is confined to a legacy text handoff. */
 #include <reliefnt/vga_text.h>
 #include <reliefnt/framebuffer.h>
 #include <reliefnt/mm.h>
 #include <reliefnt/paging.h>
+#include <asm/pci_x86.h>
+#include <linux/export.h>
 #include <linux/io.h>
 #include <linux/errno.h>
 #include <reliefos/psf_font.h>
 
+#define BOCHS_DISPI_INDEX 0x1ce
+#define BOCHS_DISPI_DATA 0x1cf
+#define BOCHS_DISPI_ID 0
+#define BOCHS_DISPI_ENABLE 4
+#define BOCHS_DISPI_VIRT_WIDTH 6
+#define BOCHS_DISPI_X_OFFSET 8
+#define BOCHS_DISPI_Y_OFFSET 9
+#define BOCHS_DISPI_MEMORY 10
+#define BOCHS_DISPI_ENABLED 0x01
+#define BOCHS_DISPI_NOCLEAR 0x80
+
+DEFINE_SPINLOCK(vga_scanout_lock);
+EXPORT_SYMBOL(vga_scanout_lock);
+
 static volatile uint16_t *text_memory;
 static volatile uint8_t *font_memory;
-static bool ready, text_active, transitioning;
+static bool ready, text_active, bochs_compatible;
+static unsigned int bochs_bus, bochs_devfn;
+static bool graphics_blank;
+static uint16_t saved_dispi_enable;
 static uint16_t text_shadow[2000];
 static bool text_shadow_valid;
 static uint8_t cursor_shape;
 static unsigned cursor_position;
 static uint8_t saved_misc, saved_seq[5], saved_crtc[25], saved_gr[9], saved_ac[21], saved_dac[768];
+static void present_cells(const uint16_t *cells, unsigned x, unsigned y,
+                          bool visible, unsigned style, bool reverse);
+
+static uint16_t dispi_read(unsigned int index)
+{
+    outw(index, BOCHS_DISPI_INDEX);
+    return inw(BOCHS_DISPI_DATA);
+}
+
+static void dispi_write(unsigned int index, uint16_t value)
+{
+    outw(index, BOCHS_DISPI_INDEX);
+    outw(value, BOCHS_DISPI_DATA);
+}
+
+/** @brief Match the boot surface to a VGA-compatible Bochs PCI aperture. */
+static bool bochs_boot_scanout(const struct framebuffer *fb)
+{
+    for (unsigned int bus = 0; bus < 256; ++bus) {
+        for (unsigned int slot = 0; slot < 32; ++slot) {
+            unsigned int devfn = PCI_DEVFN(slot, 0);
+            u32 id, class, bar;
+            if (raw_pci_read(0, bus, devfn, PCI_VENDOR_ID, 4, &id) || id != 0x11111234u ||
+                raw_pci_read(0, bus, devfn, PCI_CLASS_REVISION, 4, &class) ||
+                class >> 16 != PCI_CLASS_DISPLAY_VGA ||
+                raw_pci_read(0, bus, devfn, PCI_BASE_ADDRESS_0, 4, &bar) ||
+                (bar & PCI_BASE_ADDRESS_SPACE)) continue;
+            u64 base = bar & PCI_BASE_ADDRESS_MEM_MASK;
+            if (!base || fb->reservation_start < base) continue;
+            uint16_t vbe_id = dispi_read(BOCHS_DISPI_ID);
+            if (vbe_id < 0xb0c0 || vbe_id > 0xb0c5) return false;
+            u64 size = (u64)dispi_read(BOCHS_DISPI_MEMORY) << 16;
+            u64 offset = fb->reservation_start - base;
+            if (offset < size && fb->reservation_bytes <= size - offset) {
+                bochs_bus = bus;
+                bochs_devfn = devfn;
+                return true;
+            }
+        }
+    }
+    return false;
+}
 
 /** @brief Read one indexed byte register while the caller owns device I/O. */
 static uint8_t reg_read(uint16_t port, uint8_t index)
@@ -99,28 +159,83 @@ static void restore_vga(void)
 int vga_text_hw_enter(void)
 {
     if (!ready) return -ENODEV;
-    if (text_active) return 0;
-    save_vga();
-    program_text(); text_active=true;
+    unsigned long flags;
+    spin_lock_irqsave(&vga_scanout_lock, flags);
+    if (!text_active) {
+        save_vga();
+        if (bochs_compatible) {
+            saved_dispi_enable = dispi_read(BOCHS_DISPI_ENABLE);
+            dispi_write(BOCHS_DISPI_ENABLE, 0);
+        }
+        program_text();
+        text_active = true;
+    }
+    spin_unlock_irqrestore(&vga_scanout_lock, flags);
     return 0;
 }
+
+/** @copydoc vga_text_reclaim_bochs */
+void vga_text_reclaim_bochs(unsigned int domain, unsigned int bus, unsigned int devfn, bool blank)
+{
+    if (!bochs_compatible || domain || bus != bochs_bus || devfn != bochs_devfn) return;
+    graphics_blank = blank;
+    if (!text_active) return;
+    uint16_t enable = dispi_read(BOCHS_DISPI_ENABLE);
+    if (enable & BOCHS_DISPI_ENABLED) {
+        bool repaint = text_shadow_valid;
+        saved_dispi_enable = enable;
+        dispi_write(BOCHS_DISPI_ENABLE, 0);
+        program_text();
+        if (repaint)
+            present_cells(text_shadow, cursor_position % 80, cursor_position / 80,
+                          cursor_shape != 0x20, cursor_shape == 0, false);
+    }
+    unblank();
+}
+EXPORT_SYMBOL(vga_text_reclaim_bochs);
 
 /** @brief Return to the saved pixel mode before the VT exposes GUI scanout. */
 int vga_text_hw_leave(void)
 {
     if (!ready) return -ENODEV;
-    if (!text_active) return 0;
-    transitioning=true;
-    restore_vga();
-    text_active=false;
-    transitioning=false;
-    return 0;
+    unsigned long flags;
+    int rc = 0;
+    spin_lock_irqsave(&vga_scanout_lock, flags);
+    if (text_active) {
+        restore_vga();
+        if (bochs_compatible && (saved_dispi_enable & BOCHS_DISPI_ENABLED)) {
+            uint16_t width = dispi_read(BOCHS_DISPI_VIRT_WIDTH);
+            uint16_t x = dispi_read(BOCHS_DISPI_X_OFFSET);
+            uint16_t y = dispi_read(BOCHS_DISPI_Y_OFFSET);
+            /* Enabling resets offsets. Keep the most recent KMS scanout and VRAM. */
+            dispi_write(BOCHS_DISPI_ENABLE, saved_dispi_enable | BOCHS_DISPI_NOCLEAR);
+            if (!(dispi_read(BOCHS_DISPI_ENABLE) & BOCHS_DISPI_ENABLED)) {
+                program_text();
+                rc = -EIO;
+            } else {
+                dispi_write(BOCHS_DISPI_VIRT_WIDTH, width);
+                dispi_write(BOCHS_DISPI_X_OFFSET, x);
+                dispi_write(BOCHS_DISPI_Y_OFFSET, y);
+            }
+        }
+        if (!rc && bochs_compatible && graphics_blank) {
+            (void)inb(0x3da);
+            outb(0, 0x3c0);
+        }
+        if (!rc) text_active = false;
+    }
+    spin_unlock_irqrestore(&vga_scanout_lock, flags);
+    return rc;
 }
 
 /** @brief Bind only known VGA-compatible display devices or a legacy text handoff. */
 int vga_text_hw_init(bool legacy_boot)
 {
-    if (!legacy_boot || framebuffer_get()->available) return -ENODEV;
+    const struct framebuffer *fb = framebuffer_get();
+    if (fb->available) {
+        bochs_compatible = bochs_boot_scanout(fb);
+        if (!bochs_compatible) return -ENODEV;
+    } else if (!legacy_boot) return -ENODEV;
     if (!paging_mmio_uncached(0xa0000,0x20000)) return -EIO;
     font_memory=mm_phys_to_virt(0xa0000); text_memory=mm_phys_to_virt(0xb8000);
     if (!font_memory || !text_memory || inb(0x3cc)==0xff) return -ENODEV;
@@ -128,11 +243,10 @@ int vga_text_hw_init(bool legacy_boot)
     return vga_text_hw_enter();
 }
 
-/** @brief Publish updated cells and cursor registers to the text-owned aperture. */
-void vga_text_hw_present(const uint16_t *cells, unsigned x, unsigned y,
-                         bool visible, unsigned style, bool reverse)
+/** @brief Publish cells with exclusive ownership of the text aperture. */
+static void present_cells(const uint16_t *cells, unsigned x, unsigned y,
+                          bool visible, unsigned style, bool reverse)
 {
-    if (!ready || !text_active || transitioning || !cells) return;
     for (unsigned i = 0; i < sizeof(text_shadow) / sizeof(text_shadow[0]); ++i) {
         uint16_t value = cells[i];
         if (reverse) value = (value & 255) | ((value & 0x0f00) << 4) | ((value & 0xf000) >> 4);
@@ -157,9 +271,28 @@ void vga_text_hw_present(const uint16_t *cells, unsigned x, unsigned y,
     text_shadow_valid = true;
 }
 
+/** @copydoc vga_text_hw_present */
+void vga_text_hw_present(const uint16_t *cells, unsigned x, unsigned y,
+                         bool visible, unsigned style, bool reverse)
+{
+    if (!ready || !cells) return;
+    unsigned long flags;
+    spin_lock_irqsave(&vga_scanout_lock, flags);
+    if (text_active) present_cells(cells, x, y, visible, style, reverse);
+    spin_unlock_irqrestore(&vga_scanout_lock, flags);
+}
+
 /** @brief Force the emergency text scanout with no device-lock dependency. */
 void vga_text_hw_panic(void)
 {
     if (!ready) return;
-    program_text(); transitioning=false; text_active=true;
+    if (bochs_compatible) dispi_write(BOCHS_DISPI_ENABLE, 0);
+    program_text();
+    text_active = true;
+}
+
+/** @copydoc vga_text_hw_panic_present */
+void vga_text_hw_panic_present(const uint16_t *cells)
+{
+    if (ready && cells) present_cells(cells, 0, 0, false, 0, false);
 }

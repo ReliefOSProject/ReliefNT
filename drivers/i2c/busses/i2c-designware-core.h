@@ -96,6 +96,7 @@ struct dw_i2c_dev {
     u8 *tx_buf, *rx_buf;
     u32 tx_buf_len, rx_buf_len;
     unsigned int status, abort_source, sw_mask;
+    unsigned long next_transfer_diagnostic;
     int irq;
     u32 flags;
     struct i2c_adapter adapter;

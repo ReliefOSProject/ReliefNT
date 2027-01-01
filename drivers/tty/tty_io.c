@@ -363,6 +363,7 @@ static ssize_t tty_write(struct kiocb *iocb, struct iov_iter *from)
         if (rc) return rc;
     }
     ssize_t result = n_tty_write(tty, iocb->ki_filp, from);
+    if (result > 0 && tty->ops->flush_chars) tty->ops->flush_chars(tty);
     mutex_unlock(&tty->atomic_write_lock);
     return result;
 }

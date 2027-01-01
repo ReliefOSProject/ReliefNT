@@ -40,6 +40,20 @@ msgstr ""
 "reported as unavailable. GPU support is limited to the implemented "
 "devices and capabilities."
 
+msgid "系统挂起"
+msgstr "System Suspend"
+
+msgid ""
+"``/sys/power/state`` 提供 ``freeze`` 和 ``mem``，``mem`` 使用 ``/sys/power/mem_sleep`` 中的 "
+"``s2idle`` 模式。写入挂起状态前同步本机存储， 唤醒后写入才返回。可通过键盘按键或平台可用的 ACPI 事件唤醒。 "
+"该模式保持 ACPI S0，并继续处理内核事件。当前不支持 ACPI S3、休眠到磁盘或 平台专属的 S0ix 低功耗驻留配置。"
+msgstr ""
+"``/sys/power/state`` provides ``freeze`` and ``mem``. The ``mem`` state uses ``s2idle`` from "
+"``/sys/power/mem_sleep``. A write to request suspend synchronizes local storage before suspending "
+"and returns after wakeup. A keyboard key or an available platform ACPI event can wake the system. "
+"The system stays in ACPI S0 and continues handling kernel events. ACPI S3, hibernation to disk, "
+"and platform-specific S0ix low-power state configuration are currently unavailable."
+
 msgid "接口与测试"
 msgstr "Interfaces and Tests"
 

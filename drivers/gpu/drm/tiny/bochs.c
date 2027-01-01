@@ -16,6 +16,7 @@
 #include <linux/ioport.h>
 #include <linux/module.h>
 #include <linux/pci.h>
+#include <reliefnt/vga_text.h>
 
 #define VBE_DISPI_IOPORT_INDEX 0x1ce
 #define VBE_DISPI_IOPORT_DATA  0x1cf
@@ -70,6 +71,12 @@ static void bochs_blank(struct bochs_device *bochs, bool blank)
         (void)inb(0x3da);
         outb(blank ? 0 : 0x20, 0x3c0);
     }
+}
+
+static void bochs_restore_text_owner(struct bochs_device *bochs, bool blank)
+{
+    struct pci_dev *pdev = to_pci_dev(bochs->dev.dev);
+    vga_text_reclaim_bochs(pci_domain_nr(pdev->bus), pdev->bus->number, pdev->devfn, blank);
 }
 
 static int bochs_read_edid(void *context, u8 *buf, unsigned int block, size_t len)
@@ -127,6 +134,8 @@ static void bochs_pipe_enable(struct drm_simple_display_pipe *pipe, struct drm_c
     if (!drm_dev_enter(&bochs->dev, &idx)) return;
     unsigned int width = crtc->mode.hdisplay;
     unsigned int height = crtc->mode.vdisplay;
+    unsigned long flags;
+    spin_lock_irqsave(&vga_scanout_lock, flags);
     bochs_blank(bochs, false);
     bochs_write(bochs, VBE_DISPI_INDEX_ENABLE, 0);
     bochs_write(bochs, VBE_DISPI_INDEX_BPP, 32);
@@ -139,6 +148,8 @@ static void bochs_pipe_enable(struct drm_simple_display_pipe *pipe, struct drm_c
     bochs_write(bochs, VBE_DISPI_INDEX_Y_OFFSET, 0);
     bochs_write(bochs, VBE_DISPI_INDEX_ENABLE, VBE_DISPI_ENABLED | VBE_DISPI_LFB_ENABLED);
     bochs_set_base(bochs, plane);
+    bochs_restore_text_owner(bochs, false);
+    spin_unlock_irqrestore(&vga_scanout_lock, flags);
     drm_dev_exit(idx);
 }
 
@@ -147,7 +158,11 @@ static void bochs_pipe_disable(struct drm_simple_display_pipe *pipe)
     struct bochs_device *bochs = container_of(pipe, struct bochs_device, pipe);
     int idx;
     if (!drm_dev_enter(&bochs->dev, &idx)) return;
+    unsigned long flags;
+    spin_lock_irqsave(&vga_scanout_lock, flags);
     bochs_blank(bochs, true);
+    bochs_restore_text_owner(bochs, true);
+    spin_unlock_irqrestore(&vga_scanout_lock, flags);
     drm_dev_exit(idx);
 }
 
@@ -157,7 +172,10 @@ static void bochs_pipe_update(struct drm_simple_display_pipe *pipe, struct drm_p
     struct bochs_device *bochs = container_of(pipe, struct bochs_device, pipe);
     int idx;
     if (!drm_dev_enter(&bochs->dev, &idx)) return;
+    unsigned long flags;
+    spin_lock_irqsave(&vga_scanout_lock, flags);
     bochs_set_base(bochs, pipe->plane.state);
+    spin_unlock_irqrestore(&vga_scanout_lock, flags);
     drm_dev_exit(idx);
 }
 
@@ -251,8 +269,12 @@ static int bochs_pci_probe(struct pci_dev *pdev, const struct pci_device_id *id)
         return -EBUSY;
     }
 
-    if ((bochs_read(bochs, VBE_DISPI_INDEX_ID) & 0xfff0) != 0xb0c0) return -ENODEV;
+    unsigned long flags;
+    spin_lock_irqsave(&vga_scanout_lock, flags);
+    u16 dispi_id = bochs_read(bochs, VBE_DISPI_INDEX_ID);
     size_t reported = (size_t)bochs_read(bochs, VBE_DISPI_INDEX_VIDEO_MEMORY_64K) << 16;
+    spin_unlock_irqrestore(&vga_scanout_lock, flags);
+    if ((dispi_id & 0xfff0) != 0xb0c0) return -ENODEV;
     bochs->fb_size = reported < size ? reported : size;
     if (!bochs->fb_size) return -ENODEV;
     struct drm_device *dev = &bochs->dev;

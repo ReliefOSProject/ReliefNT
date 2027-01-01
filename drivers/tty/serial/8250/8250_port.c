@@ -1,8 +1,78 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include <linux/io.h>
+#include <linux/compiler.h>
+#include <linux/kernel.h>
 #include <linux/tty_flip.h>
 #include <asm/processor.h>
 #include "8250.h"
+
+#define COM1_CONSOLE_TX_SIZE (32u * 1024u)
+
+/* One legacy COM1 console can own this queue. Its port lock protects all
+ * fields after ownership is published. TTY writes retain their own FIFO. */
+static struct {
+    struct uart_8250_port *owner;
+    unsigned int tail, count, dropped;
+    bool routed, last_cr;
+    u8 data[COM1_CONSOLE_TX_SIZE];
+} console_tx;
+
+bool serial8250_console_tx_owned(struct uart_8250_port *up)
+{
+    return READ_ONCE(console_tx.owner) == up;
+}
+
+static bool console_tx_pending(struct uart_8250_port *up)
+{
+    return serial8250_console_tx_owned(up) && (console_tx.count || console_tx.dropped);
+}
+
+static void console_tx_put(u8 ch)
+{
+    console_tx.data[(console_tx.tail + console_tx.count) & (COM1_CONSOLE_TX_SIZE - 1)] = ch;
+    ++console_tx.count;
+    console_tx.last_cr = ch == '\r';
+}
+
+static void console_tx_enqueue(const char *text, unsigned int count)
+{
+    unsigned int room = COM1_CONSOLE_TX_SIZE - console_tx.count;
+    unsigned int needed = count;
+    bool cr = console_tx.last_cr;
+    for (unsigned int i = 0; i < count && needed <= room; ++i) {
+        if (text[i] == '\n' && !cr) ++needed;
+        cr = text[i] == '\r';
+    }
+    if (needed > room) {
+        if (console_tx.dropped != ~0u) ++console_tx.dropped;
+        return;
+    }
+    for (unsigned int i = 0; i < count; ++i) {
+        if (text[i] == '\n' && !console_tx.last_cr) console_tx_put('\r');
+        console_tx_put(text[i]);
+    }
+}
+
+/* The caller has seen THRE and owns the UART. Emit the loss notice after
+ * draining earlier records, without using printk from the interrupt handler. */
+static void console_tx_fill(struct uart_8250_port *up)
+{
+    if (!console_tx.count && console_tx.dropped) {
+        char message[80];
+        int len = snprintf(message, sizeof(message),
+                           "[serial] transmit queue full, dropped %u records\n", console_tx.dropped);
+        console_tx.dropped = 0;
+        console_tx_enqueue(message, (unsigned int)len);
+    }
+    unsigned int batch = console_tx.count < up->tx_loadsz ? console_tx.count : up->tx_loadsz;
+    for (unsigned int i = 0; i < batch; ++i) {
+        serial_out(up, UART_TX, console_tx.data[console_tx.tail]);
+        console_tx.tail = (console_tx.tail + 1) & (COM1_CONSOLE_TX_SIZE - 1);
+    }
+    console_tx.count -= batch;
+}
+
+static void console_tx_drain(struct uart_8250_port *up);
 
 static unsigned int io_serial_in(struct uart_port *port, int offset)
 {
@@ -62,7 +132,7 @@ EXPORT_SYMBOL_GPL(serial8250_clear_and_reinit_fifos);
 static void serial8250_stop_tx(struct uart_port *port)
 {
     struct uart_8250_port *up = up_to_u8250p(port);
-    serial8250_clear_THRI(up);
+    if (!console_tx_pending(up)) serial8250_clear_THRI(up);
 }
 
 void serial8250_tx_chars(struct uart_8250_port *up)
@@ -73,6 +143,10 @@ void serial8250_tx_chars(struct uart_8250_port *up)
         serial_out(up, UART_TX, port->x_char);
         ++port->icount.tx;
         port->x_char = 0;
+        return;
+    }
+    if (console_tx_pending(up)) {
+        console_tx_fill(up);
         return;
     }
     if (!tport->xmit_buf || uart_tx_stopped(port)) {
@@ -243,6 +317,30 @@ static void serial8250_set_mctrl(struct uart_port *port, unsigned int mctrl)
     else serial8250_do_set_mctrl(port, mctrl);
 }
 
+void serial8250_console_tx_enable(struct uart_8250_port *up, bool routed)
+{
+    unsigned long flags;
+    uart_port_lock_irqsave(&up->port, &flags);
+    console_tx.tail = console_tx.count = console_tx.dropped = 0;
+    console_tx.routed = routed;
+    console_tx.last_cr = false;
+    if (routed) {
+        up->port.mctrl |= TIOCM_OUT2;
+        serial8250_set_mctrl(&up->port, up->port.mctrl);
+    }
+    WRITE_ONCE(console_tx.owner, up);
+    uart_port_unlock_irqrestore(&up->port, flags);
+}
+
+void serial8250_console_tx_disable(struct uart_8250_port *up)
+{
+    unsigned long flags;
+    uart_port_lock_irqsave(&up->port, &flags);
+    WRITE_ONCE(console_tx.owner, NULL);
+    serial8250_clear_THRI(up);
+    uart_port_unlock_irqrestore(&up->port, flags);
+}
+
 static void serial8250_enable_ms(struct uart_port *port)
 {
     struct uart_8250_port *up = up_to_u8250p(port);
@@ -268,7 +366,12 @@ int serial8250_do_startup(struct uart_port *port)
     uart_port_lock_irqsave(port, &flags);
     up->ier = 0;
     serial_out(up, UART_IER, 0);
-    serial8250_clear_fifos(up);
+    /* Console output remains live across ttyS0 opens and closes. Its FIFO
+     * can contain bytes even after the software queue has drained. */
+    if (serial8250_console_tx_owned(up)) {
+        if (up->fcr) serial_out(up, UART_FCR, up->fcr | UART_FCR_CLEAR_RCVR);
+        if (console_tx_pending(up)) serial8250_set_THRI(up);
+    } else serial8250_clear_fifos(up);
     u8 lsr = serial_in(up, UART_LSR);
     if (lsr != 0xff) {
         (void)serial_in(up, UART_RX);
@@ -287,7 +390,7 @@ int serial8250_do_startup(struct uart_port *port)
     serial8250_set_mctrl(port, port->mctrl);
     up->lsr_saved_flags = 0;
     up->msr_saved_flags = 0;
-    up->ier = UART_IER_RDI | UART_IER_RLSI;
+    up->ier |= UART_IER_RDI | UART_IER_RLSI;
     uart_port_unlock_irqrestore(port, flags);
     return 0;
 }
@@ -305,12 +408,16 @@ void serial8250_do_shutdown(struct uart_port *port)
     uart_port_lock_irqsave(port, &flags);
     up->ier = 0;
     serial_out(up, UART_IER, 0);
-    port->mctrl &= ~TIOCM_OUT2;
+    if (!serial8250_console_tx_owned(up) || !console_tx.routed)
+        port->mctrl &= ~TIOCM_OUT2;
     port->x_char = 0;
     serial8250_set_mctrl(port, port->mctrl);
     up->lcr &= ~UART_LCR_SBC;
     serial_out(up, UART_LCR, up->lcr);
-    serial8250_clear_fifos(up);
+    if (serial8250_console_tx_owned(up)) {
+        if (up->fcr) serial_out(up, UART_FCR, up->fcr | UART_FCR_CLEAR_RCVR);
+        if (console_tx_pending(up)) serial8250_set_THRI(up);
+    } else serial8250_clear_fifos(up);
     (void)serial_in(up, UART_RX);
     uart_port_unlock_irqrestore(port, flags);
     up->ops->release_irq(up);
@@ -548,11 +655,33 @@ static bool wait_for_xmitr(struct uart_8250_port *up, u16 bits)
     return false;
 }
 
+/* Flush pending runtime records ahead of shutdown output. Polling allows the
+ * drain to finish after the IRQ or timer subsystem has stopped. */
+static void console_tx_drain(struct uart_8250_port *up)
+{
+    if (!console_tx_pending(up)) return;
+    while (console_tx_pending(up) && wait_for_xmitr(up, UART_LSR_THRE))
+        console_tx_fill(up);
+    wait_for_xmitr(up, UART_LSR_TEMT);
+}
+
 void serial8250_console_write(struct uart_8250_port *up, const char *s, unsigned int count)
 {
     unsigned long flags = 0;
     if (!oops_in_progress) uart_port_lock_irqsave(&up->port, &flags);
     else serial_out(up, UART_LCR, up->lcr & ~UART_LCR_DLAB);
+    if (!oops_in_progress && serial8250_console_tx_owned(up)) {
+        if (READ_ONCE(system_state) == SYSTEM_RUNNING) {
+            console_tx_enqueue(s, count);
+            u16 status = serial_lsr_in(up);
+            if (console_tx_pending(up) && status != 0xff && (status & UART_LSR_THRE))
+                console_tx_fill(up);
+            if (console_tx_pending(up)) serial8250_set_THRI(up);
+            uart_port_unlock_irqrestore(&up->port, flags);
+            return;
+        }
+        console_tx_drain(up);
+    }
     serial_out(up, UART_IER, 0);
     bool cr = false;
     while (count && wait_for_xmitr(up, UART_LSR_THRE)) {

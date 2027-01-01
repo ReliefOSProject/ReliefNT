@@ -1,6 +1,7 @@
 /* Reuse the real framebuffer regression fixture and then exercise the new
  * dispatch path against a hardware aperture substitute. No production I/O. */
 #define VGA_CONSOLE_TEST_HW
+#define CONSOLE_TEST_REPLY
 #define main framebuffer_reference_main
 #include "vt_console_test.c"
 #undef main
@@ -16,7 +17,9 @@ int vga_text_hw_leave(void) { return leave_error; }
 void vga_text_hw_present(const uint16_t *cells,unsigned x,unsigned y,bool v,unsigned s,bool r)
 { (void)v;(void)s;(void)r; assert(x<80 && y<25); memcpy(aperture,cells,sizeof(aperture)); ++presents; }
 void vga_text_hw_panic(void) { ++panic_enters; }
-void pty_vt_reply(uint32_t vt,const char *bytes,size_t len)
+void vga_text_hw_panic_present(const uint16_t *cells)
+{ memcpy(aperture, cells, sizeof(aperture)); }
+void respond_string(uint32_t vt,const char *bytes,size_t len)
 { assert(len<sizeof(response)); query_vt=vt; memcpy(response,bytes,len); response[len]=0; }
 
 int main(void)
@@ -44,8 +47,8 @@ int main(void)
     vga_console_configure("console=vga",true); assert(console_vga_text_mode && inits==2);
     uint32_t unchanged[80*48]; memcpy(unchanged,pixels,sizeof(pixels));
     console_enable_framebuffer(); assert(!fb_console_enabled);
-    console_info("BOOT\n");
-    assert((aperture[0]&255)=='[' || (aperture[0]&255)=='B');
+    console_emit_display("BOOT\n", 5);
+    assert((aperture[0]&255)=='B');
     console_vt_activate(1,false);
     console_vt_write(1,"\033[2J\033[Hone",11);
     assert((aperture[0]&255)=='o');
@@ -58,13 +61,13 @@ int main(void)
     console_vt_flush(1);
     assert(presents == before_batch + 1 && (aperture[4] & 255) == 'm');
     char key[8];
-    assert(vga_console_key(1,72,1,key)==3 && !memcmp(key,"\033[A",3));
+    assert(vga_console_key(1,KEY_UP,1,key)==3 && !memcmp(key,"\033[A",3));
     console_vt_write(1,"\033[?1h",5);
-    assert(vga_console_key(1,72,1,key)==3 && !memcmp(key,"\033OA",3));
-    assert(vga_console_key(2,72,1,key)==3 && !memcmp(key,"\033[A",3));
-    assert(vga_console_key(1,72,6,key)==6 && !memcmp(key,"\033[1;6A",6));
-    assert(vga_console_key(1,88,8,key)==7 && !memcmp(key,"\033[24;8~",7));
-    assert(vga_console_key(1,73,1,key)==4 && !memcmp(key,"\033[5~",4));
+    assert(vga_console_key(1,KEY_UP,1,key)==3 && !memcmp(key,"\033OA",3));
+    assert(vga_console_key(2,KEY_UP,1,key)==3 && !memcmp(key,"\033[A",3));
+    assert(vga_console_key(1,KEY_UP,6,key)==6 && !memcmp(key,"\033[1;6A",6));
+    assert(vga_console_key(1,KEY_F12,8,key)==7 && !memcmp(key,"\033[24;8~",7));
+    assert(vga_console_key(1,KEY_PAGEUP,1,key)==4 && !memcmp(key,"\033[5~",4));
     for(unsigned vt=2;vt<=6;++vt) {
         char text[]="\033[2J\033[HttyX"; text[10]=(char)('0'+vt);
         console_vt_write(vt,text,sizeof(text)-1);
