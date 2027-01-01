@@ -167,8 +167,8 @@ int storage_block_get_tree(const char *name,const struct fs_mount_request *reque
  * @param length Optional actual-count output, zeroed on entry.
  * @param cursor Optional caller-owned optimization, never an inode identity.
  * @param mount_flags Effective attachment/shared flags for this access only.
- * @return Zero or negative provider/input errno. Execution transaction is
- * entered recursively; no graph/module lock spans provider I/O. Saves native
+ * @return Zero or negative provider/input errno. Reuses outer execution
+ * ownership; no graph/module lock spans provider I/O. Saves native
  * selection, refreshes inode size and bounds transfer before dispatch.
  */
 int storage_read_node_policy(const struct storage_node *node,uint64_t offset,void *bytes,

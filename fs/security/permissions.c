@@ -32,13 +32,19 @@ int storage_inode_stat(const struct storage_node *node,struct kstat *value)
 {
     if(!node || !value)return -EINVAL;
     if(!(node->flags&(STORAGE_NODE_FLAG_EXT2|STORAGE_NODE_FLAG_TMPFS|STORAGE_NODE_FLAG_SQUASHFS)))return -EOPNOTSUPP;
-    uint64_t flags;kernel_execution_lock_irqsave(&flags);
+    uint64_t flags;
+    bool acquire = !kernel_execution_is_outermost();
+    if (acquire)
+        kernel_execution_lock_irqsave(&flags);
     struct storage_volume *previous=NULL;int rc=storage_select_node_volume(node,&previous);
     if(!rc) {
         const struct storage_filesystem_ops *ops=g_storage.fs_ops;
         rc=ops && ops->stat ? ops->stat(&g_storage,node,value) : -EOPNOTSUPP;
     }
-    storage_restore_volume(previous);kernel_execution_unlock_irqrestore(flags);return rc;
+    storage_restore_volume(previous);
+    if (acquire)
+        kernel_execution_unlock_irqrestore(flags);
+    return rc;
 }
 
 /** @brief Store authorized inode timestamps through the retained instance provider.

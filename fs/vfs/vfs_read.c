@@ -106,11 +106,32 @@ static int storage_read_node_cursor_unlocked(const struct storage_node *node,uin
     storage_restore_volume(previous);return rc;
 }
 
+/** @brief Read under the caller's outer execution lock or acquire it locally.
+ * @param node Borrowed pinned inode. @param offset Byte position.
+ * @param buf Writable destination. @param len Destination byte count.
+ * @param out_read Optional actual-count output. @param cursor Optional hint.
+ * @param policy Optional access-local mount flags.
+ * @return Zero or negative validation or provider errno.
+ */
+static int storage_read_node_scoped(const struct storage_node *node, uint64_t offset,
+                                    void *buf, uint32_t len, uint32_t *out_read,
+                                    struct storage_read_cursor *cursor, const uint64_t *policy)
+{
+    uint64_t flags;
+    bool acquire = !kernel_execution_is_outermost();
+    if (acquire)
+        kernel_execution_lock_irqsave(&flags);
+    int rc = storage_read_node_cursor_unlocked(node, offset, buf, len, out_read, cursor, policy);
+    if (acquire)
+        kernel_execution_unlock_irqrestore(flags);
+    return rc;
+}
+
 /** @brief Read a retained inode using its native instance's internal policy.
  * @param node Borrowed actual file. @param offset Byte position.
  * @param buf Required validated destination. @param len Available byte count.
  * @param out_read Optional actual-count output.
- * @return Zero or negative native/input errno. Recursively enters execution;
+ * @return Zero or negative native/input errno. Reuses outer execution ownership;
  * provider code and inode remain pinned by caller, no path reconstruction.
  */
 int storage_read_node(const struct storage_node *node,uint64_t offset,
@@ -121,15 +142,13 @@ int storage_read_node(const struct storage_node *node,uint64_t offset,
  * @param node Borrowed actual file. @param offset Byte position.
  * @param buf Required destination. @param len Available bytes.
  * @param out_read Optional actual-count output. @param cursor Optional hint.
- * @return Zero or negative errno. Recursively enters execution; caller pins
+ * @return Zero or negative errno. Reuses outer execution ownership; caller pins
  * provider/inode, native selection restored and no graph/module lock spans I/O.
  */
 int storage_read_node_cursor(const struct storage_node *node,uint64_t offset,
                                void *buf,uint32_t len,uint32_t *out_read,struct storage_read_cursor *cursor)
 {
-    uint64_t flags;kernel_execution_lock_irqsave(&flags);
-    int rc=storage_read_node_cursor_unlocked(node,offset,buf,len,out_read,cursor,NULL);
-    kernel_execution_unlock_irqrestore(flags);return rc;
+    return storage_read_node_scoped(node, offset, buf, len, out_read, cursor, NULL);
 }
 
 /** @brief Read a retained inode with the actual calling attachment's policy.
@@ -137,14 +156,12 @@ int storage_read_node_cursor(const struct storage_node *node,uint64_t offset,
  * @param bytes Required destination. @param capacity Available bytes.
  * @param length Optional actual-count output. @param cursor Optional hint.
  * @param mount_flags Effective attachment/shared flags, not stored globally.
- * @return Zero or negative errno. Recursively enters execution; caller pins
+ * @return Zero or negative errno. Reuses outer execution ownership; caller pins
  * provider/inode, native selection restored and no graph/module lock spans I/O.
  */
 int storage_read_node_policy(const struct storage_node *node,uint64_t offset,void *bytes,
                                uint32_t capacity,uint32_t *length,struct storage_read_cursor *cursor,
                                uint64_t mount_flags)
 {
-    uint64_t flags;kernel_execution_lock_irqsave(&flags);
-    int rc=storage_read_node_cursor_unlocked(node,offset,bytes,capacity,length,cursor,&mount_flags);
-    kernel_execution_unlock_irqrestore(flags);return rc;
+    return storage_read_node_scoped(node, offset, bytes, capacity, length, cursor, &mount_flags);
 }

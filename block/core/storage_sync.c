@@ -100,21 +100,24 @@ static int sync_range(uint32_t volume_id, const struct storage_node *node,
                       uint64_t start, uint64_t end)
 {
     uint64_t flags;
-    kernel_execution_lock_irqsave(&flags);
+    bool acquire = !kernel_execution_is_outermost();
+    if (acquire)
+        kernel_execution_lock_irqsave(&flags);
     struct storage_volume *volume = storage_mounted_volume(volume_id);
-    struct storage_io_context saved;
-    storage_kernel_context_enter(&saved);
     int rc = !volume ? -ENODEV : volume->tmpfs && !volume->device_ref.device ?
         0 : storage_acquire_task_io();
     if (!rc) {
+        struct storage_io_context saved;
+        storage_kernel_context_enter(&saved);
         if (!volume->tmpfs)
             rc = page_cache_writeback(volume_id, node, start, end, UINT32_MAX,
                                       &cache_writeback_ops, volume);
         if (!rc) rc = sync_native_volume(volume);
         else if (rc > 0) rc = 0;
+        storage_kernel_context_leave(&saved);
     }
-    storage_kernel_context_leave(&saved);
-    kernel_execution_unlock_irqrestore(flags);
+    if (acquire)
+        kernel_execution_unlock_irqrestore(flags);
     return rc;
 }
 
@@ -134,13 +137,16 @@ int storage_sync_all(void)
 {
     int result = 0;
     uint64_t flags;
-    kernel_execution_lock_irqsave(&flags);
+    bool acquire = !kernel_execution_is_outermost();
+    if (acquire)
+        kernel_execution_lock_irqsave(&flags);
     for (uint32_t i = 0; i < STORAGE_MAX_VOLUMES; ++i) {
         if (!g_volumes[i].ready) continue;
         int ret = storage_sync_volume(i);
         if (ret < 0 && !result) result = ret;
     }
-    kernel_execution_unlock_irqrestore(flags);
+    if (acquire)
+        kernel_execution_unlock_irqrestore(flags);
     return result;
 }
 

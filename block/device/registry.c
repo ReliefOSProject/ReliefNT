@@ -8,6 +8,7 @@
 #include <reliefnt/devfs.h>
 #include <reliefnt/module.h>
 #include <reliefnt/heap.h>
+#include <reliefnt/mm.h>
 #include <reliefnt/export.h>
 #include <linux/errno.h>
 #include <reliefnt/time.h>
@@ -342,6 +343,40 @@ static int submit_transport_bio(struct block_device *bdev, enum req_op op, uint6
     return blk_status_to_errno(bio.bi_status);
 }
 
+/** @brief Transfer a CPU buffer through a bio with direct-mapped backing.
+ * @param bdev Held block device. @param first First logical block.
+ * @param count Number of logical blocks. @param data Borrowed kernel buffer.
+ * @param write True to copy the source to the device.
+ * @return Zero on completion or a negative errno, including retryable I/O.
+ */
+static int transfer_buffer(struct block_device *bdev, uint64_t first,
+                           uint32_t count, void *data, bool write)
+{
+    enum req_op op = write ? REQ_OP_WRITE : REQ_OP_READ;
+    uint64_t length = (uint64_t)count * bdev_logical_block_size(bdev);
+    if (length > INT32_MAX)
+        return -EINVAL;
+    if (mm_virt_to_phys(data))
+        return submit_transport_bio(bdev, op, first, count, data);
+
+    /* Native filesystem modules can pass their privately mapped data pages.
+     * Use stable direct-map backing for this command and prevent a driver
+     * from retaining its address as the identity of a replayable read. */
+    void *buffer = kernel_malloc(length);
+    if (!buffer)
+        return -ENOMEM;
+    if (write)
+        __builtin_memcpy(buffer, data, length);
+    struct storage_io_context saved;
+    storage_kernel_context_enter(&saved);
+    int result = submit_transport_bio(bdev, op, first, count, buffer);
+    storage_kernel_context_leave(&saved);
+    if (!result && !write)
+        __builtin_memcpy(data, buffer, length);
+    kernel_free(buffer);
+    return result;
+}
+
 /** @brief Dispatch a complete extent with external and executing code ownership.
  * @param reference Borrowed stable nonempty token, kept through the callback.
  * @param first First logical block. @param count Nonzero bounded block count.
@@ -410,7 +445,7 @@ static int device_transfer(const struct block_device_ref *reference,uint64_t fir
             }
         }
     }
-    int result = submit_transport_bio(device, write ? REQ_OP_WRITE : REQ_OP_READ, first, count, buffer);
+    int result = transfer_buffer(device, first, count, buffer, write);
     if (result == -EAGAIN && !retained) {
         /* Synchronous I/O needs no accounting allocation. Preserve asynchronous
          * timing when possible; telemetry OOM must not change transport results. */

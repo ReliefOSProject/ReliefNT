@@ -367,7 +367,11 @@ int storage_write_held_node(struct storage_node *node, uint64_t offset,
                                  STORAGE_NODE_FLAG_FAT32 | STORAGE_NODE_FLAG_EXFAT))) return -95;
     uint64_t flags;
     struct storage_volume *previous = NULL;
-    kernel_execution_lock_irqsave(&flags);
+    /* Preserve the dispatcher scope so USB completion can suspend it. The
+     * native volume selection also admits this syscall's storage I/O owner. */
+    bool acquire = !kernel_execution_is_outermost();
+    if (acquire)
+        kernel_execution_lock_irqsave(&flags);
     int ret = storage_select_node_volume(node, &previous);
     uint32_t committed = 0;
     if (!ret) {
@@ -390,7 +394,8 @@ int storage_write_held_node(struct storage_node *node, uint64_t offset,
     }
     storage_restore_volume(previous);
     if (written) *written = committed;
-    kernel_execution_unlock_irqrestore(flags);
+    if (acquire)
+        kernel_execution_unlock_irqrestore(flags);
     return ret;
 }
 
@@ -442,6 +447,8 @@ int storage_truncate_held_node(struct storage_node *node, uint64_t length)
  * checks bind it to the exact kernel, without a stable cross-release API. */
 EXPORT_SYMBOL(storage_inode_cache_node);
 EXPORT_SYMBOL(storage_inode_find);
+EXPORT_SYMBOL(storage_inode_get);
+EXPORT_SYMBOL(storage_inode_put);
 EXPORT_SYMBOL(storage_inode_note_data);
 EXPORT_SYMBOL(storage_inode_note_move);
 EXPORT_SYMBOL(storage_inode_purge_volume);
