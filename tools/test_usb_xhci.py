@@ -121,15 +121,17 @@ class USBXHCI(unittest.TestCase):
     def test_event_reserved_padding_and_defined_identity(self):
         with tempfile.TemporaryDirectory(prefix="reliefnt-xhci-event-padding-") as directory:
             binary = Path(directory) / "events"
-            sources = ["tools/tests/usb_xhci_event_padding_test.c", "drivers/usb/xhci/ring.c"]
+            sources = ["tools/tests/usb_xhci_event_padding_test.c", "tools/tests/host_spinlock_fixture.c",
+                       "drivers/usb/host/xhci-ring.c", "drivers/usb/host/xhci-events.c"]
             command = [os.environ.get("CC", "clang"), "-std=gnu11", "-O1", "-g",
                        "-Wall", "-Wextra", "-Werror", "-fno-pie", "-no-pie",
                        "-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections",
                        "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
-                       "-Iinclude", "-Iinclude/uapi", *sources, "-o", str(binary)]
+                       "-Itools/tests/host-include", "-Iinclude", "-Iinclude/uapi",
+                       *sources, "-o", str(binary)]
             build = subprocess.run(command, cwd=ROOT, text=True, capture_output=True)
             self.assertEqual(build.returncode, 0, build.stdout + build.stderr)
-            for case in ("transfer", "command"):
+            for case in ("transfer", "command", "controller-error"):
                 with self.subTest(case=case):
                     run = subprocess.run([str(binary), case], cwd=ROOT, text=True,
                                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=20)

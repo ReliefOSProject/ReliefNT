@@ -3,7 +3,6 @@
 #include "xhci.h"
 #include <linux/printk.h>
 
-#define XHCI_STATUS_FATAL ((1u<<2)|(1u<<12))
 #define PANTHER_POINT_USB3_PSSEN 0xd8u
 #define PANTHER_POINT_USB3_PRM 0xdcu
 #define PANTHER_POINT_USB3_PORTS 0x0fu
@@ -71,11 +70,11 @@ int xhci_start_rings(struct xhci_hcd *xhci)
      * immediately, even while the controller itself is halted. */
     xhci_write64(xhci,rt+0x30u,xhci->erst.physical);
     if (__atomic_load_n(&xhci->stop.failed,__ATOMIC_ACQUIRE))return -EIO;
-    if (xhci_read(xhci,op+4u)&XHCI_STATUS_FATAL) {
+    if (xhci_read(xhci, op + XHCI_STATUS) & XHCI_STATUS_FATAL) {
         __atomic_store_n(&xhci->stop.failed,true,__ATOMIC_RELEASE);return -EIO;
     }
     xhci_write(xhci,op,1u);
-    int rc=wait_running(xhci,op+4u);
+    int rc=wait_running(xhci, op + XHCI_STATUS);
     if(rc)__atomic_store_n(&xhci->stop.failed,true,__ATOMIC_RELEASE);
     else enable_panther_point_superspeed(pci);
     return rc;

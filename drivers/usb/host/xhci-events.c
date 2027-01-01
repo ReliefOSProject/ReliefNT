@@ -8,13 +8,24 @@ struct xhci_command {
 };
 
 /** @brief Consume only events whose cycle bit has been transferred to software.
+ * @param xhci Controller that owns the event ring and its MMIO registers.
  * Completion callbacks are deferred until the event lock has been released.
  * Port events stay latched in PORTSC until the hub acknowledges each change.
+ * Leave the ring untouched after a controller fault until startup clears it.
  */
 void xhci_events(struct xhci_hcd *xhci)
 {
     unsigned long flags;
     spin_lock_irqsave(&xhci->lock, flags);
+    if (__atomic_load_n(&xhci->stop.failed, __ATOMIC_ACQUIRE))
+        goto unlock;
+
+    /* A failed controller need not produce a Host Controller Event. An
+     * inaccessible PCI device also reports all ones in USBSTS. */
+    if (xhci_read(xhci, xhci->operational + XHCI_STATUS) & XHCI_STATUS_FATAL) {
+        __atomic_store_n(&xhci->stop.failed, true, __ATOMIC_RELEASE);
+        goto unlock;
+    }
     volatile struct xhci_trb *ring = xhci->events.cpu;
     unsigned int count = 0;
     while (ring && count < XHCI_EVENT_COUNT) {
@@ -52,6 +63,7 @@ void xhci_events(struct xhci_hcd *xhci)
         xhci_write64(xhci, xhci->runtime + 0x38,
                      (xhci->events.physical + 16u * xhci->event_index) | BIT(3));
     }
+unlock:
     spin_unlock_irqrestore(&xhci->lock, flags);
 }
 

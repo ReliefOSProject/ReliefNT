@@ -5,7 +5,6 @@
 #include <linux/slab.h>
 
 #define XHCI_CMD 0x00u
-#define XHCI_STATUS 0x04u
 #define XHCI_PAGESIZE 0x08u
 #define XHCI_HALTED 1u
 #define XHCI_HCRST 2u
