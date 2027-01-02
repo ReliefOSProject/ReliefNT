@@ -7,19 +7,22 @@ config I2C
       Register adapters and clients and serialize transfers on each bus.
 
 config I2C_CHARDEV
-    tristate "I2C device interface"
+    bool "I2C device interface"
     depends on I2C
     default y
     help
       Expose one /dev/i2c-N character device per adapter. The standard
       I2C_RDWR and I2C_SMBUS requests perform combined and SMBus transfers.
+      This Apache-2.0 driver uses GPL-only bus and device helpers and is built in.
 
 config I2C_I801
-    tristate "Intel 82801 (ICH/PCH)"
+    bool "Intel 82801 (ICH/PCH)"
     depends on I2C && PCI
     default y
     help
       Support the SMBus host controller in Intel ICH and PCH chipsets.
+      This Apache-2.0 driver uses GPL-only ACPI and runtime PM helpers
+      and is built in.
 
 config I2C_DESIGNWARE_CORE
     bool

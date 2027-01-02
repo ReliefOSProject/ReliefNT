@@ -4,9 +4,11 @@
 
 ReliefNT 按职责组织内核部件，具有独立注册和生命周期边界的部件可以通过
 Kconfig 选择内置或编译为可加载 ELF 模块，默认保持内置。模块针对 ReliefNT
-及其精确 ABI 身份编译，不直接加载 Linux 原版二进制模块。所有生产 C 和汇编
-文件独立编译，原版 Kbuild 管理复合模块和依赖。完整迁移、启动和运行验收仍在
-进行中；交付范围与门槛见 ``Documentation/process/module-support-plan.rst``。
+及其精确 ABI 身份编译，不直接加载 Linux 原版二进制模块。使用 GPL 专用内核符号
+的 Apache-2.0 驱动以编入内核的方式启用，包括 xHCI、EHCI、UHCI、RTL8153、
+I²C 字符设备接口、I801 SMBus 和 spidev。所有生产 C 和汇编文件独立编译，
+原版 Kbuild 管理复合模块和依赖。模块的交付范围与验收门槛见
+``Documentation/process/module-support-plan.rst``。
 
 目录边界
 ========
