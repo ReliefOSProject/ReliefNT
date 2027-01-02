@@ -16,6 +16,8 @@ enum attribute {
     A_CPUSET,
     A_CPU_ONLINE,
     A_TTY_ACTIVE,
+    A_TTY_DEV,
+    A_TTY_UEVENT,
     A_PACKAGE,
     A_CORE,
     A_SIBLINGS,

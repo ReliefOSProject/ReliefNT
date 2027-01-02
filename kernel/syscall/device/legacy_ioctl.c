@@ -468,14 +468,15 @@ int64_t syscall_legacy_ioctl(uint64_t number, uint64_t a0, uint64_t a1, uint64_t
          a1 == VT_GETSTATE || a1 == VT_RELDISP ||
          a1 == RELIEFOS_VT_GETGENERATION || a1 == VT_ACTIVATE ||
          a1 == VT_WAITACTIVE || a1 == KDGETMODE || a1 == KDSETMODE ||
-         a1 == KDGKBMODE || a1 == KDSKBMODE)) {
+         a1 == KDGKBMODE || a1 == KDSKBMODE || a1 == KDGKBLED || a1 == KDSKBLED)) {
         struct task *task = sched_current_task();
         struct task_pty_fd *endpoint = task_pty_for_io(task, (int)a0);
         struct task_file *file = task_file_for_io(task, (int)a0);
         uint32_t id = endpoint && endpoint->endpoint == TASK_PTY_ENDPOINT_SLAVE
                           ? endpoint->pty_id : task_device_is(file, STORAGE_DEV_KIND_CONSOLE)
                           ? (uint32_t)file->aux : 0u;
-        if (!pty_vt_number(id)) return -RELIEFOS_ENOTTY;
+        uint32_t vt = pty_vt_number(id);
+        if (!vt) return -RELIEFOS_ENOTTY;
         if (a1 == VT_OPENQRY) {
             return task_vt_query_ioctl(a1, a2);
         }
@@ -523,17 +524,19 @@ int64_t syscall_legacy_ioctl(uint64_t number, uint64_t a0, uint64_t a1, uint64_t
             if (!user_range_writable(a2, sizeof(int))) return -RELIEFOS_EFAULT;
             return pty_vt_get_keyboard_mode(id, (int *)(uintptr_t)a2);
         }
-        if (a1 == KDSKBMODE) {
-            if (task->controlling_pty_id != id &&
-                !(task_initial_capabilities(task) & (1ULL << CAP_SYS_TTY_CONFIG))) return -RELIEFOS_EPERM;
-            return pty_vt_set_keyboard_mode(id, (int)a2);
+        if (a1 == KDGKBLED) {
+            IOCTL_PREPARE(a2, sizeof(uint8_t), true, -RELIEFOS_EFAULT);
+            if (!user_range_writable(a2, sizeof(uint8_t))) return -RELIEFOS_EFAULT;
+            *(uint8_t *)(uintptr_t)a2 = input_vt_lock_flags(vt);
+            return 0;
         }
-        /* KDSETMODE changes who owns the display, so it follows the same rule
-         * as the other VT ioctls: the controlling terminal or the
-         * CAP_SYS_TTY_CONFIG capability. */
+        /* Changing the keyboard or display requires the controlling terminal
+         * or CAP_SYS_TTY_CONFIG in the initial user namespace. */
         if (task->controlling_pty_id != id &&
             !(task_initial_capabilities(task) & (1ULL << CAP_SYS_TTY_CONFIG)))
             return -RELIEFOS_EPERM;
+        if (a1 == KDSKBLED) return input_vt_set_lock_flags(vt, a2);
+        if (a1 == KDSKBMODE) return pty_vt_set_keyboard_mode(id, (int)a2);
         if (a2 != KD_TEXT && a2 != KD_GRAPHICS) return -RELIEFOS_EINVAL;
         return pty_vt_set_graphics(id, a2 == KD_GRAPHICS);
     }

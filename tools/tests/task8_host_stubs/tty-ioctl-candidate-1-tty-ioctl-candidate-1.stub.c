@@ -3,6 +3,10 @@
 __attribute__((noreturn)) void framebuffer_get(void){__builtin_trap();}
 __attribute__((noreturn)) void pty_acquire_controlling(void){__builtin_trap();}
 __attribute__((noreturn)) void pty_detach_controlling(void){__builtin_trap();}
+__attribute__((noreturn)) void pty_flush(void) { __builtin_trap(); }
+__attribute__((noreturn)) void pty_get_packet_mode(void) { __builtin_trap(); }
+__attribute__((noreturn)) void pty_set_packet_mode(void) { __builtin_trap(); }
+__attribute__((noreturn)) void pty_number(void) { __builtin_trap(); }
 __attribute__((noreturn)) void pty_get_foreground_pgid(void){__builtin_trap();}
 __attribute__((noreturn)) void pty_get_linux_winsize(void){__builtin_trap();}
 __attribute__((noreturn)) void pty_get_lock(void){__builtin_trap();}

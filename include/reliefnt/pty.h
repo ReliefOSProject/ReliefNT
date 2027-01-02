@@ -11,6 +11,8 @@
 #include <linux/tty.h>
 #include <linux/vt.h>
 
+#define VT_COUNT 6u
+
 int pty_lookup_path(const char *path, struct storage_node *node);
 /** @brief Resolve one of the six fixed Linux virtual consoles.
  * @param path Device pathname, nullable.

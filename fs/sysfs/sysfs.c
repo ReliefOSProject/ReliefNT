@@ -365,6 +365,55 @@ static int sys_modules_walk(sys_visit visit,void *context)
     }
     return 0;
 }
+/** @brief Publish the fixed virtual consoles under their Linux device identities.
+ * @param visit Visitor. @param ctx Visitor context.
+ * @return Visitor result, or zero before console initialization.
+ */
+static int sys_virtual_ttys(sys_visit visit, void *ctx)
+{
+    uint32_t foreground = pty_vt_active();
+    if (!foreground)
+        return 0;
+
+    const char *device = "/sys/devices/virtual/tty/tty";
+    int rc = sys_emit(visit, ctx, "/sys/class/tty", A_DIR, 0, NULL);
+    if (rc)
+        return rc;
+    rc = sys_emit(visit, ctx, "/sys/devices/virtual/tty", A_DIR, 0, NULL);
+    if (rc)
+        return rc;
+
+    for (uint32_t vt = 0; vt <= VT_COUNT; ++vt) {
+        char path[RELIEFOS_FS_PATH_LEN], target[RELIEFOS_FS_PATH_LEN];
+        sys_path(path, device, vt, "");
+        rc = sys_emit(visit, ctx, path, A_DIR, vt, NULL);
+        if (rc)
+            return rc;
+        sys_path(path, device, vt, "/dev");
+        rc = sys_emit(visit, ctx, path, A_TTY_DEV, vt, NULL);
+        if (rc)
+            return rc;
+        sys_path(path, device, vt, "/uevent");
+        rc = sys_emit(visit, ctx, path, A_TTY_UEVENT, vt, NULL);
+        if (rc)
+            return rc;
+        sys_path(path, device, vt, "/subsystem");
+        rc = sys_emit(visit, ctx, path, A_LINK, vt, "../../../../class/tty");
+        if (rc)
+            return rc;
+        sys_path(target, "../../devices/virtual/tty/tty", vt, "");
+        sys_path(path, "/sys/class/tty/tty", vt, "");
+        rc = sys_emit(visit, ctx, path, A_LINK, vt, target);
+        if (rc)
+            return rc;
+        sys_path(path, "/sys/dev/char/4:", vt, "");
+        rc = sys_emit(visit, ctx, path, A_LINK, vt, target);
+        if (rc)
+            return rc;
+    }
+    return sys_emit(visit, ctx, SYSFS_TTY0_ACTIVE, A_TTY_ACTIVE, foreground, NULL);
+}
+
 /** @brief Walk sysfs nodes, including the empty cgroup2 mountpoint. */
 static int sys_walk(struct net_namespace *ns, const char *key, sys_visit visit, void *ctx)
 {
@@ -400,6 +449,10 @@ static int sys_walk(struct net_namespace *ns, const char *key, sys_visit visit, 
                                  "/sys/firmware/acpi",
                                  SYSFS_ACPI_TABLES};
     int ret;
+    if (!__builtin_strncmp(key, "/sys/class/tty", sizeof("/sys/class/tty") - 1) ||
+        !__builtin_strncmp(key, "/sys/devices/virtual/tty", sizeof("/sys/devices/virtual/tty") - 1) ||
+        !__builtin_strncmp(key, "/sys/dev/char/4:", sizeof("/sys/dev/char/4:") - 1))
+        return sys_virtual_ttys(visit, ctx);
     if (sysfs_input_key(key))
         return sysfs_input_walk(visit, ctx);
     for (uint32_t i = 0; i < sizeof(dirs) / sizeof(dirs[0]); ++i)
@@ -415,19 +468,10 @@ static int sys_walk(struct net_namespace *ns, const char *key, sys_visit visit, 
 #endif
     if ((ret = sys_emit(visit, ctx, "/sys/class/dmi/id", A_LINK, 0, "../../devices/virtual/dmi/id")))
         return ret;
-    uint32_t foreground = pty_vt_active();
-    if (foreground &&
-        ((ret = sys_emit(visit, ctx, "/sys/class/tty", A_DIR, 0, NULL)) ||
-         (ret = sys_emit(visit, ctx, "/sys/devices/virtual/tty", A_DIR, 0, NULL)) ||
-         (ret = sys_emit(visit, ctx, "/sys/devices/virtual/tty/tty0", A_DIR, 0, NULL)) ||
-         (ret = sys_emit(visit, ctx, "/sys/class/tty/tty0", A_LINK, 0,
-                         "../../devices/virtual/tty/tty0")) ||
-         (ret = sys_emit(visit, ctx, SYSFS_TTY0_ACTIVE, A_TTY_ACTIVE, foreground, NULL))))
-        return ret;
     if ((!__builtin_strcmp(key, "/sys/class") ||
          !__builtin_strcmp(key, "/sys/dev/char") ||
          !__builtin_strcmp(key, "/sys/devices/virtual")) &&
-        (ret = sysfs_input_walk(visit, ctx)))
+        ((ret = sys_virtual_ttys(visit, ctx)) || (ret = sysfs_input_walk(visit, ctx))))
         return ret;
     if((ret=sysfs_network_walk(ns,visit,ctx))) return ret;
     if((ret=sys_modules_walk(visit,ctx))) return ret;
@@ -657,6 +701,16 @@ static void sys_value(const struct sys_node *n, struct text_stream *s)
         break;
     case A_TTY_ACTIVE:
         text_string(s, "tty");
+        text_unsigned(s, n->index);
+        break;
+    case A_TTY_DEV:
+        text_string(s, "4:");
+        text_unsigned(s, n->index);
+        break;
+    case A_TTY_UEVENT:
+        text_string(s, "MAJOR=4\nMINOR=");
+        text_unsigned(s, n->index);
+        text_string(s, "\nDEVNAME=tty");
         text_unsigned(s, n->index);
         break;
     case A_DMI:

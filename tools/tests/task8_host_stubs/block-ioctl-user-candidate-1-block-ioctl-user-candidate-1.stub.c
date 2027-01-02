@@ -21,6 +21,10 @@ struct net_namespace *net_socket_namespace(int32_t handle)
     (void)handle;
     __builtin_trap();
 }
+/** @brief Trap if the block-only fixture reads VT keyboard flags. */
+__attribute__((noreturn)) void input_vt_lock_flags(void) { __builtin_trap(); }
+/** @brief Trap if the block-only fixture changes VT keyboard flags. */
+__attribute__((noreturn)) void input_vt_set_lock_flags(void) { __builtin_trap(); }
 /** @brief Trap if the block-only fixture reaches PTY number lookup. */
 __attribute__((noreturn)) uint32_t pty_number(uint32_t pty_id)
 {

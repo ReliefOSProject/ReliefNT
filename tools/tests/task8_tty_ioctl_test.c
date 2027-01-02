@@ -42,9 +42,39 @@ bool user_range_writable(uint64_t p,uint64_t n) {return user_range_ok(p,n);}
 int swap_prepare_user_range(struct task *task,uint64_t address,uint64_t size,bool writing)
 {assert(task==&current && address>=4096 && size<=32768);(void)writing;++preparations;
  return contended ? SWAP_STORAGE_CONTENDED : 0;}
+static uint8_t lock_flags;
+uint8_t input_vt_lock_flags(uint32_t number)
+{
+    assert(number == 1);
+    return lock_flags;
+}
+int input_vt_set_lock_flags(uint32_t number, uint64_t flags)
+{
+    assert(number == 1 && flags == 0x62);
+    lock_flags = flags;
+    return 0;
+}
+static void test_keyboard_flags(void)
+{
+    uint8_t bytes[] = {0xaa, 0xaa, 0xaa, 0xaa};
+    unsigned before = preparations;
+    assert(!syscall_legacy_ioctl(LINUX_SYS_IOCTL, 3, KDSKBLED, 0x62, 0, 0, 0));
+    assert(lock_flags == 0x62 && preparations == before);
+    contended = true;
+    assert(syscall_legacy_ioctl(LINUX_SYS_IOCTL, 3, KDGKBLED, (uintptr_t)bytes, 0, 0, 0)
+           == KERNEL_SYSCALL_SWAP_CONTENDED);
+    assert(bytes[0] == 0xaa);
+    contended = false;
+    current.controlling_pty_id = 2;
+    assert(syscall_legacy_ioctl(LINUX_SYS_IOCTL, 3, KDSKBLED, 0, 0, 0, 0) == -RELIEFOS_EPERM);
+    assert(!syscall_legacy_ioctl(LINUX_SYS_IOCTL, 3, KDGKBLED, (uintptr_t)bytes, 0, 0, 0));
+    assert(bytes[0] == 0x62 && bytes[1] == 0xaa && bytes[2] == 0xaa && bytes[3] == 0xaa);
+    current.controlling_pty_id = 1;
+}
 int main(void)
 {
     current.kind=TASK_KIND_USER;current.pid=1;current.controlling_pty_id=1;
+    test_keyboard_flags();
     struct linux_termios termios={0};
     contended=true;
     assert(syscall_legacy_ioctl(LINUX_SYS_IOCTL,3,TCSETSF,(uintptr_t)&termios,0,0,0)==KERNEL_SYSCALL_SWAP_CONTENDED);

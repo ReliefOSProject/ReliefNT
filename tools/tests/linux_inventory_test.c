@@ -334,6 +334,24 @@ static void check_foreground_sysfs(void)
     assert(!vfs_namespace_init(&ns, mount));
     vfs_mount_put(mount);
     assert(!vfs_namespace_root(&ns, &root));
+    for (uint32_t vt = 0; vt <= VT_COUNT; ++vt) {
+        char name[64], expected[64], data[64];
+        struct vfs_path dev = {0};
+        snprintf(name, sizeof(name), "class/tty/tty%u/dev", vt);
+        assert(!vfs_path_lookup(&ns, &root, &root, name, VFS_LOOKUP_FOLLOW, &dev));
+        uint32_t bytes;
+        int length = snprintf(expected, sizeof(expected), "4:%u\n", vt);
+        assert(!vfs_path_read(&dev, 0, data, sizeof(data), &bytes));
+        assert(bytes == (uint32_t)length && !memcmp(data, expected, bytes));
+        vfs_path_put(&dev);
+
+        snprintf(name, sizeof(name), "dev/char/4:%u/uevent", vt);
+        assert(!vfs_path_lookup(&ns, &root, &root, name, VFS_LOOKUP_FOLLOW, &dev));
+        length = snprintf(expected, sizeof(expected), "MAJOR=4\nMINOR=%u\nDEVNAME=tty%u\n", vt, vt);
+        assert(!vfs_path_read(&dev, 0, data, sizeof(data), &bytes));
+        assert(bytes == (uint32_t)length && !memcmp(data, expected, bytes));
+        vfs_path_put(&dev);
+    }
     /* Use the actual sysfs provider to check shared readonly reconfiguration. */
     assert(!vfs_path_remount_options(&root, MS_RDONLY, ""));
     assert(vfs_path_mount_flags(&root) & MS_RDONLY);

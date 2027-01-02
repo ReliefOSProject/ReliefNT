@@ -4,7 +4,8 @@
 #include "../../drivers/tty/input/input.c"
 #include "../../arch/x86_64/keyboard_led.h"
 static unsigned console_key_calls;
-uint32_t pty_vt_active(void) { return 1; }
+static uint32_t active_vt = 1;
+uint32_t pty_vt_active(void) { return active_vt; }
 void pty_console_key_event(uint8_t keycode, uint8_t pressed)
 { (void)keycode; (void)pressed; ++console_key_calls; }
 
@@ -57,6 +58,32 @@ static void test_evdev_damaged_records(void)
     assert(cursor == input_evdev_cursor_now());
 }
 
+
+static void test_vt_lock_flags(void)
+{
+    input_init();
+    assert(!input_vt_set_lock_flags(1, 0x72));
+    assert(input_num_lock_active() && !input_caps_lock_active());
+    input_push_key(KEY_CAPSLOCK, 1);
+    input_push_key(KEY_CAPSLOCK, 1);
+    input_push_key(KEY_CAPSLOCK, 0);
+    assert(input_vt_lock_flags(1) == 0x76 && input_caps_lock_active());
+    active_vt = 2;
+    assert(!input_caps_lock_active() && !input_num_lock_active());
+    input_push_key(KEY_SCROLLLOCK, 1);
+    input_push_key(KEY_SCROLLLOCK, 0);
+    input_push_key(KEY_NUMLOCK, 1);
+    input_push_key(KEY_NUMLOCK, 0);
+    assert(input_vt_lock_flags(2) == (K_SCROLLLOCK | K_NUMLOCK));
+    assert(input_vt_set_lock_flags(2, 0x08) == -EINVAL);
+    assert(input_vt_set_lock_flags(2, 0x80) == -EINVAL);
+    assert(input_vt_set_lock_flags(2, 0x100) == -EINVAL);
+    assert(input_vt_set_lock_flags(0, 0) == -EINVAL);
+    assert(input_vt_set_lock_flags(VT_COUNT + 1, 0) == -EINVAL);
+    assert(input_vt_lock_flags(2) == 3);
+    active_vt = 1;
+    assert(input_vt_lock_flags(1) == 0x76);
+}
 
 static void test_keyboard_led_protocol(void)
 {
@@ -182,6 +209,7 @@ void input_routing_fixture_checks(void)
     assert(console_key_calls == 0); /* Physical IRQ must not render a VT. */
     input_process_pending();
     assert(console_key_calls == 1);
+    test_vt_lock_flags();
     test_keyboard_led_protocol();
     test_evdev_damaged_records();
     test_pointer_streams();
