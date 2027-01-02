@@ -92,6 +92,17 @@ void input_handle_scancode(uint8_t keycode, uint8_t pressed);
  * The caller must hold the kernel execution transaction, without input_lock.
  */
 void input_process_pending(void);
+/** @brief Read a console's Linux keyboard flags, including the default high nibble.
+ * @param number Fixed virtual console number, or zero during early boot.
+ * @return Packed flags, or zero for an invalid VT.
+ */
+uint8_t input_vt_lock_flags(uint32_t number);
+/** @brief Set the current and default keyboard flags on a virtual console.
+ * @param number Fixed virtual console number.
+ * @param flags Linux KDSKBLED value, checked before narrowing.
+ * @return Zero on success, negative EINVAL for invalid numbers or flags.
+ */
+int input_vt_set_lock_flags(uint32_t number, uint64_t flags);
 uint8_t input_caps_lock_active(void);
 /** @brief Read the keyboard NumLock state for cooked terminal input.
  * @return Nonzero while NumLock is active, otherwise zero.

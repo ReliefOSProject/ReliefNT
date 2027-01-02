@@ -59,6 +59,8 @@ struct input_absinfo {
 #define KEY_SPACE 57
 #define KEY_CAPSLOCK 58
 #define KEY_F1 59
+#define KEY_NUMLOCK 69
+#define KEY_SCROLLLOCK 70
 #define KEY_F12 88
 #define KEY_RIGHTCTRL 97
 #define KEY_RIGHTALT 100

@@ -38,6 +38,7 @@ struct task_file *sched_task_file_at(struct task *task, uint32_t index)
 }
 
 struct task *sched_current_task(void) { return &current; }
+uint32_t pty_vt_active(void) { return 1; }
 
 struct task_file *task_file_for_fd(struct task *task, int fd)
 {

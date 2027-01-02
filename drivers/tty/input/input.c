@@ -11,6 +11,7 @@
 #include <reliefnt/power.h>
 #include <reliefnt/export.h>
 #include <linux/input.h>
+#include <linux/kd.h>
 #include <linux/errno.h>
 
 #define INPUT_QUEUE_CAP 512U
@@ -235,11 +236,28 @@ const struct input_evdev_identity *input_evdev_identity(uint32_t device_kind)
     return index < STORAGE_EVDEV_COUNT ? &devices[index] : NULL;
 }
 
-static uint8_t caps_lock_active, num_lock_active;
+/* Linux packs the current flags in bits 0..2 and defaults in bits 4..6.
+ * Slot zero covers early keyboard input before the VTs are initialized. */
+static uint8_t vt_lock_flags[VT_COUNT + 1];
+
+/** @copydoc input_vt_lock_flags */
+uint8_t input_vt_lock_flags(uint32_t number)
+{
+    if (number > VT_COUNT) return 0;
+    return __atomic_load_n(&vt_lock_flags[number], __ATOMIC_RELAXED);
+}
+
+/** @copydoc input_vt_set_lock_flags */
+int input_vt_set_lock_flags(uint32_t number, uint64_t flags)
+{
+    if (!number || number > VT_COUNT || (flags & ~0x77ULL)) return -EINVAL;
+    __atomic_store_n(&vt_lock_flags[number], (uint8_t)flags, __ATOMIC_RELAXED);
+    return 0;
+}
 
 uint8_t input_caps_lock_active(void)
 {
-    return __atomic_load_n(&caps_lock_active, __ATOMIC_RELAXED);
+    return (input_vt_lock_flags(pty_vt_active()) & K_CAPSLOCK) != 0;
 }
 
 /** @brief Read the keyboard NumLock state for cooked terminal input.
@@ -247,7 +265,7 @@ uint8_t input_caps_lock_active(void)
  */
 uint8_t input_num_lock_active(void)
 {
-    return __atomic_load_n(&num_lock_active, __ATOMIC_RELAXED);
+    return (input_vt_lock_flags(pty_vt_active()) & K_NUMLOCK) != 0;
 }
 
 static void evdev_set_key(uint32_t index, uint16_t code, int32_t value)
@@ -597,8 +615,8 @@ void input_init(void)
     input_graphical_vt = 0;
     pending_key_head = pending_key_tail = 0;
     evdev_mouse_buttons = 0;
-    __atomic_store_n(&caps_lock_active, 0, __ATOMIC_RELAXED);
-    __atomic_store_n(&num_lock_active, 0, __ATOMIC_RELAXED);
+    for (unsigned vt = 0; vt <= VT_COUNT; ++vt)
+        __atomic_store_n(&vt_lock_flags[vt], 0, __ATOMIC_RELAXED);
     vmmouse_relative_buttons = 0;
     vmmouse_absolute_buttons = 0;
     vmmouse_x = vmmouse_y = 0;
@@ -754,16 +772,19 @@ void input_push_key(uint8_t keycode, uint8_t pressed)
     };
     kernel_spin_lock_irqsave(&input_lock, &flags);
     bool down = evdev_key_down(0, code);
-    if (code == KEY_CAPSLOCK && pressed && !down) {
-        __atomic_store_n(&caps_lock_active, !caps_lock_active, __ATOMIC_RELAXED);
+    uint32_t vt = pty_vt_active();
+    if (pressed && !down && vt <= VT_COUNT) {
+        uint8_t toggle = 0;
+        if (code == KEY_CAPSLOCK) toggle = K_CAPSLOCK;
+        if (code == KEY_NUMLOCK) toggle = K_NUMLOCK;
+        if (code == KEY_SCROLLLOCK) toggle = K_SCROLLLOCK;
+        if (toggle) __atomic_fetch_xor(&vt_lock_flags[vt], toggle, __ATOMIC_RELAXED);
     }
-    if (code == 69 && pressed && !down) /* Linux KEY_NUMLOCK */
-        __atomic_store_n(&num_lock_active, !num_lock_active, __ATOMIC_RELAXED);
-    event.modifiers = caps_lock_active ? 1U : 0U;
+    event.modifiers = (input_vt_lock_flags(vt) & K_CAPSLOCK) != 0;
     push_event(&event);
     /* Repeat the absolute LED state before each key so readers opening late
      * or recovering from queue overflow cannot interpret keys with stale locks. */
-    evdev_publish(STORAGE_DEV_KIND_KEYBOARD, EV_LED, LED_CAPSL, caps_lock_active);
+    evdev_publish(STORAGE_DEV_KIND_KEYBOARD, EV_LED, LED_CAPSL, event.modifiers);
     evdev_publish(STORAGE_DEV_KIND_KEYBOARD, EV_KEY, code,
                   pressed ? (down ? 2 : 1) : 0);
     evdev_publish(STORAGE_DEV_KIND_KEYBOARD, EV_SYN, SYN_REPORT, 0);
@@ -815,8 +836,12 @@ int input_evdev_write(uint32_t device_kind, const void *buffer, uint32_t length)
         const struct input_event *event = &records[i];
         if (device_kind == STORAGE_DEV_KIND_KEYBOARD &&
             event->type == EV_LED && event->code == LED_CAPSL) {
-            __atomic_store_n(&caps_lock_active, event->value != 0u,
-                             __ATOMIC_RELAXED);
+            uint32_t vt = pty_vt_active();
+            if (vt > VT_COUNT) return -EINVAL;
+            if (event->value)
+                __atomic_fetch_or(&vt_lock_flags[vt], K_CAPSLOCK, __ATOMIC_RELAXED);
+            else
+                __atomic_fetch_and(&vt_lock_flags[vt], (uint8_t)~K_CAPSLOCK, __ATOMIC_RELAXED);
         }
     }
     return (int)length;

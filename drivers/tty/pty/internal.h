@@ -18,7 +18,6 @@
 #include <linux/input.h>
 
 #define PTY_SESSION_PAGE_SIZE 32u
-#define VT_COUNT 6u
 #define PTY_INPUT_CAP 1024u
 #define PTY_OUTPUT_CAP 8192u
 

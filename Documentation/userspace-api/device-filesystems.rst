@@ -206,6 +206,11 @@ devpts 挂载选项
 文本虚拟终端的 ``K_XLATE`` 和 ``K_UNICODE`` 键盘模式均支持 ``Ctrl+Alt+F1``
 至 ``Ctrl+Alt+F6`` 切换，遵循既有终端交接流程。Unicode 模式保留 UTF-8 输入。
 
+内核通过 ``/sys/class/tty/ttyN/dev`` 和 ``/sys/dev/char/4:N`` 发布
+``tty0`` 至 ``tty6`` 的设备号和链接。每个虚拟终端独立保存键盘锁状态。``KDGKBLED``
+写回一个字节，低三位表示当前状态，第 4 至 6 位表示默认值。``KDSKBLED`` 接受相同布局的整数，要求调用者拥有该控制终端或
+``CAP_SYS_TTY_CONFIG``。
+
 有虚拟终端时，只读的 ``/sys/class/tty/tty0/active`` 通过类链接访问
 ``/sys/devices/virtual/tty/tty0/active``，读取返回当前前台终端的名称，如
 ``tty1`` 加换行。前台实际切换时唤醒等待者；仅修改图形模式、仅请求切换

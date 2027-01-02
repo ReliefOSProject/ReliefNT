@@ -5,6 +5,8 @@
 
 #include "../../drivers/tty/input/input.c"
 
+uint32_t pty_vt_active(void) { return 1; }
+
 void kernel_spin_lock_irqsave(struct kernel_spinlock *lock, uint64_t *flags)
 {
     (void)lock;
