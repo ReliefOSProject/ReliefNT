@@ -15,9 +15,12 @@ class VirtioBlock(unittest.TestCase):
             binary = Path(directory) / "virtio-blk"
             subprocess.run([
                 os.environ.get("HOSTCC", "clang"), "-std=gnu11", "-O1", "-g",
-                "-fsanitize=address,undefined", "-Wall", "-Wextra", "-Werror",
-                "-Iinclude", "-Iinclude/uapi", "tools/tests/virtio_blk_test.c",
-                "drivers/storage/virtio_blk/request.c", "drivers/virtio/queue.c",
+                "-std=c11", "-D__KERNEL__", "-DMODULE", "-fsanitize=address,undefined",
+                "-Wall", "-Wextra", "-Werror", "-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections",
+                "-Itools/tests/host-include", "-Iinclude", "-Iinclude/uapi",
+                "tools/tests/virtio_blk_test.c", "tools/tests/virtio_host_fixture.c",
+                "tools/tests/host_spinlock_fixture.c", "drivers/block/virtio_blk.c",
+                "drivers/virtio/virtio_ring.c", "kernel/dma/scatterlist.c", "lib/sg_pool.c",
                 "-o", str(binary),
             ], cwd=ROOT, check=True)
             subprocess.run([str(binary)], check=True, timeout=15)

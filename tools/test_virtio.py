@@ -14,11 +14,13 @@ class VirtioQueue(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="reliefnt-virtio-") as directory:
             binary = Path(directory) / "queue"
             subprocess.run([
-                os.environ.get("HOSTCC", "clang"), "-std=gnu11", "-O1", "-g",
+                os.environ.get("HOSTCC", "clang"), "-std=c11", "-D__KERNEL__", "-O1", "-g",
                 "-fsanitize=address,undefined", "-Wall", "-Wextra", "-Werror",
-                "-pthread",
-                "-Iinclude", "-Iinclude/uapi", "tools/tests/virtio_queue_test.c",
-                "drivers/virtio/queue.c", "-o", str(binary),
+                "-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections",
+                "-Itools/tests/host-include", "-Iinclude", "-Iinclude/uapi",
+                "tools/tests/virtio_queue_test.c", "tools/tests/virtio_host_fixture.c",
+                "tools/tests/host_spinlock_fixture.c", "drivers/virtio/virtio_ring.c",
+                "kernel/dma/scatterlist.c", "-o", str(binary),
             ], cwd=ROOT, check=True)
             subprocess.run([str(binary)], cwd=ROOT, check=True, timeout=15)
 
