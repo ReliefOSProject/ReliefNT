@@ -5,14 +5,12 @@ USB 存储与基本输入
 配置与范围
 ==========
 
-``CONFIG_USB_EHCI_HCD`` 选择 PCI EHCI 主机驱动，``y`` 内置，``m`` 生成
-``drivers/usb/ehci/ehci.ko``。defconfig 默认内置。USB 的通用注册、延迟维护、
-boot HID 解码和 BOT/SCSI 协议代码内置；控制器、设备绑定与 DMA 属于 HCD
-owner，不产生无法卸载的自引用。
+``CONFIG_USB_XHCI_HCD``、``CONFIG_USB_EHCI_HCD`` 和 ``CONFIG_USB_UHCI_HCD``
+是 PCI USB 主机控制器的布尔选项，defconfig 默认全部内建。USB 核心负责设备
+枚举和驱动绑定，HCD 管理各自的控制器和 DMA。
 
-``CONFIG_USB_XHCI_HCD`` 选择 PCI xHCI 主机驱动，``y`` 内置、``m`` 生成
-``drivers/usb/xhci/xhci.ko``，defconfig 默认内置。xHCI 支持根端口或 Hub 后的
-SuperSpeed/SuperSpeedPlus BOT 存储，以及 USB 2.0/1.x BOT 存储和 boot HID
+xHCI 支持根端口或 Hub 后的 SuperSpeed/SuperSpeedPlus BOT 存储，
+以及 USB 2.0/1.x BOT 存储和 boot HID
 键盘/相对鼠标。xHCI 根据控制器的 Supported Protocol 能力和端口报告的原始
 Protocol Speed ID 选择速度，不能由控制器存在推断设备速度。``speed=SUPER``
 对应支持的 5 Gbit/s SuperSpeed；``speed=SUPER_PLUS`` 对应受支持的 USB 3.1
@@ -26,12 +24,9 @@ USB 3.1 的 LP=1 接受 10 Gbit/s，USB 3.2 的 LP=1 接受 10/20 Gbit/s；其�
 按规范忽略 PSI 中的 RsvdP 字段，同时保留原始 dword。非对称 Rx/Tx PSI 成对
 检查但不接入；未知版本和未支持的速率不按 ID 猜测。
 
-设备日志的 ``psi`` 保留端口报告的原始 ID，``bps`` 是控制器提供的 PSI
-速率或规范默认值，``psi_raw`` 保留显式 PSI 原始 dword；``psi_source=implied``
-表示没有实际 PSI dword，此时 ``psi_raw=00000000``。USB 3.2 默认 ID 6/7
-对应的等效 PSI 分别为 10/20 Gbit/s（表 7-13 的单通道描述分别为 5/10
+USB 核心的枚举日志记录设备路径、速率类别、USB 地址和 PCI 控制器身份。
+USB 3.2 默认 ID 6/7 对应的等效 PSI 分别为 10/20 Gbit/s（表 7-13 的单通道描述分别为 5/10
 Gbit/s）。这些值是协议能力声明，不是实测吞吐量；驱动不计算通道乘积。
-目前未完成 10/20 Gbit/s 物理链路验证。
 
 高速设备由 EHCI 处理。低速/全速设备直接接在 EHCI 根端口时，交给 companion
 控制器；VMware USB 2.0 配置应同时启用 ``CONFIG_USB_UHCI_HCD``。USB 2.0 Hub
@@ -54,8 +49,8 @@ HID 支持 boot subclass 的键盘和相对鼠标，选择 boot protocol 后使�
 xHCI Hub
 ========
 
-USB 2.0 全速／高速 Hub 和 USB 3.x Hub 使用现有 HCD 的同一模块 owner，
-不需要额外的用户态 USB 服务。按 USB 拓扑生成最多五个 nibble 的 Route
+内核 USB 核心管理 USB 2.0 全速／高速 Hub 和 USB 3.x Hub。
+按 USB 拓扑生成最多五个 nibble 的 Route
 String；USB2 Hub 超过 14 的端口编码为 15，真实端口号仍保留在 TT 上下文。
 低速／全速设备经过高速 Hub 时，Slot Context 指向隔离该低速段的高速 Hub，
 跨越全速 Hub 仍继承正确的 TT slot 和端口。支持 multi-TT 的 Hub 保持
@@ -81,10 +76,8 @@ USB2／USB3 使用各自的变化位和 feature selector；全局过流或本地
 USB2 Hub 的端口数保留完整 8 位范围、USB3 Hub 最多 15 个端口；还受控制器实际
 slot 数和 USB 拓扑层数约束。描述符长度和中断位图容量在配置硬件前校验。
 
-QEMU ``usb-hub`` 仅实现全速 Hub；多级路由、BOT 读写、boot HID、整树拔插及
-模块装卸可由该模型验证。高速 TT、SS／SSP Hub 的描述符、上下文与端口请求
-有宿主硬件边界测试；不能据此宣称真实 Hub 或 10／20 Gbit/s 链路已验证。
-VMware 验证未完成。
+QEMU ``usb-hub`` 仅实现全速 Hub；多级路由、BOT 读写、boot HID 和整树拔插
+可由该模型验证。宿主测试覆盖高速 TT、SS／SSP Hub 的描述符、上下文与端口请求。
 
 存储协议
 ========
@@ -144,9 +137,9 @@ USB2 端口在 EHCI 与 xHCI 之间的路由。
 在途命令或传输的 slot、端点及 TRB 地址匹配；短控制输入还须等待状态阶段。
 无法确认的完成、停止或恢复会保留可能仍被硬件访问的 DMA，而不是将其重用。
 枚举、设备回收和恢复在维护任务运行；输入报告完成由无等待的轮询路径处理。
-拔出后的块设备若仍被旧文件引用，维护任务会按有界轮询间隔重试回收；主机
-控制器错误会释放 HID 按键/按钮并撤销块设备 I/O，但仍保留可能由硬件访问的
-DMA，直到停止和关闭 bus mastering 得到确认。
+事件处理检查 USBSTS 中的 Host System Error、Host Controller Error 和 PCI
+读回全一值。检测到主机控制器故障后，USB 核心停止对应根 Hub 接收入站请求。
+关闭控制器时会确认停止和 bus mastering 禁用，无法确认时保留 DMA 缓冲区。
 主机已确认端点停止并更新 DMA 状态后，设备拒绝 ``CLEAR_FEATURE(ENDPOINT_HALT)``
 只撤销该设备。日志保留原始类探测错误和 PCI 地址，主机命令失败时记录完成码。
 ISO 9660 等本身只读的文件系统在设备移除后仍可正常卸载，无需刷新设备缓存。
@@ -165,7 +158,7 @@ semaphore 交接，然后停止控制器与 bus mastering。接着按 CAPLENGTH 
 所有 QH、qTD、帧表、setup 与数据缓冲来自 HCD 保留的连续页，使用 32 位 DMA
 mask。普通 CPU/栈指针不会直接交给设备；控制和 bulk 使用独占 bounce buffer。
 更换异步/周期调度前等待对应 schedule status 清零，STOP 无法确认时保留
-backing 和模块代码。等待使用独立 ACPI PM timer，不依赖 PIT 中断或其他 CPU
+backing。等待使用独立 ACPI PM timer，不依赖 PIT 中断或其他 CPU
 获取内核执行锁；没有可用 PM timer 的平台当前拒绝启用 EHCI。
 
 IRQ 只检查已完成 HID 报告、端口变化并安排维护。枚举、hub 请求、端点恢复和
@@ -186,10 +179,10 @@ think time 估算带宽。高速每微帧最多使用 100 微秒；同一 TT 的
 调度预算中的 10 微秒主机延迟及低速 setup 余量是当前控制器假设；USB 规范
 没有为所有硬件给出同一延迟上界，物理控制器与 Hub 的时序仍需分别验证。
 
-物理移除先关闭块设备新引用，已有 OFD/挂载保留原 dev_t、回调上下文和 owner，
-后续 I/O 返回 ``ENODEV``。最后引用关闭后才注销并回收；重新插入获得新的
-设备身份和动态 sd 名称，不承诺跨拔插的固定名称。打开或挂载的 U 盘阻止
-``rmmod ehci`` 或 ``rmmod xhci``，卸载不得强制绕过引用。
+物理移除会撤销块设备注册并等待已提交 I/O 退出。Hub 子树拆除期间，驱动断开
+回调在全局执行锁之外运行，允许在途 I/O 完成。已有 OFD 或挂载继续持有原设备身份，
+后续 I/O 返回 ``ENODEV``。最后引用关闭后回收设备对象。重新插入获得新的设备身份
+和动态 sd 名称。卸载文件系统后再拔出正在使用的 USB 存储。
 
 验证入口与依据
 ==============

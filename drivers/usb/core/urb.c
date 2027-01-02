@@ -96,6 +96,8 @@ int usb_hcd_link_urb_to_ep(struct usb_hcd *hcd, struct urb *urb)
     spin_lock_irqsave(&urb_lock, flags);
     int rc = 0;
     if (atomic_read(&urb->reject)) rc = -EPERM;
+    else if (__atomic_load_n(&urb->dev->state, __ATOMIC_ACQUIRE) == USB_STATE_NOTATTACHED)
+        rc = -ENODEV;
     else if (!urb->ep->enabled) rc = -ENOENT;
     else if (!urb->dev->can_submit) rc = -EHOSTUNREACH;
     else if (!HCD_RH_RUNNING(hcd) || HCD_DEAD(hcd)) rc = -ESHUTDOWN;
@@ -170,7 +172,9 @@ int usb_submit_urb(struct urb *urb, gfp_t flags)
     if (!urb || !urb->complete) return -EINVAL;
     if (urb->hcpriv) return -EBUSY;
     struct usb_device *dev = urb->dev;
-    if (!dev || !dev->bus || dev->state < USB_STATE_DEFAULT) return -ENODEV;
+    if (!dev || !dev->bus) return -ENODEV;
+    enum usb_device_state state = __atomic_load_n(&dev->state, __ATOMIC_ACQUIRE);
+    if (state < USB_STATE_DEFAULT) return -ENODEV;
     struct usb_host_endpoint *ep = usb_pipe_endpoint(dev, urb->pipe);
     if (!ep) return -ENOENT;
     bool in = usb_endpoint_dir_in(&ep->desc);
@@ -179,7 +183,7 @@ int usb_submit_urb(struct urb *urb, gfp_t flags)
         if (!req) return -ENOEXEC;
         if (le16_to_cpu(req->wLength) != urb->transfer_buffer_length) return -EBADR;
         in = (req->bRequestType & USB_DIR_IN) && req->wLength;
-    } else if (dev->state < USB_STATE_CONFIGURED) return -ENODEV;
+    } else if (state < USB_STATE_CONFIGURED) return -ENODEV;
     if (!usb_endpoint_maxp(&ep->desc) || urb->transfer_buffer_length > INT32_MAX) return -EMSGSIZE;
     if (urb->transfer_buffer_length && !urb->transfer_buffer && !urb->num_sgs &&
         !(urb->transfer_flags & URB_NO_TRANSFER_DMA_MAP)) return -EINVAL;

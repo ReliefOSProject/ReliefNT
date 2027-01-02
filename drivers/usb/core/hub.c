@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include <reliefnt/lock.h>
 #include "usb.h"
+#include <linux/array_size.h>
 #include <linux/errno.h>
 #include <linux/printk.h>
 #include <linux/delay.h>
@@ -35,6 +36,8 @@ int usb_new_device(struct usb_device *udev)
 
 /** @brief Withdraw a port's interfaces and device before dropping its reference.
  * @param pdev Port storage, cleared on entry. Driver-held references remain valid.
+ * @par Context
+ * Sleepable hub worker context. Disconnect callbacks may drain in-flight I/O.
  */
 void usb_disconnect(struct usb_device **pdev)
 {
@@ -42,13 +45,20 @@ void usb_disconnect(struct usb_device **pdev)
     struct usb_device *udev = *pdev;
     *pdev = NULL;
     usb_set_device_state(udev, USB_STATE_NOTATTACHED);
-    unsigned long flags;
-    kernel_execution_lock_irqsave(&flags);
-    udev->can_submit = 0;
+
+    /* Complete outstanding USB requests before a disconnect callback waits
+     * for its callers. This also releases synchronous storage requests
+     * blocked in the transport after the underlying hub disappears. */
+    for (unsigned int i = 0; i < ARRAY_SIZE(udev->ep_in); ++i) {
+        usb_hcd_flush_endpoint(udev, udev->ep_in[i]);
+        if (udev->ep_out[i] != udev->ep_in[i])
+            usb_hcd_flush_endpoint(udev, udev->ep_out[i]);
+    }
+
+    /* Hub unbind recurses into child ports and may sleep. */
     usb_disable_device(udev, 0);
     if (device_is_registered(&udev->dev)) device_del(&udev->dev);
     release_devnum(udev);
-    kernel_execution_unlock_irqrestore(flags);
     struct usb_hcd *hcd = bus_to_hcd(udev->bus);
     if (udev->parent && hcd->driver->free_dev) hcd->driver->free_dev(hcd, udev);
     usb_put_dev(udev);
@@ -237,9 +247,10 @@ static void port_event(struct usb_hub *hub, struct usb_port *port)
         usb_disconnect(&child);
         return;
     }
-    pr_info("[usb] %s %s device %d using %s vid=%04x pid=%04x\n", dev_name(&child->dev),
+    pr_info("[usb] %s %s device %d using %s vid=%04x pid=%04x addr=%u controller=%s\n", dev_name(&child->dev),
             usb_speed_string(child->speed), child->devnum, hcd->driver->description,
-            le16_to_cpu(child->descriptor.idVendor), le16_to_cpu(child->descriptor.idProduct));
+            le16_to_cpu(child->descriptor.idVendor), le16_to_cpu(child->descriptor.idProduct),
+            child->devaddr, dev_name(child->bus->controller));
 }
 
 static void hub_event(struct work_struct *work)
