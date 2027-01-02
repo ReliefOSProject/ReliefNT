@@ -1,301 +1,529 @@
-#define _GNU_SOURCE
+/* SPDX-License-Identifier: Apache-2.0 */
 #include <assert.h>
 #include <stdio.h>
-#include <string.h>
 #include <stdlib.h>
-#include <sys/mman.h>
-#include "../../drivers/net/e1000/e1000_main.c"
-#define g_e1000 (*devices)
-void *kernel_malloc(size_t size) { return calloc(1, size); }
-void kernel_free(void *p) { free(p); }
+#include <string.h>
+#include <asm/byteorder.h>
+#include <linux/byteorder/generic.h>
+#include <linux/dma-mapping.h>
+#include <linux/etherdevice.h>
+#include <linux/module.h>
+#include <linux/pci.h>
 
-static unsigned allocations, allocation_limit = 1024;
-static uint64_t next_physical = 0x100000ULL;
-#define TEST_E1000_BAR_PHYS 0xfebc0000ULL
-#define TEST_E1000_REGISTER_BYTES 0x5408ULL
-static uint64_t fixture_bar = TEST_E1000_BAR_PHYS;
-static struct { uint64_t phys; uint32_t pages; void *host; } allocation_map[1024];
-static int registration_error;
-static int stuck_reset, teardown_error;
-static int multi_mode, stuck_second;
-static const struct reliefnt_netdev_ops *networks[2];
-static void *contexts[2];
-static unsigned network_count;
-static uint64_t fixture_tick;
-static int fail_mmio_map;
-static unsigned mmio_map_calls, mmio_maps, mmio_unmaps;
-static uint16_t command_bits;
-static uint8_t *registers;
-static uint16_t command_bits_second;
-static uint8_t *registers_second;
-static uint64_t ticks(void) { return fixture_tick; }
-void kernel_spin_lock_irqsave(struct kernel_spinlock *lock, uint64_t *flags)
-{ assert(!lock->state); lock->state = 1; *flags = 0; }
-void kernel_spin_unlock_irqrestore(struct kernel_spinlock *lock, uint64_t flags)
-{ assert(lock->state == 1 && !flags); lock->state = 0; }
-static uint64_t allocate(uint32_t count)
+/* 82545EM BAR0 and legacy descriptor fields used by the device model. */
+#define E1000_VENDOR_INTEL 0x8086u
+#define E1000_DEVICE_82545EM 0x100fu
+#define E1000_REG_CTRL 0x0000u
+#define E1000_REG_STATUS 0x0008u
+#define E1000_REG_RCTL 0x0100u
+#define E1000_REG_RDBAL 0x2800u
+#define E1000_REG_RDBAH 0x2804u
+#define E1000_REG_RDLEN 0x2808u
+#define E1000_REG_RDT 0x2818u
+#define E1000_REG_TDBAL 0x3800u
+#define E1000_REG_TDBAH 0x3804u
+#define E1000_REG_TDLEN 0x3808u
+#define E1000_REG_TDT 0x3818u
+#define E1000_REG_RAL 0x5400u
+#define E1000_REG_RAH 0x5404u
+#define E1000_REGISTER_BYTES 0x5408u
+#define E1000_CTRL_SLU (1u << 6)
+#define E1000_CTRL_RST (1u << 26)
+#define E1000_STATUS_LINK (1u << 1)
+#define E1000_RCTL_EN (1u << 1)
+#define E1000_RAH_AV (1u << 31)
+#define E1000_RX_STATUS_DD 1u
+#define E1000_RX_STATUS_EOP 2u
+#define E1000_TX_STATUS_DD 1u
+#define E1000_RX_COUNT 256u
+#define E1000_TX_COUNT 128u
+#define RING_ALLOCATIONS (E1000_RX_COUNT + E1000_TX_COUNT + 2)
+#define RX_FRAME_SIZE 1460u
+
+struct rx_descriptor {
+    u64 addr;
+    u16 length, checksum;
+    u8 status, errors;
+    u16 special;
+};
+
+struct tx_descriptor {
+    u64 addr;
+    u16 length;
+    u8 cso, cmd, status, css;
+    u16 special;
+};
+
+_Static_assert(sizeof(struct rx_descriptor) == 16, "82545EM RX descriptor size");
+_Static_assert(sizeof(struct tx_descriptor) == 16, "82545EM TX descriptor size");
+
+struct dma_buffer {
+    void *cpu;
+    size_t size;
+    dma_addr_t bus;
+};
+
+struct test_controller {
+    struct pci_dev pci;
+    u64 dma_mask;
+    u32 regs[E1000_REGISTER_BYTES / sizeof(u32)];
+    u16 command;
+    bool region, mapped, reset_stuck, fail_map, transactions_pending;
+    int register_error;
+    size_t dma_live, dma_limit;
+    dma_addr_t dma_next;
+    struct dma_buffer dma[RING_ALLOCATIONS];
+    struct napi_struct *napi;
+    unsigned int received;
+    u8 next_payload;
+    bool fail_skb_alloc;
+};
+
+static struct test_controller primary, secondary;
+static struct pci_driver *driver;
+static unsigned int netdev_count, skb_count;
+static u64 ticks;
+
+struct module __this_module;
+int init_module(void);
+void cleanup_module(void);
+
+int __pci_register_driver(struct pci_driver *candidate, struct module *owner, const char *name)
 {
-    if (allocations == allocation_limit) return 0;
-    void *p = mmap(NULL, count * 4096u, PROT_READ | PROT_WRITE,
-                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    assert(p != MAP_FAILED);
-    uint32_t slot;
-    for (slot = 0; slot < 1024; ++slot) if (!allocation_map[slot].phys) break;
-    assert(slot < 1024 && next_physical <= UINT64_MAX - (uint64_t)count * 4096U);
-    allocation_map[slot].phys = next_physical;
-    allocation_map[slot].pages = count;
-    allocation_map[slot].host = p;
-    next_physical += (uint64_t)count * 4096U;
-    ++allocations;
-    return allocation_map[slot].phys;
-}
-static void *physical_alias(uint64_t address)
-{
-    for (uint32_t slot = 0; slot < 1024; ++slot) {
-        uint64_t bytes = (uint64_t)allocation_map[slot].pages * 4096U;
-        if (allocation_map[slot].phys && address >= allocation_map[slot].phys &&
-            address - allocation_map[slot].phys < bytes)
-            return (uint8_t *)allocation_map[slot].host +
-                   (address - allocation_map[slot].phys);
-    }
-    return NULL;
-}
-static void release(uint64_t p, uint32_t count)
-{
-    assert(allocations);
-    for (uint32_t slot = 0; slot < 1024; ++slot) if (allocation_map[slot].phys == p) {
-        assert(allocation_map[slot].pages == count);
-        assert(munmap(allocation_map[slot].host, count * 4096u) == 0);
-        memset(&allocation_map[slot], 0, sizeof(allocation_map[slot]));
-        --allocations;
-        return;
-    }
-    assert(!"unknown or duplicate physical free");
-}
-static int find(uint16_t vendor, uint16_t device, struct reliefos_driver_pci_device *out)
-{
-    if (vendor != 0x8086 || device != 0x100f) return -1;
-    *out = (struct reliefos_driver_pci_device){.vendor_id = vendor, .device_id = device, .class_code = 2};
+    assert(!driver && owner == &__this_module && strcmp(name, "e1000") == 0);
+    driver = candidate;
     return 0;
 }
-static int enumerate(uint32_t index, struct reliefos_driver_pci_device *out)
+
+void pci_unregister_driver(struct pci_driver *candidate)
 {
-    if (index > (unsigned)multi_mode) return -19;
-    int rc=find(0x8086, 0x100f, out);
-    if (!rc) out->slot=(uint8_t)index;
-    return rc;
-}
-/** @brief Return the configured low or 64-bit fixture BAR configuration word.
- * @param b Bus. @param s Slot. @param f Function. @param offset Config byte offset.
- * @return Selected BAR register value, or zero for other offsets.
- */
-static uint32_t read32(uint8_t b, uint8_t s, uint8_t f, uint8_t offset)
-{
-    (void)b; (void)f;
-    uint64_t device_bar=fixture_bar+(s ? 0x100000u : 0);
-    if (offset == 0x10) return (uint32_t)device_bar | (device_bar > UINT32_MAX ? 4u : 0);
-    return offset == 0x14 ? (uint32_t)(device_bar >> 32) : 0;
-}
-static uint16_t read16(uint8_t b, uint8_t s, uint8_t f, uint8_t offset)
-{ (void)b; (void)f; (void)offset; return s ? command_bits_second : command_bits; }
-static void write16(uint8_t b, uint8_t s, uint8_t f, uint8_t offset, uint16_t value)
-{ (void)b; (void)f; (void)offset; if (s) command_bits_second=value; else command_bits=value; }
-/** @brief Lease the configured fixture BAR through the driver API.
- * @param phys Exact BAR physical address. @param bytes Register aperture bytes.
- * @return Borrowed emulated register alias or NULL on injected failure.
- */
-static void *map_mmio(uint64_t phys, uint64_t bytes)
-{
-    assert(phys == fixture_bar || (multi_mode && phys == fixture_bar+0x100000u));
-    assert(bytes == TEST_E1000_REGISTER_BYTES);
-    uint16_t command=phys==fixture_bar ? command_bits : command_bits_second;
-    assert(!(command & (PCI_COMMAND_IO | PCI_COMMAND_MEMORY |
-                             PCI_COMMAND_BUS_MASTER)));
-    ++mmio_map_calls;
-    if (fail_mmio_map) return NULL;
-    ++mmio_maps;
-    return phys==fixture_bar ? registers : registers_second;
-}
-static void unmap_mmio(void *pointer, uint64_t bytes)
-{
-    assert((pointer == registers || pointer == registers_second) && bytes == TEST_E1000_REGISTER_BYTES);
-    uint16_t command=pointer==registers ? command_bits : command_bits_second;
-    assert(!(command & PCI_COMMAND_BUS_MASTER));
-    assert(mmio_maps > mmio_unmaps);
-    ++mmio_unmaps;
-}
-static void pause_ms(uint64_t ms)
-{
-    (void)ms;
-    if(!stuck_reset) *(uint32_t *)(registers + E1000_REG_CTRL) &= ~(1u << 26);
-    if(registers_second && !stuck_reset && !stuck_second)
-        *(uint32_t *)(registers_second + E1000_REG_CTRL) &= ~(1u << 26);
-}
-static void report_teardown(int error) { teardown_error=error; }
-static void log_text(const char *text) { (void)text; }
-static void log_record(enum console_log_level level, const char *format, ...)
-{ (void)level; (void)format; }
-int driver_register_netdev(const struct reliefnt_netdev_ops *ops, void *context, uint32_t *id)
-{
-    assert(ops->is_ready(context));
-    if (registration_error) return registration_error;
-    if (multi_mode) { assert(network_count<2); networks[network_count]=ops; contexts[network_count++]=context; }
-    *id=2; return 0;
+    assert(driver == candidate && !netdev_count);
+    driver = NULL;
 }
 
-/** @brief Exercise complete e1000 lifecycle, high BAR and high DMA descriptors.
- * @return Zero after all fixture assertions succeed.
- */
+static struct test_controller *controller(const struct pci_dev *pdev)
+{
+    return container_of(pdev, struct test_controller, pci);
+}
+
+static struct test_controller *net_controller(const struct net_device *dev)
+{
+    return controller(to_pci_dev(dev->dev.parent));
+}
+
+u64 time_ticks(void)
+{
+    return ticks;
+}
+
+int _printk(const char *format, ...)
+{
+    (void)format;
+    return 0;
+}
+
+int pci_read_config_word(const struct pci_dev *pdev, int where, u16 *value)
+{
+    assert(where == PCI_COMMAND);
+    *value = controller(pdev)->command;
+    return 0;
+}
+
+int pci_write_config_word(const struct pci_dev *pdev, int where, u16 value)
+{
+    assert(where == PCI_COMMAND);
+    controller(pdev)->command = value;
+    return 0;
+}
+
+int pci_request_region(struct pci_dev *pdev, int bar, const char *name)
+{
+    struct test_controller *test = controller(pdev);
+    assert(bar == 0 && strcmp(name, "e1000") == 0);
+    assert(!test->region && !(test->command & (PCI_COMMAND_IO | PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER)));
+    test->region = true;
+    return 0;
+}
+
+void pci_release_region(struct pci_dev *pdev, int bar)
+{
+    struct test_controller *test = controller(pdev);
+    assert(bar == 0 && test->region && !test->mapped);
+    test->region = false;
+}
+
+void __iomem *pci_iomap(struct pci_dev *pdev, int bar, unsigned long maxlen)
+{
+    struct test_controller *test = controller(pdev);
+    assert(bar == 0 && test->region && !test->mapped && maxlen == sizeof(test->regs));
+    if (test->fail_map) return NULL;
+    test->mapped = true;
+    return test->regs;
+}
+
+void pci_iounmap(struct pci_dev *pdev, void __iomem *map)
+{
+    struct test_controller *test = controller(pdev);
+    assert(test->mapped && map == test->regs && !(test->command & PCI_COMMAND_MASTER));
+    test->mapped = false;
+}
+
+void pci_set_master(struct pci_dev *pdev)
+{
+    struct test_controller *test = controller(pdev);
+    assert(test->mapped && test->dma_live == RING_ALLOCATIONS);
+    test->command |= PCI_COMMAND_MASTER;
+    pdev->is_busmaster = 1;
+}
+
+void pci_clear_master(struct pci_dev *pdev)
+{
+    controller(pdev)->command &= ~PCI_COMMAND_MASTER;
+    pdev->is_busmaster = 0;
+}
+
+int pci_wait_for_pending_transaction(struct pci_dev *pdev)
+{
+    return !controller(pdev)->transactions_pending;
+}
+
+void msleep(unsigned int milliseconds)
+{
+    assert(milliseconds == 10 || milliseconds == 20);
+    struct test_controller *controllers[] = { &primary, &secondary };
+    for (size_t i = 0; i < ARRAY_SIZE(controllers); ++i) {
+        struct test_controller *test = controllers[i];
+        if (test->mapped && !test->reset_stuck)
+            test->regs[E1000_REG_CTRL / 4] &= ~E1000_CTRL_RST;
+    }
+}
+
+void *dma_alloc_coherent(struct device *dev, size_t size, dma_addr_t *bus, gfp_t flags)
+{
+    struct test_controller *test = controller(to_pci_dev(dev));
+    assert(flags == GFP_KERNEL && dma_get_mask(dev) == DMA_BIT_MASK(64));
+    assert(test->mapped && (test->command & PCI_COMMAND_MEMORY) && !(test->command & PCI_COMMAND_MASTER));
+    if (test->dma_live == test->dma_limit) return NULL;
+    assert(test->dma_live < ARRAY_SIZE(test->dma));
+    size_t slot = 0;
+    while (test->dma[slot].cpu) ++slot;
+    void *cpu = calloc(1, size);
+    assert(cpu);
+    *bus = test->dma_next;
+    test->dma_next += 4096;
+    test->dma[slot] = (struct dma_buffer){ .cpu = cpu, .size = size, .bus = *bus };
+    ++test->dma_live;
+    return cpu;
+}
+
+void dma_free_coherent(struct device *dev, size_t size, void *cpu, dma_addr_t bus)
+{
+    struct test_controller *test = controller(to_pci_dev(dev));
+    assert(!(test->command & PCI_COMMAND_MASTER) && !test->transactions_pending);
+    for (size_t i = 0; i < ARRAY_SIZE(test->dma); ++i) {
+        if (test->dma[i].cpu != cpu) continue;
+        assert(test->dma[i].bus == bus && test->dma[i].size == size && test->dma_live);
+        free(cpu);
+        test->dma[i] = (struct dma_buffer){0};
+        --test->dma_live;
+        return;
+    }
+    assert(!"DMA allocation is missing");
+}
+
+struct net_device *alloc_etherdev_mqs(int private, unsigned int txqs, unsigned int rxqs)
+{
+    assert(txqs == 1 && rxqs == 1 && private > 0);
+    size_t padding = NETDEV_ALIGN - 1;
+    size_t bytes = ((sizeof(struct net_device) + padding) & ~padding) +
+                   (((size_t)private + padding) & ~padding);
+    struct net_device *dev = aligned_alloc(NETDEV_ALIGN, bytes);
+    assert(dev);
+    memset(dev, 0, bytes);
+    dev->_tx = calloc(1, sizeof(*dev->_tx));
+    assert(dev->_tx);
+    ++netdev_count;
+    return dev;
+}
+
+void free_netdev(struct net_device *dev)
+{
+    assert(!net_controller(dev)->napi && netdev_count);
+    free(dev->_tx);
+    free(dev);
+    --netdev_count;
+}
+
+void netif_napi_add_weight(struct net_device *dev, struct napi_struct *napi,
+                           int (*poll)(struct napi_struct *, int), int weight)
+{
+    struct test_controller *test = net_controller(dev);
+    assert(!test->napi && weight == NAPI_POLL_WEIGHT);
+    test->napi = napi;
+    napi->dev = dev;
+    napi->poll = poll;
+}
+
+void netif_napi_del(struct napi_struct *napi)
+{
+    struct test_controller *test = net_controller(napi->dev);
+    assert(test->napi == napi);
+    test->napi = NULL;
+}
+
+void napi_enable(struct napi_struct *napi)
+{
+    assert(net_controller(napi->dev)->napi == napi);
+}
+
+void napi_disable(struct napi_struct *napi)
+{
+    assert(net_controller(napi->dev)->napi == napi);
+}
+
+bool napi_complete_done(struct napi_struct *napi, int done)
+{
+    assert(net_controller(napi->dev)->napi == napi && done >= 0);
+    return true;
+}
+
+int register_netdev(struct net_device *dev)
+{
+    struct test_controller *test = net_controller(dev);
+    assert(test->command & PCI_COMMAND_MASTER);
+    assert(test->regs[E1000_REG_RCTL / 4] & E1000_RCTL_EN);
+    if (test->register_error) return test->register_error;
+    assert(dev->reg_state == NETREG_UNINITIALIZED);
+    dev->reg_state = NETREG_REGISTERED;
+    return dev->netdev_ops->ndo_open(dev);
+}
+
+void unregister_netdev(struct net_device *dev)
+{
+    if (dev->reg_state != NETREG_REGISTERED) return;
+    assert(net_controller(dev)->command & PCI_COMMAND_MASTER);
+    assert(dev->netdev_ops->ndo_stop(dev) == 0);
+    dev->reg_state = NETREG_UNREGISTERED;
+}
+
+struct sk_buff *__netdev_alloc_skb(struct net_device *dev, unsigned int len, gfp_t flags)
+{
+    assert(flags == GFP_ATOMIC);
+    if (net_controller(dev)->fail_skb_alloc) return NULL;
+    struct sk_buff *skb = calloc(1, sizeof(*skb) + len);
+    assert(skb);
+    skb->dev = dev;
+    skb->head = skb->data = (u8 *)(skb + 1);
+    skb->end = len;
+    ++skb_count;
+    return skb;
+}
+
+int __skb_linearize(struct sk_buff *skb)
+{
+    assert(skb_is_nonlinear(skb));
+    return -ENOMEM;
+}
+
+void kfree_skb(struct sk_buff *skb)
+{
+    assert(skb_count);
+    --skb_count;
+    free(skb);
+}
+
+__be16 eth_type_trans(struct sk_buff *skb, struct net_device *dev)
+{
+    assert(skb->dev == dev && skb->len >= ETH_HLEN);
+    return cpu_to_be16(ETH_P_IP);
+}
+
+int netif_receive_skb(struct sk_buff *skb)
+{
+    struct test_controller *test = net_controller(skb->dev);
+    assert(skb->len == RX_FRAME_SIZE && skb->protocol == cpu_to_be16(ETH_P_IP));
+    for (size_t i = 0; i < skb->len; ++i) assert(skb->data[i] == test->next_payload);
+    ++test->next_payload;
+    ++test->received;
+    kfree_skb(skb);
+    return NET_RX_SUCCESS;
+}
+
+static void set_up(struct test_controller *test, resource_size_t bar, dma_addr_t dma,
+                   u32 mac_low)
+{
+    test->pci.resource[0] = (struct resource){
+        .start = bar, .end = bar + sizeof(test->regs) - 1, .flags = IORESOURCE_MEM,
+    };
+    test->pci.dev.dma_mask = &test->dma_mask;
+    test->pci.dev.init_name = "fixture-e1000";
+    test->command = PCI_COMMAND_IO | PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER;
+    test->regs[E1000_REG_STATUS / 4] = E1000_STATUS_LINK;
+    test->regs[E1000_REG_RAL / 4] = mac_low;
+    test->regs[E1000_REG_RAH / 4] = E1000_RAH_AV | 0x9729;
+    test->dma_limit = RING_ALLOCATIONS;
+    test->dma_next = dma;
+}
+
+static void assert_released(const struct test_controller *test)
+{
+    assert(!test->dma_live && !test->mapped && !test->region && !test->napi);
+    assert(test->command == (PCI_COMMAND_IO | PCI_COMMAND_MEMORY));
+    assert(!dev_get_drvdata(&test->pci.dev));
+}
+
+static void *dma_at(struct test_controller *test, dma_addr_t bus, size_t size)
+{
+    assert(bus > UINT32_MAX);
+    for (size_t i = 0; i < ARRAY_SIZE(test->dma); ++i) {
+        if (test->dma[i].bus != bus) continue;
+        assert(test->dma[i].cpu && size <= test->dma[i].size);
+        return test->dma[i].cpu;
+    }
+    assert(!"programmed DMA address has no backing allocation");
+    return NULL;
+}
+
+static dma_addr_t ring_address(const struct test_controller *test, unsigned int low,
+                               unsigned int high)
+{
+    return test->regs[low / 4] | ((u64)test->regs[high / 4] << 32);
+}
+
+static void probe_failures(struct test_controller *test, const struct pci_device_id *id)
+{
+    test->fail_map = true;
+    assert(driver->probe(&test->pci, id) == -ENODEV);
+    assert_released(test);
+    test->fail_map = false;
+
+    test->reset_stuck = true;
+    assert(driver->probe(&test->pci, id) == -ENODEV);
+    assert_released(test);
+    test->reset_stuck = false;
+
+    test->dma_limit = 100;
+    assert(driver->probe(&test->pci, id) == -ENODEV);
+    assert_released(test);
+    test->dma_limit = RING_ALLOCATIONS;
+
+    test->register_error = -EBUSY;
+    assert(driver->probe(&test->pci, id) == -EBUSY);
+    assert_released(test);
+    test->register_error = 0;
+    assert(!netdev_count);
+}
+
+static void check_transmit(struct test_controller *test, struct net_device *dev)
+{
+    size_t bytes = test->regs[E1000_REG_TDLEN / 4];
+    assert(bytes == E1000_TX_COUNT * sizeof(struct tx_descriptor));
+    struct tx_descriptor *ring = dma_at(test, ring_address(test, E1000_REG_TDBAL,
+                                                           E1000_REG_TDBAH), bytes);
+    for (unsigned int i = 0; i < E1000_TX_COUNT - 1; ++i) {
+        struct sk_buff *skb = netdev_alloc_skb(dev, 64);
+        memset(skb_put(skb, 64), (int)i, 64);
+        assert(dev->netdev_ops->ndo_start_xmit(skb, dev) == NETDEV_TX_OK);
+        assert(!skb_count && ring[i].length == 64 && ring[i].status == 0);
+        const u8 *payload = dma_at(test, ring[i].addr, ring[i].length);
+        assert(payload[63] == i);
+    }
+    assert(test->regs[E1000_REG_TDT / 4] == E1000_TX_COUNT - 1);
+    struct sk_buff *retry = netdev_alloc_skb(dev, 64);
+    memset(skb_put(retry, 64), 0x5a, 64);
+    assert(dev->netdev_ops->ndo_start_xmit(retry, dev) == NETDEV_TX_BUSY);
+    assert(skb_count == 1 && test->regs[E1000_REG_TDT / 4] == E1000_TX_COUNT - 1);
+    ring[0].status = E1000_TX_STATUS_DD;
+    assert(dev->netdev_ops->ndo_start_xmit(retry, dev) == NETDEV_TX_OK);
+    assert(!skb_count && test->regs[E1000_REG_TDT / 4] == 0);
+    assert(dev->stats.tx_packets == E1000_TX_COUNT && dev->stats.tx_bytes == 64 * E1000_TX_COUNT);
+}
+
+static void check_receive(struct test_controller *test, struct net_device *dev)
+{
+    size_t bytes = test->regs[E1000_REG_RDLEN / 4];
+    assert(bytes == E1000_RX_COUNT * sizeof(struct rx_descriptor));
+    struct rx_descriptor *ring = dma_at(test, ring_address(test, E1000_REG_RDBAL,
+                                                           E1000_REG_RDBAH), bytes);
+    ring[0].length = UINT16_MAX;
+    ring[0].status = E1000_RX_STATUS_DD | E1000_RX_STATUS_EOP;
+    assert(test->napi->poll(test->napi, 1) == 1 && dev->stats.rx_errors == 1);
+    assert(test->received == 0 && test->regs[E1000_REG_RDT / 4] == 0);
+
+    /* More than one complete ring, filled ahead of the poll. */
+    unsigned int head = 1;
+    for (unsigned int burst = 0; burst < 5; ++burst) {
+        for (unsigned int i = 0; i < 64; ++i) {
+            unsigned int index = (head + i) % E1000_RX_COUNT;
+            assert(!ring[index].status);
+            void *payload = dma_at(test, ring[index].addr, RX_FRAME_SIZE);
+            memset(payload, (u8)(test->next_payload + i), RX_FRAME_SIZE);
+            ring[index].length = RX_FRAME_SIZE;
+            ring[index].status = E1000_RX_STATUS_DD | E1000_RX_STATUS_EOP;
+        }
+        test->fail_skb_alloc = true;
+        assert(test->napi->poll(test->napi, 64) == 0 && (ring[head].status & E1000_RX_STATUS_DD));
+        test->fail_skb_alloc = false;
+        assert(test->napi->poll(test->napi, 64) == 64);
+        head = (head + 64) % E1000_RX_COUNT;
+        assert(test->regs[E1000_REG_RDT / 4] == (head + E1000_RX_COUNT - 1) % E1000_RX_COUNT);
+        assert(test->napi->poll(test->napi, 64) == 0);
+    }
+    assert(!skb_count && test->received == 320 && dev->stats.rx_packets == 320);
+    assert(dev->stats.rx_bytes == 320 * RX_FRAME_SIZE);
+}
+
 int main(void)
 {
-    registers = mmap(NULL, 0x20000, PROT_READ | PROT_WRITE,
-                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_32BIT, -1, 0);
-    assert(registers != MAP_FAILED);
-    *(uint32_t *)(registers + E1000_REG_STATUS) = 1u << 1;
-    *(uint32_t *)(registers + E1000_REG_RAL) = 0x06290c00;
-    *(uint32_t *)(registers + E1000_REG_RAH) = E1000_RAH_AV | 0x9729;
-    const struct reliefos_driver_kernel_api api = {
-        .abi_version = RELIEFOS_DRIVER_ABI_VERSION, .struct_size = sizeof(api),
-        .alloc_pages = allocate, .free_pages = release, .console_write = log_text,
-        .console_log = log_record, .phys_to_virt = physical_alias,
-        .map_mmio = map_mmio, .unmap_mmio = unmap_mmio,
-        .pci_find = find, .pci_enumerate = enumerate, .pci_read16 = read16, .pci_write16 = write16,
-        .pci_read32 = read32, .sleep_ms = pause_ms,
-        .report_teardown_failure = report_teardown,
-    };
-    struct reliefos_driver_kernel_api old_api = api;
-    old_api.abi_version = 1U;
-    assert(e1000_driver_init(&old_api) < 0);
-    assert(allocations == 0);
-    struct reliefos_driver_kernel_api missing_alias_api = api;
-    missing_alias_api.phys_to_virt = NULL;
-    assert(e1000_driver_init(&missing_alias_api) < 0);
-    assert(allocations == 0);
-    struct reliefos_driver_kernel_api missing_mmio_api = api;
-    missing_mmio_api.map_mmio = NULL;
-    assert(e1000_driver_init(&missing_mmio_api) < 0);
-    assert(allocations == 0 && mmio_map_calls == 0);
-    struct reliefos_driver_kernel_api missing_unmap_api = api;
-    missing_unmap_api.unmap_mmio = NULL;
-    assert(e1000_driver_init(&missing_unmap_api) < 0);
-    assert(allocations == 0 && mmio_map_calls == 0);
-    fail_mmio_map = 1;
-    command_bits = PCI_COMMAND_IO | PCI_COMMAND_MEMORY | PCI_COMMAND_BUS_MASTER;
-    assert(e1000_driver_init(&api) < 0);
-    assert(allocations == 0 && mmio_map_calls == 1 && mmio_maps == 0 && mmio_unmaps == 0);
-    assert(command_bits == (PCI_COMMAND_IO | PCI_COMMAND_MEMORY | PCI_COMMAND_BUS_MASTER));
-    fail_mmio_map = 0;
-    allocation_limit = 1;
-    assert(e1000_driver_init(&api) < 0);
-    assert(allocations == 0 && mmio_maps == mmio_unmaps);
-    allocation_limit = 100;
-    if (E1000_RX_COUNT > allocation_limit) {
-        assert(e1000_driver_init(&api) < 0);
-        assert(allocations == 0);
+    assert(init_module() == 0 && driver && driver->id_table);
+    const struct pci_device_id *id = driver->id_table;
+    while (id->vendor && id->device != E1000_DEVICE_82545EM) ++id;
+    assert(id->vendor == E1000_VENDOR_INTEL && id->device == E1000_DEVICE_82545EM);
+    set_up(&primary, 0xfebc0000, 5ULL << 30, 0x06290c00);
+    set_up(&secondary, 0xc000000000ULL, 8ULL << 30, 0x12345602);
+    probe_failures(&primary, id);
+
+    assert(driver->probe(&primary.pci, id) == 0);
+    assert(driver->probe(&secondary.pci, id) == 0);
+    struct net_device *a = pci_get_drvdata(&primary.pci);
+    struct net_device *b = pci_get_drvdata(&secondary.pci);
+    assert(a && b && a != b);
+    assert(ring_address(&primary, E1000_REG_RDBAL, E1000_REG_RDBAH) !=
+           ring_address(&secondary, E1000_REG_RDBAL, E1000_REG_RDBAH));
+    assert(!memcmp(a->dev_addr, "\x00\x0c\x29\x06\x29\x97", ETH_ALEN));
+    assert(!memcmp(b->dev_addr, "\x02\x56\x34\x12\x29\x97", ETH_ALEN));
+    assert(primary.regs[E1000_REG_CTRL / 4] & E1000_CTRL_SLU);
+
+    assert(a->ethtool_ops->get_link(a) && b->ethtool_ops->get_link(b));
+    secondary.regs[E1000_REG_STATUS / 4] = 0;
+    assert(b->ethtool_ops->get_link(b));
+    ++ticks;
+    assert(a->ethtool_ops->get_link(a) && !b->ethtool_ops->get_link(b));
+    secondary.regs[E1000_REG_STATUS / 4] = E1000_STATUS_LINK;
+    ++ticks;
+    assert(b->ethtool_ops->get_link(b));
+
+    check_transmit(&primary, a);
+    check_receive(&primary, a);
+    check_receive(&secondary, b);
+    driver->remove(&secondary.pci);
+    assert_released(&secondary);
+    assert(primary.mapped && netdev_count == 1);
+
+    primary.transactions_pending = true;
+    driver->remove(&primary.pci);
+    assert(!primary.mapped && !primary.region && !primary.napi && !netdev_count);
+    assert(primary.pci.error_state == pci_channel_io_perm_failure);
+    assert(primary.dma_live == RING_ALLOCATIONS && !(primary.command & PCI_COMMAND_MASTER));
+    primary.transactions_pending = false;
+    /* Only the fixture can now reclaim memory after emulating a device power cycle. */
+    for (size_t i = 0; i < ARRAY_SIZE(primary.dma); ++i) {
+        struct dma_buffer buf = primary.dma[i];
+        dma_free_coherent(&primary.pci.dev, buf.size, buf.cpu, buf.bus);
     }
-    allocation_limit = 1024;
-    registration_error = -16;
-    assert(e1000_driver_init(&api) == -16);
-    assert(allocations == 0 && !devices && mmio_maps == mmio_unmaps);
-    registration_error = 0;
-    assert(e1000_driver_init(&api) == 0);
-    assert(g_e1000.mmio_base == (uintptr_t)registers);
-    assert(g_e1000.mmio_base != TEST_E1000_BAR_PHYS);
-    assert(mmio_maps == mmio_unmaps + 1);
-    assert(command_bits & PCI_COMMAND_BUS_MASTER);
-    assert(*(uint32_t *)(registers + E1000_REG_RDBAL) == (uint32_t)g_e1000.rx_phys);
-    assert(g_e1000.rx[0].addr == g_e1000.rx_buf_phys[0]);
-    assert(*(uint32_t *)(registers + E1000_REG_CTRL) & (1u << 6));
-    assert(!memcmp(g_e1000.mac, "\x00\x0c\x29\x06\x29\x97", 6));
-    *(uint32_t *)(registers + E1000_REG_STATUS) = 0;
-    struct module_e1000_info info;
-    e1000_device_get_info(devices, &info);
-    assert(info.present && !info.active && !e1000_device_is_ready(devices));
-    *(uint32_t *)(registers + E1000_REG_STATUS) = 1u << 1;
-    assert(e1000_device_is_ready(devices));
-    unsigned char frame[2048];
-    uint32_t length;
-    memset(frame,0x5a,sizeof(frame));
-    /* The simulated device does not complete DMA until the fixture asks it to. */
-    assert(e1000_device_send(devices, frame, 64)==0);
-    assert(*(uint32_t *)(registers+E1000_REG_TDT)==1 &&
-           g_e1000.tx[0].status==0 && !memcmp(g_e1000.tx_buf[0],frame,64));
-    for (unsigned packet=1; packet<E1000_TX_COUNT-1; ++packet)
-        assert(e1000_device_send(devices, frame, 64)==0);
-    assert(e1000_device_send(devices, frame, 64)<0);
-    assert(*(uint32_t *)(registers+E1000_REG_TDT)==E1000_TX_COUNT-1);
-    g_e1000.tx[0].status=E1000_TX_STATUS_DD;
-    assert(e1000_device_send(devices, frame, 64)==0);
-    g_e1000.rx[0].length = 65535;
-    g_e1000.rx[0].status = E1000_RX_STATUS_DD | E1000_RX_STATUS_EOP;
-    assert(e1000_device_poll(devices, frame, sizeof(frame), &length) == -90 && length == 0);
-    /* A full TCP window arrives before the next poll, including ring wrap. */
-    for (unsigned burst = 0; burst < 5; ++burst) {
-        unsigned previous_tail = *(uint32_t *)(registers + E1000_REG_RDT);
-        unsigned queued = 0;
-        for (unsigned packet = 0; packet < 64; ++packet) {
-            unsigned index = (g_e1000.rx_index + packet) % E1000_RX_COUNT;
-            if (g_e1000.rx[index].status & E1000_RX_STATUS_DD) break;
-            memset(g_e1000.rx_buf[index], packet, 1460);
-            g_e1000.rx[index].length = 1460;
-            g_e1000.rx[index].status = E1000_RX_STATUS_DD | E1000_RX_STATUS_EOP;
-            ++queued;
-        }
-        assert(queued == 64);
-        for (unsigned packet = 0; packet < queued; ++packet) {
-            assert(e1000_device_poll(devices, frame, sizeof(frame), &length) == 1 && length == 1460);
-            if (!packet) assert(*(uint32_t *)(registers + E1000_REG_RDT) == previous_tail);
-            for (unsigned byte = 0; byte < length; ++byte) assert(frame[byte] == packet);
-        }
-        assert(e1000_device_poll(devices, frame, sizeof(frame), &length) == 0 && length == 0);
-    }
-    stuck_reset=1;
-    e1000_driver_fini();
-    assert(teardown_error==-110 && allocations && mmio_maps==mmio_unmaps+1);
-    assert(!(command_bits&PCI_COMMAND_BUS_MASTER));
-    stuck_reset=0; teardown_error=0;
-    e1000_driver_fini();
-    assert(!teardown_error);
-    assert(!allocations && !devices && mmio_maps == mmio_unmaps);
-    assert(command_bits == (PCI_COMMAND_IO | PCI_COMMAND_MEMORY | PCI_COMMAND_BUS_MASTER));
-    fixture_bar = 0xc000000000ULL;
-    next_physical = 5ULL << 30;
-    assert(!e1000_driver_init(&api));
-    assert(*(uint32_t *)(registers + E1000_REG_RDBAH) == (uint32_t)(g_e1000.rx_phys >> 32));
-    assert(g_e1000.rx_phys > UINT32_MAX && g_e1000.rx[0].addr > UINT32_MAX);
-    e1000_driver_fini();
-    assert(!allocations && mmio_maps == mmio_unmaps);
-    /* Two identical PCI IDs have separate BARs, rings and RX callbacks. */
-    registers_second=mmap(NULL, 0x20000, PROT_READ | PROT_WRITE,
-                          MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    assert(registers_second != MAP_FAILED);
-    *(uint32_t *)(registers_second+E1000_REG_STATUS)=1u<<1;
-    *(uint32_t *)(registers_second+E1000_REG_RAL)=0x12345602;
-    *(uint32_t *)(registers_second+E1000_REG_RAH)=E1000_RAH_AV|0x9876;
-    command_bits_second=7; multi_mode=1;
-    struct reliefos_driver_kernel_api sampled_api = api;
-    sampled_api.ticks = ticks;
-    assert(!e1000_driver_init(&sampled_api) && network_count==2 && contexts[0]!=contexts[1]);
-    struct e1000_state *first=contexts[0], *second=contexts[1];
-    assert(first->pci.slot==0 && second->pci.slot==1 && first->rx_phys!=second->rx_phys);
-    *(uint32_t *)(registers_second + E1000_REG_STATUS) = 0;
-    assert(networks[1]->is_ready(second));
-    ++fixture_tick;
-    assert(!networks[1]->is_ready(second) && networks[0]->is_ready(first));
-    *(uint32_t *)(registers_second + E1000_REG_STATUS) = E1000_STATUS_LINK;
-    assert(!networks[1]->is_ready(second));
-    ++fixture_tick;
-    assert(networks[1]->is_ready(second));
-    first->rx_buf[0][0]=0xa1; first->rx[0].length=1; first->rx[0].status=3;
-    second->rx_buf[0][0]=0xb2; second->rx[0].length=1; second->rx[0].status=3;
-    assert(networks[1]->poll(contexts[1],frame,sizeof(frame),&length)==1 && frame[0]==0xb2);
-    assert(networks[0]->poll(contexts[0],frame,sizeof(frame),&length)==1 && frame[0]==0xa1);
-    stuck_second=1; e1000_driver_fini();
-    assert(teardown_error==-110 && devices==second && !second->next && allocations);
-    assert(!(command_bits_second&PCI_COMMAND_BUS_MASTER));
-    stuck_second=0; teardown_error=0; e1000_driver_fini();
-    assert(!devices && !allocations && mmio_maps==mmio_unmaps);
-    assert(munmap(registers_second,0x20000)==0);
-    assert(munmap(registers, 0x20000) == 0);
-    puts("PASS e1000 initialization, VMware MAC, link setup, RX bounds and failure cleanup");
+    assert_released(&primary);
+    cleanup_module();
+    assert(!driver);
+    puts("PASS e1000 native PCI probe, DMA, NAPI, TX backpressure, and teardown");
+    return 0;
 }
