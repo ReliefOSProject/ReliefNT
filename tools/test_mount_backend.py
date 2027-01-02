@@ -11,7 +11,8 @@ ROOT = Path(__file__).resolve().parents[1]
 SOURCES = (
     "tools/tests/native_mount_backend_test.c",
     "tools/tests/host_spinlock_fixture.c", "tools/tests/user_namespace_fixture.c",
-    "tools/tests/mount_namespace_fixture.c",
+    "tools/tests/mount_namespace_fixture.c", "tools/tests/mount_syscall_unreached.c",
+    "tools/tests/nsfs_unreached.c",
     "lib/rbtree.c", "fs/mnt_idmapping.c", "kernel/user_namespace.c", "kernel/sched/cred.c",
     "fs/filesystems.c", "fs/namespace.c", "fs/vfs/mount_tree.c", "fs/vfs/mount_table.c",
     "fs/vfs/lookup_cache.c", "fs/vfs/path.c", "fs/vfs/dentry.c", "fs/vfs/attributes.c",

@@ -97,6 +97,11 @@ UNREACHED(void, syscall_mm_writeprotect_file, (uint32_t UNUSED(volume), const st
                                               uint64_t UNUSED(start), uint64_t UNUSED(end)))
 UNREACHED(void, page_cache_zero_range, (const struct storage_node *UNUSED(node), uint64_t UNUSED(offset),
                                        uint64_t UNUSED(bytes)))
+/* This fixture mounts block images through the VFS without a task descriptor table. */
+UNREACHED(int, get_unused_fd_flags, (unsigned int UNUSED(flags)))
+UNREACHED(void, put_unused_fd, (unsigned int UNUSED(fd)))
+UNREACHED(void, fd_install, (unsigned int UNUSED(fd), struct file *UNUSED(file)))
+UNREACHED(struct fd, fdget, (unsigned int UNUSED(fd)))
 #undef UNREACHED
 #undef UNUSED
 
