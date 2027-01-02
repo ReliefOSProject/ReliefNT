@@ -10,7 +10,9 @@ with tempfile.TemporaryDirectory(prefix="reliefnt-efi-handoff-") as work:
     subprocess.run([
         "cc", "-std=gnu11", "-O1", "-g", "-fsanitize=address,undefined",
         "-fno-sanitize-recover=all", "-ffunction-sections", "-fdata-sections",
-        "-Wl,--gc-sections", "-fno-pie", "-no-pie", "-Iinclude", "-Iinclude/uapi",
-        "tools/tests/efi_handoff_test.c", "-o", str(binary),
+        "-Wl,--gc-sections", "-fno-pie", "-no-pie",
+        "-Itools/tests/host-include", "-Iinclude", "-Iinclude/uapi",
+        "tools/tests/efi_handoff_test.c", "tools/tests/host_spinlock_fixture.c",
+        "-o", str(binary),
     ], cwd=ROOT, check=True)
     subprocess.run([str(binary)], cwd=ROOT, check=True, timeout=20)

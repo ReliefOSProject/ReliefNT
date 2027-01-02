@@ -11,7 +11,7 @@
 #include <linux/module.h>
 #include <linux/errno.h>
 #include "../../block/core/storage_internal.h"
-static struct task current;
+static struct task_struct current;
 static struct task_file file;
 static struct storage_inode_ref inode;
 static int verify_snapshot_guard;
@@ -22,16 +22,16 @@ static int io_error,read_only_error,short_eof,load_status,pin_failure;
 static size_t heap_objects;
 static uint64_t provider_size=sizeof(image);
 static bool async_requested=true;
-struct task *sched_current_task(void){return &current;}
+struct task_struct *sched_current_task(void){return &current;}
 void *kernel_malloc(size_t n){void *p=calloc(1,n);if(p)++heap_objects;return p;}
 void kernel_free(void *p){if(p){--heap_objects;free(p);}}
-int user_copy_from_task(struct task *t,void *out,uint64_t address,uint64_t length)
+int user_copy_from_task(struct task_struct *t,void *out,uint64_t address,uint64_t length)
 {
     assert(t==&current);++copies;
     if(!address || address+length<address)return -14;
     memcpy(out,(void *)(uintptr_t)address,(size_t)length);return 0;
 }
-struct task_file *task_file_for_io(struct task *t,int fd){assert(t==&current);return fd==7 ? &file : NULL;}
+struct task_file *task_file_for_io(struct task_struct *t,int fd){assert(t==&current);return fd==7 ? &file : NULL;}
 struct task_file *task_file_get(struct task_file *f){assert(f==&file);if(pin_failure)return NULL;++pins;return f;}
 void task_file_put(struct task_file *f){assert(f==&file && pins);--pins;}
 void kernel_execution_lock_irqsave(uint64_t *flags){*flags=0;}
@@ -60,11 +60,11 @@ static void provider_release(void *context,const struct storage_node *node,void 
 {assert(context==&inode);if(node->type==RELIEFOS_FS_TYPE_FILE){assert(pin==&inode);assert(!storage_inode_put(pin));}else assert(!pin);}
 static bool provider_same(void *context,const struct storage_node *left,const struct storage_node *right)
 {(void)context;return left->type==right->type && left->first_cluster==right->first_cluster;}
-static int provider_stat(void *context,const struct vfs_path *path,struct linux_stat_abi *out)
+static int provider_stat(void *context,const struct path *path,struct kstat *out)
 {
     assert(context==&inode && vfs_path_node(path)->type==RELIEFOS_FS_TYPE_FILE);
     if(!read_only_error && io_error)return io_error;
-    *out=(struct linux_stat_abi){.st_size=(int64_t)provider_size,.st_mode=0100400};return 0;
+    *out=(struct kstat){.size=(int64_t)provider_size,.mode=0100400};return 0;
 }
 static int provider_read(void *context,const struct storage_node *n,uint64_t offset,void *buffer,uint32_t length,uint32_t *got,uint64_t mount_flags)
 {
@@ -80,9 +80,9 @@ static void bind_provider(void)
 {
     static const struct vfs_backend_ops ops={.lookup=provider_lookup,.retain=provider_retain,
         .release=provider_release,.same_node=provider_same,.getattr=provider_stat,.read=provider_read};
-    struct storage_node root={.type=RELIEFOS_FS_TYPE_DIR};struct vfs_mount *mount=NULL;
+    struct storage_node root={.type=RELIEFOS_FS_TYPE_DIR};struct mount *mount=NULL;
     assert(!vfs_mount_new(&ops,&inode,NULL,&root,&mount));
-    assert(!vfs_path_anonymous(mount,&file.node,&file.path_ref));vfs_mount_put(mount);
+    assert(!vfs_path_anonymous(mount,&file.node,&file.filp.f_path));vfs_mount_put(mount);
 }
 int module_load_image(const void *data,size_t size,const char *params,unsigned flags)
 {
@@ -111,7 +111,7 @@ int main(void)
     return 0;
 #endif
     memset(image,0x5a,sizeof(image));
-    file=(struct task_file){.used=1,.references=1,.offset=9,.node={.type=RELIEFOS_FS_TYPE_FILE,.size=sizeof(image)}};
+    file=(struct task_file){.used=1,.filp={.f_pos=9},.node={.type=RELIEFOS_FS_TYPE_FILE,.size=sizeof(image)}};
     inode=(struct storage_inode_ref){.node=file.node,.references=1};file.inode=&inode;
     assert(syscall_modules(175,0,128,0)==-EPERM);
     assert(syscall_modules(313,99,0,0)==-EPERM);
@@ -126,16 +126,16 @@ int main(void)
     assert(syscall_modules(313,99,(uintptr_t)arguments,0)==-EBADF);
     assert(syscall_modules(313,7,(uintptr_t)arguments,8)==-EINVAL);
     file.flags=TASK_FILE_FLAG_PATH;
-    assert(syscall_modules(313,7,(uintptr_t)arguments,0)==-EBADF);file.flags=LINUX_O_WRONLY;
+    assert(syscall_modules(313,7,(uintptr_t)arguments,0)==-EBADF);file.flags=O_WRONLY;
     assert(syscall_modules(313,7,(uintptr_t)arguments,0)==-EBADF);file.flags=0;
-    file.flags=LINUX_O_RDWR;
+    file.flags=O_RDWR;
     assert(syscall_modules(313,7,(uintptr_t)arguments,0)==-ETXTBSY);file.flags=0;
     pin_failure=1;assert(syscall_modules(313,7,(uintptr_t)arguments,0)==-ENOMEM);pin_failure=0;
     assert(!storage_inode_write_get(&inode));
     assert(syscall_modules(313,7,(uintptr_t)arguments,0)==-ETXTBSY);
     storage_inode_write_put(&inode);verify_snapshot_guard=1;
     assert(!syscall_modules(313,7,(uintptr_t)arguments,0));
-    assert(calls==2 && reads>1 && !pins && heap_objects==backing_objects && file.offset==9);
+    assert(calls==2 && reads>1 && !pins && heap_objects==backing_objects && file.filp.f_pos==9);
     provider_size=0;
     assert(syscall_modules(313,7,(uintptr_t)arguments,0)==-EINVAL);
     provider_size=63;
@@ -162,6 +162,6 @@ int main(void)
     char name[4096]={0};strcpy(name,"provider");
     assert(syscall_modules(176,(uintptr_t)name,0x800,0)==-EWOULDBLOCK);
     assert(heap_objects==backing_objects && !pins && inode.references==backing_references);
-    vfs_path_put(&file.path_ref);assert(!heap_objects && inode.references==1);
+    vfs_path_put(&file.filp.f_path);assert(!heap_objects && inode.references==1);
     puts("PASS module syscall ABI: capability-before-usercopy, owned copies, flags, stable OFD, short reads, I/O errors, positional finit_module");
 }

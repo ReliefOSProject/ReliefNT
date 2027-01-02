@@ -110,7 +110,9 @@ int main(void) {
                     self.assertIn(" cleanup_module", symbols)
                 else:
                     self.assertNotIn(" init_module", symbols)
-                    self.assertIn(".reliefnt.initcall", sections)
+                    self.assertNotIn(" cleanup_module", symbols)
+                    self.assertIn(".initcall6.init", sections)
+                    self.assertIn(".exitcall.exit", sections)
                 strings = subprocess.check_output(["readelf", "-p", ".modinfo", str(target)], text=True)
                 self.assertIn("license=Apache-2.0", strings)
                 self.assertIn("alias=reliefnt:test", strings)

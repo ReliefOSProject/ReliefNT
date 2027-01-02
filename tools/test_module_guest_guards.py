@@ -36,7 +36,7 @@ class GuestGuards(unittest.TestCase):
                 with self.subTest(probe=name):
                     binary, trace = work / name, work / (name + ".trace")
                     result = subprocess.run(["clang", "-std=gnu11", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
-                        "-D_GNU_SOURCE=1", "-include", str(ROOT / "include/uapi/linux/stat.h"), "-include", "sys/statvfs.h", *flags, str(ROOT / "tools/tests" / source), "-o", str(binary)], text=True,
+                        "-D_GNU_SOURCE=1", *flags, str(ROOT / "tools/tests" / source), "-o", str(binary)], cwd=ROOT, text=True,
                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
                     self.assertEqual(result.returncode, 0, result.stdout)
                     result = subprocess.run([tracer, "-qq", "-f", "-e",

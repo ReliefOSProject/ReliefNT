@@ -56,8 +56,8 @@ static void record(const char *name,uint32_t mode,uint32_t ino,uint32_t links,
 }
 static struct storage_node lookup(struct tmpfs_super *fs,const char *name)
 {struct storage_node n;assert(!tmpfs_lookup(fs,name,&n));return n;}
-static struct linux_stat_abi stat_node(struct tmpfs_super *fs,struct storage_node n)
-{struct linux_stat_abi st;assert(!tmpfs_stat(fs,n.first_cluster,&st));return st;}
+static struct kstat stat_node(struct tmpfs_super *fs,struct storage_node n)
+{struct kstat st;assert(!tmpfs_stat(fs,n.first_cluster,&st));return st;}
 static void read_file(struct tmpfs_super *fs,const char *name,const char *expected)
 {
     char data[128]={0};uint32_t length=0;struct storage_node n=lookup(fs,name);
@@ -67,25 +67,25 @@ static void read_file(struct tmpfs_super *fs,const char *name,const char *expect
 static void manual_archive(void)
 {
     used=0;
-    record(".",LINUX_S_IFDIR|0755,1,2,NULL,0,0,0);
-    record("usr",LINUX_S_IFDIR|0700,2,2,NULL,0,0,0);
-    record("bin",LINUX_S_IFLNK|0777,3,1,"/usr",4,0,0);
-    record("bin/first",LINUX_S_IFREG|0640,4,3,NULL,0,0,0);
-    record("usr/second",LINUX_S_IFREG|0640,4,3,"last data",9,0,0);
-    record("usr/third",LINUX_S_IFREG|0640,4,3,NULL,0,0,0);
-    record("dev",LINUX_S_IFDIR|0755,5,2,NULL,0,0,0);
-    record("dev/console",LINUX_S_IFCHR|0600,6,1,NULL,0,5,1);
-    record("dev/wide",LINUX_S_IFBLK|0600,7,1,NULL,0,259,0xabcde);
-    record("pipe",LINUX_S_IFIFO|0620,8,1,NULL,0,0,0);
-    record("socket",LINUX_S_IFSOCK|0600,9,1,NULL,0,0,0);
-    record("link-a",LINUX_S_IFLNK|0777,10,2,"usr",3,0,0);
-    record("link-b",LINUX_S_IFLNK|0777,10,2,"/usr",4,0,0);
-    record("up",LINUX_S_IFLNK|0777,11,1,"../../usr",9,0,0);
-    record("up/clipped",LINUX_S_IFREG|0644,12,1,"rooted",6,0,0);
+    record(".",S_IFDIR|0755,1,2,NULL,0,0,0);
+    record("usr",S_IFDIR|0700,2,2,NULL,0,0,0);
+    record("bin",S_IFLNK|0777,3,1,"/usr",4,0,0);
+    record("bin/first",S_IFREG|0640,4,3,NULL,0,0,0);
+    record("usr/second",S_IFREG|0640,4,3,"last data",9,0,0);
+    record("usr/third",S_IFREG|0640,4,3,NULL,0,0,0);
+    record("dev",S_IFDIR|0755,5,2,NULL,0,0,0);
+    record("dev/console",S_IFCHR|0600,6,1,NULL,0,5,1);
+    record("dev/wide",S_IFBLK|0600,7,1,NULL,0,259,0xabcde);
+    record("pipe",S_IFIFO|0620,8,1,NULL,0,0,0);
+    record("socket",S_IFSOCK|0600,9,1,NULL,0,0,0);
+    record("link-a",S_IFLNK|0777,10,2,"usr",3,0,0);
+    record("link-b",S_IFLNK|0777,10,2,"/usr",4,0,0);
+    record("up",S_IFLNK|0777,11,1,"../../usr",9,0,0);
+    record("up/clipped",S_IFREG|0644,12,1,"rooted",6,0,0);
     record("TRAILER!!!",0,0,1,NULL,0,0,0);
-    record("separate",LINUX_S_IFREG|0600,4,2,"independent",11,0,0);
-    record("replacement",LINUX_S_IFLNK|0777,20,1,"usr",3,0,0);
-    record("replacement",LINUX_S_IFREG|0644,21,1,"regular",7,0,0);
+    record("separate",S_IFREG|0600,4,2,"independent",11,0,0);
+    record("replacement",S_IFLNK|0777,20,1,"usr",3,0,0);
+    record("replacement",S_IFREG|0644,21,1,"regular",7,0,0);
 }
 static void inspect(struct tmpfs_super *fs)
 {
@@ -94,13 +94,13 @@ static void inspect(struct tmpfs_super *fs)
     read_file(fs,"/separate","independent");read_file(fs,"/replacement","regular");
     struct storage_node n=lookup(fs,"/usr/first");
     assert(n.first_cluster==lookup(fs,"/usr/third").first_cluster);
-    struct linux_stat_abi st=stat_node(fs,n);
-    assert(st.st_nlink==3 && st.st_uid==12 && st.st_gid==34 && (st.st_mode&07777)==0640 && st.mtime_sec==123);
-    assert(stat_node(fs,lookup(fs,"/usr")).mtime_sec==123);
-    assert(stat_node(fs,lookup(fs,"/")).mtime_sec==123);
-    st=stat_node(fs,lookup(fs,"/dev/console"));assert(st.st_mode==(LINUX_S_IFCHR|0600) && st.st_rdev==0x501);
+    struct kstat st=stat_node(fs,n);
+    assert(st.nlink==3 && __kuid_val(st.uid)==12 && __kgid_val(st.gid)==34 && (st.mode&07777)==0640 && st.mtime.tv_sec==123);
+    assert(stat_node(fs,lookup(fs,"/usr")).mtime.tv_sec==123);
+    assert(stat_node(fs,lookup(fs,"/")).mtime.tv_sec==123);
+    st=stat_node(fs,lookup(fs,"/dev/console"));assert(st.mode==(S_IFCHR|0600) && st.rdev==MKDEV(5,1));
     st=stat_node(fs,lookup(fs,"/dev/wide"));
-    assert((st.st_mode&LINUX_S_IFMT)==LINUX_S_IFBLK && st.st_rdev==((uint64_t)259<<8 | 0xde | (uint64_t)0xabc00<<12));
+    assert((st.mode&S_IFMT)==S_IFBLK && st.rdev==MKDEV(259,0xabcde));
     assert(lookup(fs,"/pipe").type==RELIEFOS_FS_TYPE_FIFO && lookup(fs,"/socket").type==RELIEFOS_FS_TYPE_SOCKET);
     n=lookup(fs,"/link-a");assert(n.first_cluster==lookup(fs,"/link-b").first_cluster);
     char link[16];uint32_t length;assert(!tmpfs_readlink(fs,n.first_cluster,link,sizeof(link),&length));
@@ -166,14 +166,14 @@ int main(int argc,char **argv)
     assert(completed && !allocations && !pages);
     fail_page=true;assert(initramfs_unpack(archive,used,0,&fs)==-12 && !fs);fail_page=false;
     assert(!allocations && !pages);
-    size_t saved=used;record("late",LINUX_S_IFREG|0600,40,1,"end",3,0,0);archive[used++]=1;
+    size_t saved=used;record("late",S_IFREG|0600,40,1,"end",3,0,0);archive[used++]=1;
     assert(initramfs_unpack(archive,used,0,&fs)==-8 && !fs && !allocations && !pages);used=saved;
-    record("missing/parent",LINUX_S_IFREG|0600,40,1,NULL,0,0,0);
+    record("missing/parent",S_IFREG|0600,40,1,NULL,0,0,0);
     assert(initramfs_unpack(archive,used,0,&fs)==-2 && !fs && !allocations && !pages);
-    used=0;record("cycle",LINUX_S_IFLNK|0777,1,1,"cycle",5,0,0);
-    record("cycle/file",LINUX_S_IFREG|0600,2,1,NULL,0,0,0);
+    used=0;record("cycle",S_IFLNK|0777,1,1,"cycle",5,0,0);
+    record("cycle/file",S_IFREG|0600,2,1,NULL,0,0,0);
     assert(initramfs_unpack(archive,used,0,&fs)==-40 && !fs && !allocations && !pages);
-    used=0;record("embedded",LINUX_S_IFLNK|0777,1,1,"a\0b",3,0,0);
+    used=0;record("embedded",S_IFLNK|0777,1,1,"a\0b",3,0,0);
     assert(initramfs_unpack(archive,used,0,&fs)==-22 && !fs && !allocations && !pages);
     FILE *input=fopen(argv[1],"rb");assert(input);used=fread(archive,1,sizeof(archive),input);assert(feof(input));fclose(input);
     assert(!initramfs_unpack(archive,used,3,&fs));read_file(fs,"/usr/中文","native archive\n");read_file(fs,"/hard","native archive\n");

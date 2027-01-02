@@ -58,7 +58,7 @@ void console_log(enum console_log_level level, const char *format, ...)
 /** @brief Verify ACPI is captured against a map before the first EBS attempt.
  * @param boot Borrowed active-EFI handoff and fresh snapshot.
  */
-void power_acpi_capture_efi_rsdp(struct boot_info *boot)
+void efi_acpi_get_rsdp_addr(struct boot_info *boot)
 {
     assert(boot->efi_boot_services_active && boot->efi_mmap_entry_count && map_calls && !exit_calls);
     ++acpi_capture_calls;

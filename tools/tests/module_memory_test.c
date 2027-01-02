@@ -62,8 +62,6 @@ void page_cache_release(uint64_t p) { (void)p; abort(); }
 void x86_64_load_cr3(uint64_t p) { (void)p; }
 void x86_64_invlpg(uint64_t p) { (void)p; }
 void smp_flush_user_tlb(void) { ++tlb_flushes; }
-void kernel_spin_lock(struct kernel_spinlock *p) { assert(!p->state);p->state=1; }
-void kernel_spin_unlock(struct kernel_spinlock *p) { assert(p->state);p->state=0; }
 static unsigned live_pages(void) { unsigned n=0; for(unsigned i=0;i<1024;++i)n+=pages[i].refs!=0; return n; }
 /** @brief Snapshot unused pages in the bounded fixture PMM for allocation-failure reporting.
  * @return Actual unowned capacity in KiB, independent of injected allocation failures.
@@ -84,7 +82,7 @@ int main(void)
         kernel_pd[0][i]=(uintptr_t)kernel_low_pt[i]|3;
         for(unsigned j=0;j<512;++j)kernel_low_pt[i][j]=((uint64_t)i<<21)+j*4096+3;
     }
-    struct address_space parent={0},child={0};
+    struct mm_struct parent={0},child={0};
     assert(address_space_create(&parent));
     unsigned baseline=live_pages();
     assert(mm_free_memory_kib() == (1024 - baseline) * 4u);
@@ -92,12 +90,12 @@ int main(void)
     assert(!module_memory_alloc(8193,8192,&m));
     assert(m && m->size==12288 && !(m->address&8191));
     assert(m->address>=RELIEFNT_MODULE_BASE && m->address+m->size<=RELIEFNT_MODULE_END);
-    uint64_t *pdpt=mm_phys_to_virt(parent.pml4[511]&RELIEFNT_PHYS_ADDR_MASK);
+    uint64_t *pdpt=mm_phys_to_virt(parent.pgd[511]&RELIEFNT_PHYS_ADDR_MASK);
     assert(pdpt==kernel_shared_pdpt);
     assert(pdpt[(m->address>>30)&511]&RELIEFNT_PAGE_PRESENT);
     assert(!(pdpt[(m->address>>30)&511]&RELIEFNT_PAGE_USER));
     assert(address_space_clone_cow(&parent,&child));
-    assert(child.pml4[511]==parent.pml4[511]);
+    assert(child.pgd[511]==parent.pgd[511]);
     uint64_t physical=0,flags=0;
     assert(paging_module_page(m->address,&physical,&flags));
     assert(physical==m->pages[0]);

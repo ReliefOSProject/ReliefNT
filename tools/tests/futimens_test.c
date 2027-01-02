@@ -1,11 +1,10 @@
-#include <linux/time.h>
-#include "block_description_fixture.h"
 /* SPDX-License-Identifier: Apache-2.0 */
 /* Actual VFS/task resolver/DAC/tmpfs components; no pathname-success stubs. */
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <linux/stat.h>
 #include "kernel/syscall/internal.h"
 #include <reliefnt/tmpfs.h>
 
@@ -15,6 +14,8 @@ static struct timestamp_fixture fixture;
 static char empty_path[VFS_PATH_MAX] __attribute__((aligned(4096)));
 static uintptr_t timestamp_input,timestamp_name;
 static size_t timestamp_bytes,timestamp_name_bytes;
+/** @brief The fixture passes its caller explicitly, with no scheduled host task. */
+struct task_struct *sched_current_task(void) { return NULL; }
 void *kernel_malloc(size_t bytes){return malloc(bytes);}
 void kernel_free(void *memory){free(memory);}
 uint64_t mm_total_memory_kib(void){return 65536;}
@@ -52,7 +53,7 @@ size_t user_strlen(const char *text,size_t maximum)
 {for(size_t i=0;i<maximum;++i){if(!user_range_ok((uintptr_t)text+i,1))return maximum;if(!text[i])return i;}return maximum;}
 /* RAM-only provider waits below have no physical command or registered queue. */
 void storage_drain_task_io(uint32_t pid){assert(pid==51);}
-void kernel_wait_queue_remove(struct kernel_wait_queue *queue,struct task *task)
+void kernel_wait_queue_remove(struct kernel_wait_queue *queue,struct task_struct *task)
 {(void)queue;(void)task;abort();}
 /* Timestamp-only lookup scopes never own executable deny-write guards. */
 void storage_inode_allow_write(struct storage_inode_ref *inode){(void)inode;abort();}
@@ -72,7 +73,7 @@ static void timestamp_release(void *context,const struct storage_node *node,void
 {struct timestamp_fixture *f=context;assert(pin==f);tmpfs_drop(f->fs,node->first_cluster);}
 static bool timestamp_same(void *context,const struct storage_node *left,const struct storage_node *right)
 {(void)context;return left->first_cluster==right->first_cluster;}
-static int timestamp_permissions(void *context,const struct vfs_path *path,struct reliefos_permissions *value,bool write)
+static int timestamp_permissions(void *context,const struct path *path,struct reliefos_permissions *value,bool write)
 {return tmpfs_permissions(((struct timestamp_fixture *)context)->fs,vfs_path_node(path)->first_cluster,value,write);}
 static int timestamp_update(void *context,const struct storage_node *node,
                             const struct linux_timespec *atime,const struct linux_timespec *mtime)
@@ -81,7 +82,7 @@ static int timestamp_update(void *context,const struct storage_node *node,
     if(f->wait_update){f->wait_update=false;return -RELIEFOS_EAGAIN;}
     int rc=tmpfs_utimens(f->fs,node->first_cluster,atime,mtime,true);if(!rc)++f->updates;return rc;
 }
-static int timestamp_root(void *context,struct vfs_mount **out)
+static int timestamp_root(void *context,struct mount **out)
 {
     static const struct vfs_backend_ops ops={.lookup=timestamp_lookup,.retain=timestamp_retain,
         .release=timestamp_release,.same_node=timestamp_same,.permissions=timestamp_permissions,.utimens=timestamp_update};
@@ -92,27 +93,42 @@ int main(void)
 {
     assert(!tmpfs_new(7,0,"size=0,nr_inodes=0",1000,1000,&fixture.fs));
     struct storage_node inode;
-    assert(!tmpfs_create(fixture.fs,"/original",LINUX_S_IFREG|0600,NULL,&inode));
+    assert(!tmpfs_create(fixture.fs,"/original",S_IFREG|0600,NULL,&inode));
     struct reliefos_permissions owner={0600,1000,1000};
     assert(!tmpfs_permissions(fixture.fs,inode.first_cluster,&owner,true));
-    assert(!vfs_system_bootstrap(timestamp_root,&fixture,NULL,0));
-    struct vfs_namespace *ns=vfs_system_namespace();assert(ns);
-    struct task *task=calloc(1,sizeof(*task));assert(task);
+    struct mnt_namespace test_ns = {0};
+    struct mnt_namespace *ns = &test_ns;
+    struct mount *root_mount;
+    assert(!timestamp_root(&fixture, &root_mount));
+    assert(!vfs_namespace_init(ns, root_mount));
+    vfs_mount_put(root_mount);
+    struct task_struct *task=calloc(1,sizeof(*task));assert(task);
     task->pid=51;task->euid=task->fsuid=1000;task->egid=task->fsgid=1000;
     assert(!sched_task_fs_start(task,ns));
-    struct vfs_path path={0};
+    struct path path={0};
     assert(!vfs_path_lookup(ns,&task->fs_paths.root,&task->fs_paths.cwd,"original",0,&path));
-    struct task_file *file=&task->files[0];
-    *file=(struct task_file){.used=1,.node=inode};
+    /* Install an already-open description in a native descriptor table. */
+    struct task_file description = {.used = 1, .node = inode};
+    struct task_file *file = &description;
+    atomic_long_set(&file->filp.f_count, 1);
+    struct files_struct files = {0};
+    files.fd_array[3] = &file->filp;
+    files.fdtab = (struct fdtable){.max_fds = NR_OPEN_DEFAULT, .fd = files.fd_array,
+        .open_fds = files.open_fds_init, .close_on_exec = files.close_on_exec_init,
+        .full_fds_bits = files.full_fds_bits_init};
+    files.fdt = &files.fdtab;
+    spin_lock_init(&files.file_lock);
+    set_bit(3, files.open_fds_init);
+    task->files = &files;
     task_file_bind_path(file,&path);vfs_path_put(&path);
     strcpy(file->path,"/deliberately/stale");
     assert(!tmpfs_unlink(fixture.fs,"/original",false));
     unsigned lookups=fixture.lookups;
     struct linux_timespec times[2]={{123,123456789},{456,987654321}};
     assert(!syscall_update_path_times(task,3,0,times,0,true));
-    struct linux_stat_abi stat;
-    assert(!tmpfs_stat(fixture.fs,inode.first_cluster,&stat) && stat.atime_sec==123 && stat.mtime_sec==456 &&
-           stat.atime_nsec==123456789 && stat.mtime_nsec==987654321 && !stat.st_nlink);
+    struct kstat stat;
+    assert(!tmpfs_stat(fixture.fs,inode.first_cluster,&stat) && stat.atime.tv_sec==123 && stat.mtime.tv_sec==456 &&
+           stat.atime.tv_nsec==123456789 && stat.mtime.tv_nsec==987654321 && !stat.nlink);
     assert(fixture.updates==1 && fixture.lookups==lookups);
     assert(syscall_update_path_times(task,3,0,times,LINUX_AT_SYMLINK_NOFOLLOW,true)==-RELIEFOS_EINVAL);
     assert(syscall_update_path_times(task,4,0,times,0,true)==-RELIEFOS_EBADF);
@@ -134,14 +150,14 @@ int main(void)
     assert(syscall_update_path_times(task,3,0,times,0,false)==-RELIEFOS_EACCES);
     owner.mode=0666;assert(!tmpfs_permissions(fixture.fs,inode.first_cluster,&owner,true));
     assert(!syscall_update_path_times(task,3,0,times,0,false));
-    assert(!tmpfs_stat(fixture.fs,inode.first_cluster,&stat) && stat.atime_sec==1700000000 && stat.mtime_sec==1700000000);
+    assert(!tmpfs_stat(fixture.fs,inode.first_cluster,&stat) && stat.atime.tv_sec==1700000000 && stat.mtime.tv_sec==1700000000);
     assert(syscall_update_path_times(task,LINUX_AT_FDCWD,0,times,0,true)==-RELIEFOS_EFAULT);
     assert(fixture.lookups==lookups);
     const uint64_t calls[]={LINUX_SYS_UTIME,LINUX_SYS_UTIMES,LINUX_SYS_FUTIMESAT,LINUX_SYS_UTIMENSAT};
     task->fsuid=1000;
     for(unsigned call=0;call<4;++call) {
         struct storage_node original,replacement;
-        assert(!tmpfs_create(fixture.fs,"/snapshot",LINUX_S_IFREG|0600,NULL,&original));
+        assert(!tmpfs_create(fixture.fs,"/snapshot",S_IFREG|0600,NULL,&original));
         struct reliefos_permissions snapshot_owner={0600,1000,1000};
         assert(!tmpfs_permissions(fixture.fs,original.first_cluster,&snapshot_owner,true));
         assert(!vfs_path_lookup(ns,&task->fs_paths.root,&task->fs_paths.cwd,"snapshot",0,&path));
@@ -156,7 +172,7 @@ int main(void)
         task_lookup_scope_begin(task,&frame);fixture.wait_update=true;
         assert(syscall_timestamp_object(task,frame.rax,frame.rdi,frame.rsi,frame.rdx,0)==-RELIEFOS_EAGAIN);
         assert(!tmpfs_unlink(fixture.fs,"/snapshot",false));
-        assert(!tmpfs_create(fixture.fs,"/snapshot",LINUX_S_IFREG|0600,NULL,&replacement));
+        assert(!tmpfs_create(fixture.fs,"/snapshot",S_IFREG|0600,NULL,&replacement));
         assert(!tmpfs_permissions(fixture.fs,replacement.first_cluster,&snapshot_owner,true));
         assert(replacement.first_cluster!=original.first_cluster);
         assert(!vfs_path_lookup(ns,&task->fs_paths.root,&task->fs_paths.cwd,"snapshot",0,&path));
@@ -164,11 +180,12 @@ int main(void)
         memset(raw,0x7f,sizeof(raw));timestamp_bytes=timestamp_name_bytes=0;
         task_lookup_scope_begin(task,&frame);
         assert(!syscall_timestamp_object(task,frame.rax,frame.rdi,frame.rsi,frame.rdx,0));
-        assert(!tmpfs_stat(fixture.fs,original.first_cluster,&stat) && stat.atime_sec==111 && stat.mtime_sec==222);
-        assert(!tmpfs_stat(fixture.fs,replacement.first_cluster,&stat) && stat.atime_sec==1700000000 && stat.mtime_sec==1700000000);
+        assert(!tmpfs_stat(fixture.fs,original.first_cluster,&stat) && stat.atime.tv_sec==111 && stat.mtime.tv_sec==222);
+        assert(!tmpfs_stat(fixture.fs,replacement.first_cluster,&stat) && stat.atime.tv_sec==1700000000 && stat.mtime.tv_sec==1700000000);
         task_lookup_scope_cancel(task);assert(!tmpfs_unlink(fixture.fs,"/snapshot",false));
     }
-    vfs_path_put(&file->path_ref);sched_task_fs_release(task);free(task);
+    task_file_bind_path(file, NULL);
+    sched_task_fs_release(task);free(task);
     assert(!vfs_namespace_destroy(ns));tmpfs_destroy(fixture.fs);
     puts("PASS futimens: actual retained/unlinked inode, no name replay, O_PATH/empty path, fsuid, CAP_FOWNER and NOW-only write permission");
 }

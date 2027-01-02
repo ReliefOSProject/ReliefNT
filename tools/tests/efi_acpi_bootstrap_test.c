@@ -6,12 +6,10 @@
 #include <sys/mman.h>
 #include <reliefnt/framebuffer.h>
 #include <reliefnt/memory_topology.h>
-#include "../../arch/x86_64/platform/power.c"
+#include "../../arch/x86_64/kernel/acpi/tables.c"
 
 #define TEST_BASE 0x30000000ULL
 #define TEST_BYTES (256ULL * 4096)
-/** @brief Discard hosted diagnostics. @param level Log level. @param format Borrowed format. */
-void console_log(enum console_log_level level, const char *format, ...) { (void)level; (void)format; }
 /** @brief Model CPU physical range. @param p First byte. @param n Length. @return Representability. */
 bool paging_phys_addressable(uint64_t p, uint64_t n)
 { return p < (1ULL << 46) && n <= (1ULL << 46) - p; }
@@ -58,9 +56,9 @@ int main(void)
                              .efi_mmap_addr = (uintptr_t)descriptor, .efi_mmap_entry_count = 1,
                              .efi_mmap_entry_size = sizeof(*descriptor), .efi_boot_services_active = true,
                              .efi_identity_amd64 = true};
-    power_acpi_capture_efi_rsdp(&boot);
-    power_init(&boot);
-    assert(power_acpi_capture_resources() == 0 && power_acpi_resource_count() == 1);
+    efi_acpi_get_rsdp_addr(&boot);
+    acpi_boot_table_init(&boot);
+    assert(acpi_table_init() == 0 && x86_acpi_reservation_count() == 1);
     size_t workspace_bytes = 0;
     boot.rsdp_addr = rsdp_phys;
     assert(mm_topology_workspace_size(&boot, &workspace_bytes) < 0);

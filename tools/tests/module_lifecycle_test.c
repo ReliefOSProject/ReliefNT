@@ -4,14 +4,38 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <linux/rcupdate.h>
 #include "../../kernel/module/internal.h"
+#include "../../kernel/workqueue/internal.h"
 #include "kmodules/host_memory.h"
+#include "kmodules/metadata.h"
 static int initialized[4],exited[4],stopped,released;
 static int stop_ready=1,nested;
 static int block_init,entered_init,proceed_init;
 static pthread_mutex_t gate=PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t condition=PTHREAD_COND_INITIALIZER;
 static struct { void *bytes; size_t size; } images[16];
+
+/* These ELF fixtures do not enqueue work. The loader must already have
+ * closed admission before handing the instance to the workqueue. */
+void workqueue_cancel_module(struct module *owner)
+{
+    const struct module_runtime *runtime = owner->runtime;
+    assert(runtime->state == MODULE_GOING && runtime->cleanup_running);
+    assert(!runtime->users && !module_execution_get(owner));
+}
+
+/* No fixture submits an RCU callback. The barrier still belongs after the
+ * last resource release and while the departing image is registered. */
+void rcu_barrier(void)
+{
+    const struct module_runtime *runtime = module_list;
+    while (runtime && !runtime->cleanup_running)
+        runtime = runtime->next;
+    assert(runtime && runtime->state == MODULE_GOING);
+    assert(!runtime->executing && !runtime->resources);
+}
+
 static int stop_resource(void *p) { assert(p==&released);++stopped;return stop_ready ? 0 : -16; }
 static void free_resource(void *p) { assert(p==&released);++released; }
 int test_control(struct module *owner,int stage);
@@ -20,7 +44,9 @@ int test_control(struct module *owner,int stage)
     if(stage>=10){++exited[stage-10];return 0;}
     ++initialized[stage];
     assert(!try_module_get(owner)); /* COMING does not admit external users. */
-    assert(!module_execution_get(owner));
+    /* Probe may queue work and arm interrupts before publishing the module. */
+    assert(module_execution_get(owner));
+    module_execution_put(owner);
     if(stage==2 || stage==3)assert(!module_add_resource(owner,stop_resource,free_resource,&released));
     if(nested && !stage){
         assert(module_load_image(images[0].bytes,images[0].size,"",0)==-17);
@@ -42,8 +68,15 @@ static const struct module_export_symbol kernel_exports[] __attribute__((section
     {(uintptr_t)module_layout,"module_layout",""},
     {(uintptr_t)weak_fixture_value,"weak_value",""},
     {(uintptr_t)weak_fixture_value,"weak_namespaced","RELIEFNT_WEAK_TEST"},
+    {(uintptr_t)&param_ops_int,"param_ops_int",""},
+    {(uintptr_t)&param_ops_bool,"param_ops_bool",""},
+    {(uintptr_t)&param_ops_uint,"param_ops_uint",""},
+    {(uintptr_t)&param_ops_charp,"param_ops_charp",""},
 };
-static const uint32_t kernel_crcs[] __attribute__((section("__kcrctab"),used)) = {0x11223344u,0x55667788u,0x12345678u,0x12345678u};
+static const uint32_t kernel_crcs[] __attribute__((section("__kcrctab"),used)) = {
+    0x11223344u, 0x55667788u, 0x12345678u, 0x12345678u,
+    TEST_PARAM_INT_CRC, TEST_PARAM_BOOL_CRC, TEST_PARAM_UINT_CRC, TEST_PARAM_CHARP_CRC,
+};
 static const struct module_export_symbol kernel_gpl_exports[] __attribute__((section("__ksymtab_gpl"),used)) = {
     {(uintptr_t)weak_fixture_value,"weak_gpl",""},
 };
@@ -110,6 +143,7 @@ int main(int argc,char **argv)
     nested=1;assert(!load(0));nested=0;assert(!module_unload("busy",0));assert(!module_unload("provider",0));
     block_init=1;pthread_t thread;assert(!pthread_create(&thread,NULL,concurrent_loader,NULL));
     pthread_mutex_lock(&gate);while(!entered_init)pthread_cond_wait(&condition,&gate);pthread_mutex_unlock(&gate);
+    /* The first loader is parked in init, outside the registry lock. */
     assert(load(0)==-17);assert(module_unload("provider",0)==-16);
     pthread_mutex_lock(&gate);proceed_init=1;pthread_cond_broadcast(&condition);pthread_mutex_unlock(&gate);
     void *ret;assert(!pthread_join(thread,&ret));assert(!ret);block_init=0;

@@ -3,8 +3,10 @@
 #define main module_base_probe
 #include "module_runtime_probe.c"
 #undef main
+#include <stdint.h>
 #include <sys/mount.h>
 #include <sys/mman.h>
+#include <sys/statvfs.h>
 #include <sys/time.h>
 #include <sys/uio.h>
 #ifndef MODULE_BLOCK_QA_DEVICE

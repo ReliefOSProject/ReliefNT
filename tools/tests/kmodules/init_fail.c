@@ -9,4 +9,5 @@ module_init(failing_init);
 module_exit(failing_exit);
 MODULE_LICENSE("Apache-2.0");
 MODULE_DESCRIPTION("ReliefNT module failed-init cleanup test");
+#define TEST_PARAM_INT 1
 #include "metadata.h"

@@ -8,7 +8,10 @@ with tempfile.TemporaryDirectory(prefix="reliefnt-builtin-parameters-") as direc
     binary = Path(directory) / "parameters"
     subprocess.run(["clang", "-std=gnu11", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
                     "-fsanitize=address,undefined", "-fno-sanitize-recover=all", '-DKBUILD_MODNAME="test_params"',
-                    "-Iinclude", "-Iinclude/uapi", "tools/tests/builtin_parameters_test.c",
+                    "-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections",
+                    "-Itools/tests/host-include", "-Iinclude", "-Iinclude/uapi", "tools/tests/builtin_parameters_test.c",
                     "kernel/params/value.c", "kernel/params/arguments.c", "kernel/params/builtin.c",
-                    "kernel/params/registry.c", "fs/sysfs/parameters.c", "-o", str(binary)], cwd=ROOT, check=True)
+                    "kernel/params/registry.c", "fs/sysfs/parameters.c",
+                    "fs/sysfs/dir.c", "fs/kernfs/dir.c", "lib/rbtree.c",
+                    "tools/tests/host_spinlock_fixture.c", "-o", str(binary)], cwd=ROOT, check=True)
     subprocess.run([str(binary)], cwd=ROOT, check=True)

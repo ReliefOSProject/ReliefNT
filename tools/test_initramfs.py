@@ -48,13 +48,16 @@ class Initramfs(unittest.TestCase):
             binary = work / "unpack"
             subprocess.run(["clang", "-std=gnu11", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
                 "-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections",
-                "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-Iinclude", "-Iinclude/uapi",
+                "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
+                "-D_GNU_SOURCE", "-Itools/tests/host-include", "-Iinclude", "-Iinclude/uapi",
                 "-DCONFIG_RD_GZIP=1", "-DCONFIG_RD_ZSTD=1",
                 "tools/tests/initramfs_test.c", "fs/initramfs/archive.c", "fs/initramfs/unpack.c",
                 "fs/initramfs/decode.c", "lib/decompress/inflate.c", "lib/decompress/zstd/zstddeclib.c",
                 "fs/initramfs/view.c", "fs/initramfs/records.c", "fs/tmpfs/core.c", "mm/physical/proc.c",
                 "fs/vfs/mount_tree.c", "fs/vfs/lookup_cache.c", "fs/vfs/path.c", "fs/vfs/dentry.c",
-                "kernel/sched/user_namespace.c",
+                "kernel/user_namespace.c", "fs/namespace.c", "fs/mnt_idmapping.c", "lib/rbtree.c",
+                "tools/tests/mount_namespace_fixture.c", "tools/tests/user_namespace_fixture.c",
+                "tools/tests/host_spinlock_fixture.c",
                 "-o", str(binary)], cwd=ROOT, check=True)
             subprocess.run([binary, archive, work / "large", *archives, *invalid], check=True, timeout=30)
 

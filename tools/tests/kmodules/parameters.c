@@ -27,4 +27,5 @@ static void parameters_exit(void) { }
 module_init(parameters_init);
 module_exit(parameters_exit);
 MODULE_LICENSE("Apache-2.0");
+#define TEST_PARAM_VALUES 1
 #include "metadata.h"

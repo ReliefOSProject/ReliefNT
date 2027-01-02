@@ -39,8 +39,9 @@ class ModuleLifecycle(unittest.TestCase):
             binary = work / "test"
             subprocess.run(["clang", "-std=gnu11", "-O1", "-g", "-Wall", "-Wextra", "-Werror", "-pthread",
                             "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-fno-pie", "-no-pie", "-DCONFIG_MODULES=1",
-                            "-DCONFIG_MODULE_UNLOAD=1", "-Iinclude", "-Iinclude/uapi", "-I" + str(work),
+                            "-DCONFIG_MODULE_UNLOAD=1", "-Itools/tests/host-include", "-Iinclude", "-Iinclude/uapi", "-I" + str(work),
                             "tools/tests/module_lifecycle_test.c", "tools/tests/kmodules/host_memory.c",
+                            "tools/tests/host_spinlock_fixture.c",
                             "kernel/module/elf.c", "kernel/module/layout.c", "arch/x86_64/module/relocate.c",
                             "kernel/module/lifecycle.c", "kernel/module/symbols.c", "kernel/module/params.c",
                             "kernel/module/info.c", "kernel/params/value.c", "kernel/params/arguments.c", "kernel/params/builtin.c", "kernel/params/registry.c", "-o", str(binary)], cwd=ROOT, check=True)

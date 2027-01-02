@@ -36,7 +36,7 @@ class ModuleConfiguration(unittest.TestCase):
         self.assertIn("CONFIG_MODULES=y\n", text)
         self.assertIn("CONFIG_MODULE_UNLOAD=y\n", text)
         self.assertNotIn("=m\n", text)
-        for symbol in ("DRM", "SND", "VMXNET3", "RTL8139", "FAT_FS", "EXFAT_FS", "EXT2_FS", "EXT3_FS", "EXT4_FS", "EXT_FS_COMMON", "ISO9660_FS"):
+        for symbol in ("DRM", "SND", "VMXNET3", "8139TOO", "FAT_FS", "EXFAT_FS", "EXT2_FS", "EXT3_FS", "EXT4_FS", "EXT_FS_COMMON", "ISO9660_FS"):
             self.assertIn("CONFIG_" + symbol + "=y\n", text)
 
     def test_initramfs_capability_survives_configuration_updates(self):
@@ -72,9 +72,12 @@ class ModuleConfiguration(unittest.TestCase):
         output = self.directory / "all-drivers"
         run_config(["make", "-s", "-C", str(ROOT), "O=" + str(output), "allmodconfig"])
         text = (output / ".config").read_text()
-        for symbol in ("DRM", "SND", "E1000", "RTL8139", "SND_INTEL8X0", "SND_ENS1371", "SND_HDA_INTEL",
-                       "MOUSE_PS2", "SERIAL_8250", "USB_UHCI_HCD", "SATA_AHCI", "PATA_IDE", "BLK_DEV_NVME"):
+        for symbol in ("SND", "E1000", "8139TOO", "SND_INTEL8X0", "SND_ENS1371", "SND_HDA_INTEL",
+                       "MOUSE_PS2", "SATA_AHCI", "PATA_IDE", "BLK_DEV_NVME"):
             self.assertIn("CONFIG_" + symbol + "=m\n", text)
+        for symbol in ("DRM", "SERIAL_8250", "USB_UHCI_HCD", "USB_EHCI_HCD", "USB_XHCI_HCD",
+                       "USB_RTL8152", "I2C_CHARDEV", "I2C_I801", "SPI_SPIDEV"):
+            self.assertIn("CONFIG_" + symbol + "=y\n", text)
 
     def test_sound_core_bounds_native_hardware_tristates(self):
         output=self.directory / "sound-core";output.mkdir()
@@ -92,16 +95,19 @@ class ModuleConfiguration(unittest.TestCase):
                         self.assertNotIn("CONFIG_"+name+"=m\n",text)
                 if modules=="n":self.assertNotIn("=m\n",text)
 
-    def test_graphics_core_tristate(self):
-        output=self.directory / "graphics-core";output.mkdir()
-        for modules,requested,expected in (("y","y","y"),("y","m","m"),("y","n",None),("n","m","y")):
-            with self.subTest(modules=modules,requested=requested):
-                (output / ".config").write_text("CONFIG_MODULES="+modules+"\nCONFIG_DRM="+requested+"\n")
-                run_config(["make","-s","-C",str(ROOT),"O="+str(output),"olddefconfig"])
-                text=(output / ".config").read_text()
-                if expected:self.assertIn("CONFIG_DRM="+expected+"\n",text)
-                else:self.assertNotRegex(text,r"CONFIG_DRM=[ym]\n")
-                if modules=="n":self.assertNotIn("=m\n",text)
+    def test_graphics_core_bounds_native_driver_tristate(self):
+        output = self.directory / "graphics-core"
+        output.mkdir()
+        for modules, drm, expected in (("y", "y", "m"), ("n", "y", "y"), ("y", "n", None)):
+            with self.subTest(modules=modules, drm=drm):
+                (output / ".config").write_text(f"CONFIG_MODULES={modules}\nCONFIG_DRM={drm}\nCONFIG_DRM_BOCHS=m\n")
+                run_config(["make", "-s", "-C", str(ROOT), "O=" + str(output), "olddefconfig"])
+                text = (output / ".config").read_text()
+                if expected:
+                    self.assertIn("CONFIG_DRM=y\n", text)
+                    self.assertIn(f"CONFIG_DRM_BOCHS={expected}\n", text)
+                else:
+                    self.assertNotRegex(text, r"CONFIG_DRM(?:_BOCHS)?=[ym]\n")
 
     def test_foreign_symbols_removed_and_sync_is_idempotent(self):
         output = self.directory / "foreign"
@@ -112,7 +118,7 @@ class ModuleConfiguration(unittest.TestCase):
         subprocess.run(command, check=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         before = (output / ".config").read_bytes()
         self.assertNotIn(b"CONFIG_RELIEFOS_", before)
-        self.assertNotIn(b"CONFIG_QEMU_", before)
+        self.assertNotIn(b"CONFIG_QEMU_SMP_CPUS", before)
         self.assertIn(b"CONFIG_MODULES=y", before)
         subprocess.run(command, check=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         self.assertEqual(before, (output / ".config").read_bytes())

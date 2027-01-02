@@ -11,11 +11,16 @@ void kernel_free(void *p){if(p){assert(live_heap);--live_heap;free(p);}}
 int main(void)
 {
     bool enabled=false;int number=7;unsigned int count=9;long large=0;unsigned long full=0;char *label="default";
-    struct module_parameter parameters[]={
-        {"enabled",&enabled,MODULE_PARAMETER_bool,0644},{"number",&number,MODULE_PARAMETER_int,0444},
-        {"count",&count,MODULE_PARAMETER_uint,0644},{"large",&large,MODULE_PARAMETER_long,0644},
-        {"full",&full,MODULE_PARAMETER_ulong,0644},{"label",&label,MODULE_PARAMETER_charp,0644}};
-    struct parameter_values values={.records=parameters,.count=6};
+    const struct kernel_param parameters[] = {
+        {.name = "enabled", .arg = &enabled, .ops = &param_ops_bool, .perm = 0644},
+        {.name = "number", .arg = &number, .ops = &param_ops_int, .perm = 0444},
+        {.name = "count", .arg = &count, .ops = &param_ops_uint, .perm = 0644},
+        {.name = "large", .arg = &large, .ops = &param_ops_long, .perm = 0644},
+        {.name = "full", .arg = &full, .ops = &param_ops_ulong, .perm = 0644},
+        {.name = "label", .arg = &label, .ops = &param_ops_charp, .perm = 0644},
+    };
+    struct parameter_values values = {.records = parameters,
+        .count = sizeof(parameters) / sizeof(parameters[0])};
     assert(!parameter_value_set(&values,&parameters[0],NULL) && enabled);
     assert(!parameter_value_set(&values,&parameters[0],"off\n") && !enabled);
     assert(!parameter_value_set(&values,&parameters[0],"true") && enabled);
@@ -41,7 +46,7 @@ int main(void)
         for(unsigned i=0;i<length;++i){char byte;uint32_t got;assert(!parameter_value_read(&parameters[p],i,&byte,1,&got) && got==1 && byte==expected[p][i]);}
     }
     assert(!parameter_value_set(&values,&parameters[5],"newline\n"));char bytes[40]={0};uint32_t length=0;
-    assert(!parameter_value_read(&parameters[5],0,bytes,sizeof(bytes),&length) && length==8 && !memcmp(bytes,"newline\n",8));
+    assert(!parameter_value_read(&parameters[5],0,bytes,sizeof(bytes),&length) && length==9 && !memcmp(bytes,"newline\n\n",9));
     parameter_values_release(&values);assert(!live_heap);
     puts("PASS native parameter integer bounds, Linux booleans/charp limit, newline/short reads and OOM-preserving string ownership");
 }

@@ -16,7 +16,8 @@ with tempfile.TemporaryDirectory(prefix="reliefos-efi-fs-", dir=temporary) as di
         "cc", "-std=c11", "-O1", "-g", "-fsanitize=address,undefined",
         "-fno-sanitize-recover=all", "-ffunction-sections", "-fdata-sections",
         "-Wl,--gc-sections", "-fno-pie", "-no-pie",
-        "-Iinclude", "-Iinclude/uapi", "tools/tests/efi_fs_early_test.c",
+        "-Itools/tests/host-include", "-Iinclude", "-Iinclude/uapi",
+        "tools/tests/efi_fs_early_test.c", "tools/tests/host_spinlock_fixture.c",
         "-o", output,
     ], cwd=ROOT, check=True)
     subprocess.run([output], cwd=ROOT, check=True, timeout=20)

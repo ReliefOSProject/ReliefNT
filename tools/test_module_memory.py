@@ -15,7 +15,8 @@ class ModuleMemory(unittest.TestCase):
             subprocess.run(["clang", "-std=gnu11", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
                             "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-DCONFIG_MODULES=1",
                             "-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections",
-                            "-Iinclude", "-Iinclude/uapi", "tools/tests/module_memory_test.c",
+                            "-Itools/tests/host-include", "-Iinclude", "-Iinclude/uapi",
+                            "tools/tests/module_memory_test.c", "tools/tests/host_spinlock_fixture.c",
                             "arch/x86_64/module/memory.c", "-o", str(binary)], cwd=ROOT, check=True)
             subprocess.run([str(binary)], check=True, timeout=30)
 

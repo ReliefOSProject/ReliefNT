@@ -6,8 +6,6 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <reliefnt/module_memory.h>
-#include <reliefnt/lock.h>
-#include <sched.h>
 long host_fail_after=-1;
 size_t host_live_heap,host_live_maps;
 void *kernel_malloc(size_t n)
@@ -43,12 +41,4 @@ int module_memory_protect(struct module_memory *m,unsigned p)
 void module_memory_free(struct module_memory *m)
 {
     if(m){assert(!munmap((void *)m->address,m->size));__atomic_sub_fetch(&host_live_maps,1,__ATOMIC_RELAXED);kernel_free(m);}
-}
-void kernel_spin_lock_irqsave(struct kernel_spinlock *l,uint64_t *f)
-{
-    *f=0;while(__atomic_exchange_n(&l->state,1,__ATOMIC_ACQUIRE))sched_yield();
-}
-void kernel_spin_unlock_irqrestore(struct kernel_spinlock *l,uint64_t f)
-{
-    (void)f;__atomic_store_n(&l->state,0,__ATOMIC_RELEASE);
 }
